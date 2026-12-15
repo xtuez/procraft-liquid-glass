@@ -2,6 +2,7 @@ package io.github.artcraftandroid.procraft.canvas
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.core.graphics.createBitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -186,7 +187,7 @@ class TimeLapse(artwork: File) {
             val first = frame(picks.first()) ?: return null
             VideoWriter.fit(first.width, first.height, video.side, mime).also { first.recycle() }
         } ?: return null
-        val frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val frameBitmap = createBitmap(w, h)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         try {
             val ok = VideoWriter.write(out, w, h, FPS.toFloat(), picks.size, mime, video.bitsPerPixel) { n, pixels ->

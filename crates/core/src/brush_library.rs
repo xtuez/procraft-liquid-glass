@@ -14,7 +14,17 @@ use procraft_engine::library::{BrushSet, SHELF};
 
 use crate::{CanvasSession, State};
 
+struct CachedLibrary {
+    path: String,
+    mtime: std::time::SystemTime,
+    size: u64,
+    library: Vec<LibrarySet>,
+}
+
+static CACHED_LIBRARY: std::sync::Mutex<Option<CachedLibrary>> = std::sync::Mutex::new(None);
+
 /// A set in the library as it is now: the shipped sets as edited, and the user's own.
+#[derive(Clone)]
 pub(crate) struct LibrarySet {
     pub(crate) name: String,
     pub(crate) brushes: Vec<Brush>,
@@ -881,6 +891,7 @@ impl CanvasSession {
         st.note_choice(before);
         match st.tool {
             crate::ToolKind::Paint => st.paint_brush = (s, 0),
+            crate::ToolKind::Blur => st.blur_brush = (s, 0),
             crate::ToolKind::Erase => st.erase_brush = (s, 0),
             crate::ToolKind::Smudge => st.smudge_brush = (s, 0),
         }
@@ -989,7 +1000,34 @@ impl CanvasSession {
         if let Some(dir) = std::path::Path::new(&path).parent() {
             self.shared.lock().grain_store.use_folder(dir);
         }
-        std::fs::read_to_string(&path).is_ok_and(|json| self.load_brush_library(json))
+        let metadata = std::fs::metadata(&path).ok();
+        let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+        let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+        if let Ok(cache) = CACHED_LIBRARY.lock() {
+            if let Some(c) = cache.as_ref() {
+                if c.path == path && c.mtime == mtime && c.size == size && size > 0 {
+                    let mut st = self.shared.lock();
+                    st.library = c.library.clone();
+                    st.sliders.clear();
+                    st.move_brush_refs(Some);
+                    return true;
+                }
+            }
+        }
+        if std::fs::read_to_string(&path).is_ok_and(|json| self.load_brush_library(json)) {
+            if let Ok(mut cache) = CACHED_LIBRARY.lock() {
+                let st = self.shared.lock();
+                *cache = Some(CachedLibrary {
+                    path,
+                    mtime,
+                    size,
+                    library: st.library.clone(),
+                });
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Puts back a library kept with [`Self::saved_brush_library`]; false, changing nothing, if it
@@ -1118,6 +1156,7 @@ impl CanvasSession {
             let Some(place) = place.filter(|&p| st.holds(p)) else { continue };
             match tool {
                 crate::ToolKind::Paint => st.paint_brush = place,
+                crate::ToolKind::Blur => st.blur_brush = place,
                 crate::ToolKind::Erase => st.erase_brush = place,
                 crate::ToolKind::Smudge => st.smudge_brush = place,
             }

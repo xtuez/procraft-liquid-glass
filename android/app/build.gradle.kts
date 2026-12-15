@@ -116,7 +116,7 @@ abstract class UniffiBindgen : DefaultTask() {
 android {
     namespace = "io.github.artcraftandroid.procraft"
     compileSdk = 37
-    ndkVersion = "29.0.14206865"
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "io.github.artcraftandroid.procraft"
@@ -125,6 +125,17 @@ android {
         versionCode = appVersionCode
         versionName = appVersion
         ndk { abiFilters.addAll(rustAbis) }
+    }
+
+    flavorDimensions += listOf("channel")
+    productFlavors {
+        create("original") {
+            dimension = "channel"
+        }
+        create("clone") {
+            dimension = "channel"
+            applicationId = "io.github.artcraftandroid.procraftLG"
+        }
     }
 
     signingConfigs {

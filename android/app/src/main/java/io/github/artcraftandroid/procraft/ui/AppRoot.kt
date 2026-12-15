@@ -6,6 +6,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.material3.Text
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -22,15 +29,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.artcraftandroid.procraft.core.Adjustment
 import io.github.artcraftandroid.procraft.canvas.CanvasSurfaceView
@@ -58,6 +70,15 @@ fun AppRoot(vm: CanvasViewModel) {
         }
         // back closes an open panel first, then leaves the artwork for the gallery
         BackHandler {
+            if (vm.partsSeparationBusy) return@BackHandler
+            if (vm.partsSeparationLayerId != null) {
+                vm.closePartsSeparation()
+                return@BackHandler
+            }
+            if (vm.repeaterNumeric != null) {
+                vm.closeRepeaterNumeric()
+                return@BackHandler
+            }
             when {
                 vm.guideEditing -> vm.closeGuideEditor(keep = false)
                 vm.cropRect != null -> vm.endCrop(false)
@@ -69,6 +90,7 @@ fun AppRoot(vm: CanvasViewModel) {
                 vm.adjustment != null -> vm.endAdjustment(true)
                 vm.transforming -> vm.endTransform(true)
                 vm.panel != Panel.NONE -> vm.closePanels()
+                vm.textInfo != null -> vm.endText(true)
                 else -> vm.closeArtwork()
             }
         }
@@ -103,11 +125,12 @@ fun AppRoot(vm: CanvasViewModel) {
                 // the drawing guide is the canvas's: under every bar and panel
                 GuideOverlay(vm)
                 if (vm.transforming) TransformOverlay(vm)
-                if (vm.selecting) SelectionOverlay(vm, Pc.BarHeight)
+                val topBarHeight = Pc.BarHeight + WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                if (vm.selecting) SelectionOverlay(vm, topBarHeight)
                 vm.picking?.let { pick ->
                     val pickingZ = if (pick.fromReference) 1f else 0f
                     Loupe(pick, CanvasSpace.color(vm.colorRgb()), Modifier.zIndex(pickingZ))
-                    if (!vm.barsHidden) PickingBar(Modifier.offset(y = Pc.BarHeight).zIndex(pickingZ), pick.fromReference)
+                    if (!vm.barsHidden) PickingBar(Modifier.offset(y = topBarHeight).zIndex(pickingZ), pick.fromReference)
                 }
                 // the bars fade out as the interface hides, and back
                 val barsShown = androidx.compose.animation.core.animateFloatAsState(if (vm.barsHidden) 0f else 1f, Motion.bars(), label = "bars").value
@@ -140,14 +163,18 @@ fun AppRoot(vm: CanvasViewModel) {
                         },
                     )
                 }
+                
+                CropOverlay(vm)
+                if (vm.textInfo != null) {
+                    TextEditor(vm)
+                }
+
                 if (barsShown > 0f) {
                     // the top bar slides up off the screen and the side bar out to its side as they fade
                     val fade = Modifier.graphicsLayer { alpha = barsShown }
                     val up = Modifier.graphicsLayer { translationY = -size.height * (1f - barsShown) }
                     val aside = Modifier.graphicsLayer { translationX = size.width * (1f - barsShown) * if (vm.rightHanded) 1f else -1f }
-                    val height = with(androidx.compose.ui.platform.LocalDensity.current) { Pc.BarHeight.toPx() }
-                    val topGlass = BarGlass(barsShown, androidx.compose.ui.geometry.Offset(0f, -height * (1f - barsShown)))
-                    TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade))
+                    TopBar(vm, Modifier.align(Alignment.TopCenter).then(up).then(fade))
                     val sideBar = Pc.sideBarFit(maxHeight)
                     // a mode taking the screen slides it off its edge, and back when it ends
                     androidx.compose.animation.AnimatedVisibility(
@@ -185,55 +212,115 @@ fun AppRoot(vm: CanvasViewModel) {
                         Panel.LAYERS -> (if (vm.backgroundPicking) 376.dp else 384.dp) to 1
                         Panel.COLOR -> 376.dp to 0
                         Panel.BRUSHES -> 440.dp to when (vm.tool) {
-                            ToolKind.ERASE -> 2
-                            ToolKind.SMUDGE -> 3
-                            else -> 4
+                            ToolKind.ERASE -> 3
+                            ToolKind.SMUDGE -> 4
+                            ToolKind.BLUR -> 5
+                            else -> 6
                         }
-                        Panel.ACTIONS -> 390.dp to 0
-                        Panel.ADJUSTMENTS -> 330.dp to 1
+                        Panel.SPECIAL_PEN -> 250.dp to 2
+                        Panel.SHAPE_TOOL -> 320.dp to 0
+                        Panel.ACTIONS -> 390.dp to 1
+                        Panel.ADJUSTMENTS -> 330.dp to 2
                         Panel.NONE -> 0.dp to 0
                     }
-                    val fromLeft = shown == Panel.ACTIONS || shown == Panel.ADJUSTMENTS
+                    val fromLeft = shown == Panel.SHAPE_TOOL || shown == Panel.ACTIONS || shown == Panel.ADJUSTMENTS
                     val buttonX = if (fromLeft) Pc.actionCentre(button, maxWidth) else maxWidth - Pc.toolCentreFromRight(button, maxWidth)
                     // panels keep clear of the side bar, on whichever side it is
-                    val clear = if (vm.showSideBar) Pc.SideBarWidth + Pc.PopoverGap else Pc.PopoverGap
+                    val floatPadding = 12.dp
+                    val clear = if (vm.showSideBar) Pc.SideBarWidth + floatPadding + Pc.PopoverGap else Pc.PopoverGap
                     val place = if (vm.rightHanded) popoverPlace(width, buttonX, maxWidth, minRight = clear) else popoverPlace(width, buttonX, maxWidth, clear)
                     val pivot = with(androidx.compose.ui.platform.LocalDensity.current) {
-                        origin + androidx.compose.ui.geometry.Offset((place.left + place.arrowX).toPx(), Pc.BarHeight.toPx())
+                        origin + androidx.compose.ui.geometry.Offset((place.left + place.arrowX).toPx(), topBarHeight.toPx())
                     }
-                    val at = Modifier.offset(x = place.left, y = Pc.BarHeight).graphicsLayer {
-                        this.alpha = alpha
-                        scaleX = scale
-                        scaleY = scale
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(place.arrowX / width, 0f)
-                    }.then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
+                    val at = Modifier
+                        .zIndex(if (shown == Panel.COLOR) 5f else 1f)
+                        .offset(x = place.left, y = topBarHeight)
+                        .graphicsLayer {
+                            this.alpha = alpha
+                            scaleX = scale
+                            scaleY = scale
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(place.arrowX / width, 0f)
+                        }
+                        .then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
                     ProvidePanelLook(PanelLook(alpha, scale, pivot)) {
                         when (shown) {
                             Panel.LAYERS -> if (vm.backgroundPicking) {
-                                ColorPanel(vm, place.arrowX, maxHeight, at, background = true)
+                                ColorPanel(vm, maxHeight, at, background = true)
                                 // closed any way at all, the colour is kept
                                 androidx.compose.runtime.DisposableEffect(Unit) { onDispose { vm.endBackgroundPick() } }
                             } else {
-                                LayersPanel(vm, place.arrowX, at.heightIn(max = maxHeight - Pc.BarHeight - Pc.PopoverGap))
+                                LayersPanel(vm, at.heightIn(max = maxHeight - topBarHeight - Pc.PopoverGap))
                             }
-                            Panel.COLOR -> ColorPanel(vm, place.arrowX, maxHeight, at)
-                            Panel.BRUSHES -> BrushLibrary(vm, place.arrowX, at.height(maxHeight - Pc.BarHeight - 25.dp))
+                            Panel.COLOR -> ColorPanel(vm, maxHeight, at)
+                            Panel.BRUSHES -> BrushLibrary(vm, at.height(maxHeight - topBarHeight - 25.dp))
                             // ending 25 above the screen's edge, their rows scrolling (as measured)
-                            Panel.ACTIONS -> ActionsPanel(vm, place.arrowX, at.heightIn(max = maxHeight - Pc.BarHeight - 25.dp))
-                            Panel.ADJUSTMENTS -> AdjustmentsPanel(vm, place.arrowX, at.heightIn(max = maxHeight - Pc.BarHeight - 25.dp))
+                            Panel.ACTIONS -> ActionsPanel(vm, at.heightIn(max = maxHeight - topBarHeight - 25.dp))
+                            Panel.ADJUSTMENTS -> AdjustmentsPanel(vm, at.heightIn(max = maxHeight - topBarHeight - 25.dp))
+                            Panel.SPECIAL_PEN -> SpecialPenPanel(vm, at)
+                            Panel.SHAPE_TOOL -> ShapeToolPanel(vm, at.heightIn(max = maxHeight - topBarHeight - 25.dp))
                             Panel.NONE -> Unit
                         }
                     }
                 }
+                if (vm.partsSeparationLayerId != null) {
+            val bitmap = vm.partsPreviewBitmap
+            val rect = vm.partsPreviewRect
+            if (bitmap != null && rect != null) {
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    drawIntoCanvas { canvas ->
+                        val m = vm.viewMatrix
+                        val matrix = android.graphics.Matrix().apply {
+                            setValues(floatArrayOf(
+                                m[0], m[2], m[4],
+                                m[1], m[3], m[5],
+                                0f, 0f, 1f
+                            ))
+                            preTranslate(rect.left, rect.top)
+                            preScale(rect.width() / bitmap.width.toFloat(), rect.height() / bitmap.height.toFloat())
+                        }
+                        val paint = android.graphics.Paint().apply {
+                            isFilterBitmap = false // keep it crisp
+                        }
+                        canvas.nativeCanvas.drawBitmap(bitmap, matrix, paint)
+                    }
+                }
+            }
+        }
+        if (vm.specialPenPath.isNotEmpty()) {
+                    androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                        val path = androidx.compose.ui.graphics.Path()
+                        val points = vm.specialPenPath
+                        if (points.size >= 2) {
+                            path.moveTo(points[0], points[1])
+                            for (i in 2 until points.size step 2) {
+                                path.lineTo(points[i], points[i+1])
+                            }
+                            path.close()
+                            drawPath(path, color = androidx.compose.ui.graphics.Color.Black, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()), alpha = 0.5f)
+                            drawPath(path, color = androidx.compose.ui.graphics.Color.White, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx(), pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(10f, 10f))), alpha = 0.5f)
+                        }
+                    }
+                }
                 // the colour panel dragged out by its grabber: a window over the canvas until closed
-                FloatingColors(vm, maxWidth, maxHeight)
+                if (vm.floatingColorsAt != null) {
+                    Box(Modifier.fillMaxSize().zIndex(5f)) {
+                        FloatingColors(vm, this@BoxWithConstraints.maxWidth, this@BoxWithConstraints.maxHeight)
+                    }
+                } else {
+                    FloatingColors(vm, maxWidth, maxHeight)
+                }
                 if (vm.transforming && !vm.barsHidden) {
                     TransformPopover(vm, maxWidth, maxHeight)
                     TransformNumeric(vm)
                 }
+                if (vm.sliderNumeric != null) {
+                    SliderNumericUi(vm)
+                }
+                if (vm.repeaterNumeric != null) {
+                    RepeaterNumericUi(vm)
+                }
                 TouchCompanion(vm)
-                CropOverlay(vm)
-                if (vm.textInfo != null) TextEditor(vm)
+
                 RasterizePrompt(vm)
                 vm.animatedExport?.let { AnimatedExport(vm, it) }
                 vm.modelAnimatedExport?.let { ModelAnimatedExport(vm, it) }
@@ -254,7 +341,7 @@ fun AppRoot(vm: CanvasViewModel) {
                 SharedLayerAlert(vm)
                 PluginOfferAlert(vm)
                 // a fill a plugin is finishing: nothing is touched until it is done
-                if (vm.fillFinishing) {
+                if (vm.fillFinishing || vm.partsSeparationBusy) {
                     Box(
                         Modifier.fillMaxSize().pointerInput(Unit) {
                             awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
@@ -285,11 +372,11 @@ fun AppRoot(vm: CanvasViewModel) {
                 CopyPastePanel(vm)
                 QuickMenu(vm)
                 LayerChoice(vm)
-                if (!vm.barsHidden) QuickShapeBar(vm, Modifier.offset(y = Pc.BarHeight))
-                if (vm.opacityLayer != null && !vm.barsHidden) LayerOpacityBar(vm, Modifier.offset(y = Pc.BarHeight))
+                if (!vm.barsHidden) QuickShapeBar(vm, Modifier.offset(y = topBarHeight))
+                if (vm.opacityLayer != null && !vm.barsHidden) LayerOpacityBar(vm, Modifier.offset(y = topBarHeight))
                 if (vm.adjustment != null && !vm.barsHidden) {
-                    AdjustmentBar(vm, Modifier.offset(y = Pc.BarHeight))
-                    AdjustModes(vm, Modifier.align(Alignment.TopCenter).offset(y = Pc.BarHeight + 52.dp))
+                    AdjustmentBar(vm, Modifier.offset(y = topBarHeight))
+                    AdjustModes(vm, Modifier.align(Alignment.TopCenter).offset(y = topBarHeight + 52.dp))
                     AdjustmentMenu(vm, maxWidth, maxHeight)
                 }
                 // the adjustment's own panel rises from below the screen, and drops away
@@ -305,6 +392,15 @@ fun AppRoot(vm: CanvasViewModel) {
                     shownPanel[0]?.let {
                         when (it) {
                             Adjustment.HSB -> HsbPanel(vm, Modifier)
+                            Adjustment.BRIGHTNESS_CONTRAST -> BrightnessContrastPanel(vm, Modifier)
+                            Adjustment.BLACK_AND_WHITE -> BlackAndWhitePanel(vm, Modifier)
+                            Adjustment.COLOR_OFFSET -> ColorOffsetPanel(vm, Modifier)
+                            Adjustment.EXPOSURE -> ExposurePanel(vm, Modifier)
+                            Adjustment.UNSHARP_MASK -> UnsharpMaskPanel(vm, Modifier)
+                            Adjustment.FAST_LENS_BLUR -> FastLensBlurPanel(vm, Modifier)
+                            Adjustment.CAMERA_LENS_BLUR -> CameraLensBlurPanel(vm, Modifier)
+                            Adjustment.TRITONE -> TritonePanel(vm, Modifier)
+                            Adjustment.VIBRANCE -> VibrancePanel(vm, Modifier)
                             Adjustment.COLOR_BALANCE -> ColorBalancePanel(vm, Modifier)
                             Adjustment.CURVES -> CurvesPanel(vm, Modifier)
                             Adjustment.GRADIENT_MAP -> GradientMapPanel(vm, Modifier)
@@ -316,6 +412,10 @@ fun AppRoot(vm: CanvasViewModel) {
                             Adjustment.PERSPECTIVE_BLUR -> PerspectivePanel(vm, Modifier)
                             Adjustment.LIQUIFY -> LiquifyPanel(vm, maxWidth, maxHeight, Modifier)
                             Adjustment.PLUGIN -> PluginFilterPanel(vm, Modifier)
+                            Adjustment.DROP_SHADOW -> DropShadowPanel(vm, Modifier)
+                            Adjustment.LONG_SHADOW -> LongShadowPanel(vm, Modifier)
+                            Adjustment.THRESHOLD -> ThresholdPanel(vm, Modifier)
+                            Adjustment.REPEATER -> RepeaterPanel(vm, Modifier)
                             else -> Unit
                         }
                     }
@@ -326,6 +426,12 @@ fun AppRoot(vm: CanvasViewModel) {
                     enter = Motion.toolbarIn(),
                     exit = Motion.toolbarOut(),
                 ) { RecolorPanel(vm, Modifier) }
+                androidx.compose.animation.AnimatedVisibility(
+                    vm.partsSeparationLayerId != null,
+                    Modifier.align(Alignment.BottomCenter),
+                    enter = Motion.toolbarIn(),
+                    exit = Motion.toolbarOut(),
+                ) { PartsSeparationPanel(vm, Modifier) }
                 androidx.compose.animation.AnimatedVisibility(
                     vm.selecting && !vm.barsHidden,
                     Modifier.align(Alignment.BottomCenter),
@@ -439,9 +545,9 @@ internal fun ModelWarningsAlert(vm: CanvasViewModel) {
 
 /** The adjustments whose controls are a panel at the bottom of the screen. */
 private val BottomPanels = setOf(
-    Adjustment.HSB, Adjustment.COLOR_BALANCE, Adjustment.CURVES, Adjustment.GRADIENT_MAP, Adjustment.GLITCH, Adjustment.NOISE,
+    Adjustment.HSB, Adjustment.BRIGHTNESS_CONTRAST, Adjustment.BLACK_AND_WHITE, Adjustment.COLOR_OFFSET, Adjustment.EXPOSURE, Adjustment.UNSHARP_MASK, Adjustment.FAST_LENS_BLUR, Adjustment.CAMERA_LENS_BLUR, Adjustment.TRITONE, Adjustment.VIBRANCE, Adjustment.COLOR_BALANCE, Adjustment.CURVES, Adjustment.GRADIENT_MAP, Adjustment.GLITCH, Adjustment.NOISE,
     Adjustment.BLOOM, Adjustment.HALFTONE, Adjustment.CHROMATIC_ABERRATION, Adjustment.PERSPECTIVE_BLUR, Adjustment.LIQUIFY,
-    Adjustment.PLUGIN,
+    Adjustment.PLUGIN, Adjustment.DROP_SHADOW, Adjustment.LONG_SHADOW, Adjustment.REPEATER, Adjustment.THRESHOLD,
 )
 
 /**
@@ -466,19 +572,202 @@ private fun NoticeBand(vm: CanvasViewModel) {
         vm.noticeGone(n)
     }
     if (shown.value <= 0f && n == null) return
-    Box(Modifier.offset(y = Pc.BarHeight).fillMaxWidth().height(24.dp).clipToBounds()) {
-        // frosted over the canvas, as measured (a thin line under it doesn't show through); moved
-        // as it is placed, so the frost follows it
-        Box(
-            Modifier.fillMaxSize()
-                .offset { androidx.compose.ui.unit.IntOffset(0, kotlin.math.round(-(1f - shown.value) * 24.dp.toPx()).toInt()) }
-                .then(rememberFrost(0.dp)).background(NoticeFill),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(text, color = NoticeInk, fontSize = 13.sp, maxLines = 1)
+    val topBarHeight = Pc.BarHeight + WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    Box(
+        Modifier
+            .offset(y = topBarHeight)
+            .fillMaxWidth()
+            .height(24.dp)
+            .clipToBounds(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = Color.White,
+            fontSize = 13.sp,
+            maxLines = 1,
+            style = androidx.compose.ui.text.TextStyle(
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                shadow = androidx.compose.ui.graphics.Shadow(
+                    color = Color(0xCC000000),
+                    offset = androidx.compose.ui.geometry.Offset(0f, 1f),
+                    blurRadius = 4f,
+                ),
+            ),
+            modifier = Modifier
+                .offset {
+                    androidx.compose.ui.unit.IntOffset(
+                        0,
+                        kotlin.math.round(-(1f - shown.value) * 24.dp.toPx()).toInt(),
+                    )
+                }
+                .graphicsLayer { alpha = shown.value },
+        )
+    }
+}
+
+@Composable
+fun SpecialPenPanel(vm: CanvasViewModel, modifier: Modifier) {
+    androidx.compose.foundation.layout.Column(
+        modifier
+            .background(androidx.compose.ui.graphics.Color(0xFF2C2C2E), shape = RoundedCornerShape(12.dp))
+            .padding(8.dp)
+            .width(234.dp)
+    ) {
+        val modes = listOf<Pair<io.github.artcraftandroid.procraft.core.SpecialPenMode, String>>(
+            io.github.artcraftandroid.procraft.core.SpecialPenMode.LASSO_FILL to "Lasso Fill",
+            io.github.artcraftandroid.procraft.core.SpecialPenMode.LASSO_BUCKET to "Lasso Bucket",
+            io.github.artcraftandroid.procraft.core.SpecialPenMode.LASSO_ERASER to "Lasso Eraser",
+            io.github.artcraftandroid.procraft.core.SpecialPenMode.BUCKET_ERASER to "Bucket Eraser"
+        )
+        for (item in modes) {
+            val mode = item.first
+            val label = item.second
+            val selected = vm.specialPenMode == mode
+            androidx.compose.foundation.layout.Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .background(
+                        if (selected) androidx.compose.ui.graphics.Color(0xFF007AFF) else androidx.compose.ui.graphics.Color.Transparent,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .clickable { vm.selectSpecialPenMode(mode) }
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = label, 
+                    color = androidx.compose.ui.graphics.Color.White, 
+                    fontSize = 17.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+            }
         }
     }
 }
 
-private val NoticeFill = Color(0xC2424242)
-private val NoticeInk = Color(0xFFD7D7D7)
+@Composable
+fun ShapeToolPanel(vm: CanvasViewModel, modifier: Modifier) {
+    Popover(320.dp, modifier) {
+        androidx.compose.foundation.layout.Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "Shapes",
+                color = Pc.PanelTitle,
+                fontSize = 20.sp,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                modifier = Modifier.padding(start = 6.dp, bottom = 2.dp),
+            )
+            val shapes = listOf(
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.LINE to "Line",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.RECTANGLE to "Rectangle",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.ROUNDED_RECTANGLE to "Rounded",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.ELLIPSE to "Circle",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.TRIANGLE to "Triangle",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.POLYGON to "Polygon",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.STAR to "Star",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.TRAPEZOID to "Trapezoid",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.PARALLELOGRAM to "Parallelogram",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.DIAMOND to "Diamond",
+                io.github.artcraftandroid.procraft.core.ShapeToolKind.ARROW to "Arrow",
+            )
+            for (row in shapes.chunked(2)) {
+                androidx.compose.foundation.layout.Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                ) {
+                    for ((kind, label) in row) {
+                        val selected = vm.shapeToolKind == kind
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) Pc.Accent else Pc.ActionsGroup)
+                                .clickable { vm.selectShapeTool(kind) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) androidx.compose.ui.graphics.Color.White else Pc.ActionsRow,
+                                fontSize = 14.sp,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (row.size == 1) {
+                        Box(Modifier.weight(1f))
+                    }
+                }
+            }
+            if (vm.shapeToolKind == io.github.artcraftandroid.procraft.core.ShapeToolKind.POLYGON ||
+                vm.shapeToolKind == io.github.artcraftandroid.procraft.core.ShapeToolKind.STAR
+            ) {
+                val title = if (vm.shapeToolKind == io.github.artcraftandroid.procraft.core.ShapeToolKind.STAR) "Points" else "Sides"
+                androidx.compose.foundation.layout.Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                ) {
+                    Text("$title:${vm.shapeToolSides}", color = Pc.ActionsRow, fontSize = 14.sp)
+                    androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolSides(vm.shapeToolSides - 1) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("-", color = Pc.ActionsRow, fontSize = 18.sp) }
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolSides(vm.shapeToolSides + 1) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("+", color = Pc.ActionsRow, fontSize = 18.sp) }
+                    }
+                }
+            }
+            if (vm.shapeToolKind == io.github.artcraftandroid.procraft.core.ShapeToolKind.ROUNDED_RECTANGLE) {
+                val pct = (vm.shapeToolCornerRadius * 100f).toInt()
+                androidx.compose.foundation.layout.Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                ) {
+                    Text("Corner: $pct%", color = Pc.ActionsRow, fontSize = 14.sp)
+                    androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolCornerRadius(vm.shapeToolCornerRadius - 0.1f) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("-", color = Pc.ActionsRow, fontSize = 18.sp) }
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolCornerRadius(vm.shapeToolCornerRadius + 0.1f) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("+", color = Pc.ActionsRow, fontSize = 18.sp) }
+                    }
+                }
+            }
+            if (vm.shapeToolKind == io.github.artcraftandroid.procraft.core.ShapeToolKind.STAR) {
+                val pct = (vm.shapeToolInnerRatio * 100f).toInt()
+                androidx.compose.foundation.layout.Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                ) {
+                    Text("Inner: $pct%", color = Pc.ActionsRow, fontSize = 14.sp)
+                    androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolInnerRatio(vm.shapeToolInnerRatio - 0.05f) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("-", color = Pc.ActionsRow, fontSize = 18.sp) }
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolInnerRatio(vm.shapeToolInnerRatio + 0.05f) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("+", color = Pc.ActionsRow, fontSize = 18.sp) }
+                    }
+                }
+            }
+        }
+    }
+}

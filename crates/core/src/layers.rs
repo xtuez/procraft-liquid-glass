@@ -56,6 +56,8 @@ pub enum LayerType {
     Paint,
     Group,
     Mask,
+    Adjustment,
+    Text,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -154,6 +156,8 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
                 row(O::Invert, "Invert", None);
             }
         }
+        LayerType::Adjustment => {}
+        LayerType::Text => {}
         LayerType::Paint => {
             row(O::Select, "Select", None);
             row(O::Copy, "Copy", None);
@@ -283,8 +287,48 @@ pub fn grain_blend_modes() -> Vec<BlendModeInfo> {
         .collect()
 }
 
+fn deletion_is_invisible(doc: &Document, canvas: Option<&procraft_gpu::Canvas>, ids: &[LayerId]) -> bool {
+    ids.iter().all(|&id| {
+        let Some(l) = doc.layer(id) else { return true };
+        if matches!(l.kind, LayerKind::Group) {
+            return true;
+        }
+        !doc.in_picture(id) || canvas.is_some_and(|c| c.is_empty_layer(id))
+    })
+}
+
 #[uniffi::export]
 impl CanvasSession {
+    pub fn warm_current_layer(&self, id: u64) {
+        let target = LayerId(id);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        for _ in 0..1000 {
+            let more = {
+                let mut guard = self.shared.lock();
+                if guard.closed || guard.doc.current() != target {
+                    return;
+                }
+                // Yield to active navigation or strokes so pan/zoom never lags
+                if guard.needs_frame || guard.view_motion.is_some() || guard.stroke.is_some() {
+                    parking_lot::MutexGuard::unlock_fair(guard);
+                    std::thread::sleep(std::time::Duration::from_millis(32));
+                    continue;
+                }
+                let st = &mut *guard;
+                let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
+                    return;
+                };
+                let still_remaking = canvas.warm_caches_step(gpu, &st.doc);
+                parking_lot::MutexGuard::unlock_fair(guard);
+                still_remaking
+            };
+            if !more {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     /// Lets go of the GPU memory kept only to make later work quicker (spare textures, upload and
     /// readback buffers): for when the system is short of memory or the app is put away. Nothing
     /// shown changes; what is let go is made again when next wanted.
@@ -347,6 +391,55 @@ impl CanvasSession {
     pub fn layers(&self) -> Vec<LayerInfo> {
         let st = self.shared.lock();
         let current = st.doc.current();
+
+        // Cache layers by ID for O(1) lookups
+        let mut by_id = std::collections::HashMap::new();
+        for (i, l) in st.doc.layers().iter().enumerate() {
+            by_id.insert(l.id, (i, l));
+        }
+
+        // Helper functions that use the map for O(1) access
+        let layer_fn = |id| by_id.get(&id).map(|(_, l)| *l);
+
+        let depth_fn = |id: procraft_engine::document::LayerId| {
+            let mut steps = 0;
+            let mut p = layer_fn(id).and_then(|l| l.parent);
+            while let Some(pid) = p {
+                steps += 1;
+                p = layer_fn(pid).and_then(|l| l.parent);
+            }
+            steps
+        };
+
+        let group_of_fn = |id: procraft_engine::document::LayerId| {
+            let l = layer_fn(id)?;
+            let l = match l.kind {
+                procraft_engine::document::LayerKind::Mask => {
+                    layer_fn(l.parent?)
+                        .filter(|o| matches!(o.kind, procraft_engine::document::LayerKind::Paint))?
+                }
+                _ => l,
+            };
+            l.parent.filter(|p| {
+                *p != l.id && layer_fn(*p).is_some_and(|g| matches!(g.kind, procraft_engine::document::LayerKind::Group))
+            })
+        };
+
+        let locked_groups_fn = |id: procraft_engine::document::LayerId| {
+            let mut groups = Vec::new();
+            let mut p = group_of_fn(id);
+            while let Some(g) = p {
+                groups.push(g);
+                p = group_of_fn(g);
+            }
+            groups.retain(|g| layer_fn(*g).is_some_and(|l| l.locked));
+            groups
+        };
+
+        let is_locked_fn = |id: procraft_engine::document::LayerId| {
+            layer_fn(id).is_some_and(|l| l.locked) || !locked_groups_fn(id).is_empty()
+        };
+
         st.doc
             .layers()
             .iter()
@@ -359,28 +452,30 @@ impl CanvasSession {
                 blend: l.blend.id(),
                 alpha_lock: l.alpha_lock,
                 clipped: l.clipped,
-                locked: st.doc.is_locked(l.id),
+                locked: is_locked_fn(l.id),
                 current: l.id == current,
                 picked: st.doc.is_picked(l.id),
                 reference: l.reference,
                 private: l.private,
                 assisted: st.doc.is_assisted(l.id),
                 kind: match l.kind {
-                    LayerKind::Paint => LayerType::Paint,
-                    LayerKind::Group => LayerType::Group,
-                    LayerKind::Mask => LayerType::Mask,
+                    procraft_engine::document::LayerKind::Paint => LayerType::Paint,
+                    procraft_engine::document::LayerKind::Text(_) => LayerType::Text,
+                    procraft_engine::document::LayerKind::Group => LayerType::Group,
+                    procraft_engine::document::LayerKind::Mask => LayerType::Mask,
+                    procraft_engine::document::LayerKind::Adjustment => LayerType::Adjustment,
                 },
                 parent: match l.kind {
-                    LayerKind::Mask => l.parent.map(|p| p.0),
-                    _ => st.doc.group_of(l.id).map(|g| g.0),
+                    procraft_engine::document::LayerKind::Mask => l.parent.map(|p| p.0),
+                    _ => group_of_fn(l.id).map(|g| g.0),
                 },
                 collapsed: l.collapsed,
                 text: l.text.is_some(),
-                depth: u32::try_from(st.doc.depth(l.id)).unwrap_or(u32::MAX),
+                depth: u32::try_from(depth_fn(l.id)).unwrap_or(u32::MAX),
                 soloed_out: st.doc.soloed_out(l.id),
                 // as measured, not onto a locked layer: both left out of its menu then
-                can_merge: st.doc.merge_target(l.id).is_some_and(|b| !st.doc.is_locked(b)),
-                can_combine: l.kind != LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !st.doc.is_locked(b)),
+                can_merge: st.doc.merge_target(l.id).is_some_and(|b| !is_locked_fn(b)),
+                can_combine: l.kind != procraft_engine::document::LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !is_locked_fn(b)),
                 can_clip: st.doc.can_clip(l.id),
             })
             .collect()
@@ -396,46 +491,57 @@ impl CanvasSession {
     /// A new empty layer above the current one, made current; 0 when the canvas has no room for
     /// another (see [`Document::layer_cap`]).
     pub fn add_layer(&self) -> u64 {
-        self.change("new layer", |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
+        self.change_clean("new layer", |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
+    }
+
+    /// A new adjustment layer above the current one.
+    pub fn add_adjustment_layer(&self) -> u64 {
+        self.change_clean("new adjustment layer", |d| d.has_room(1).then(|| d.add_adjustment_layer().0)).unwrap_or(0)
     }
 
     /// Makes `id` the layer painting goes to, and the only one chosen (no picks): an undo step,
     /// unless nothing changes.
     pub fn select_layer(&self, id: u64) -> bool {
         let id = LayerId(id);
-        {
-            let st = self.shared.lock();
-            if st.doc.current() == id && st.doc.picked().is_empty() {
-                return st.doc.layer(id).is_some();
-            }
-        }
-        let ok = self
-            .change("select layer", |d| {
-                d.clear_picks();
-                d.set_current(id).then_some(())
-            })
-            .is_some();
-        // the onion skins follow the current frame
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if ok
-            && st.doc.animation.is_some()
-            && let Some(c) = st.canvas.as_mut()
-        {
-            c.invalidate();
+        if st.doc.current() == id && st.doc.picked().is_empty() {
+            return st.doc.layer(id).is_some();
+        }
+        st.finish_stroke();
+        st.settle();
+        let before = st.doc.clone();
+        st.doc.clear_picks();
+        if !st.doc.set_current(id) {
+            return false;
+        }
+        let animated = st.doc.animation.is_some();
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step("select layer");
+            if animated {
+                canvas.record_document(before);
+            } else {
+                canvas.record_document_clean(before);
+            }
+        }
+        st.revision += 1;
+        if animated {
+            if let Some(c) = st.canvas.as_mut() {
+                c.invalidate();
+            }
             self.shared.frame(st);
         }
-        ok
+        true
     }
 
     /// Picks layer `id` to act on with the current one, or unpicks it: an undo step.
     pub fn pick_layer(&self, id: u64) -> bool {
-        self.change("pick layer", |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
+        self.change_clean("pick layer", |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
     }
 
     /// Picks every layer: an undo step.
     pub fn pick_all_layers(&self) -> bool {
-        self.change("select all layers", |d| d.pick_all().then_some(())).is_some()
+        self.change_clean("select all layers", |d| d.pick_all().then_some(())).is_some()
     }
 
     /// The current and picked layers, bottom first.
@@ -456,6 +562,7 @@ impl CanvasSession {
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
+        st.flush();
         let before = st.doc.clone();
         let mut trial = st.doc.clone();
         let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -478,9 +585,48 @@ impl CanvasSession {
         self.shared.lock().doc.chosen_locked()
     }
 
+
+
     /// Removes the current and picked layers (the last layer stays); nothing while one is locked.
     pub fn delete_picked(&self) -> bool {
-        self.change("delete layers", |d| d.delete_chosen().then_some(())).is_some()
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+
+        if st.doc.chosen_locked() {
+            return false;
+        }
+
+        let before = st.doc.clone();
+
+        let mut gone = Vec::new();
+        let chosen = st.doc.chosen();
+        for &id in &chosen {
+            gone.push(id);
+            if let Some(mask) = st.doc.mask_of(id) { gone.push(mask); }
+            if matches!(st.doc.layer(id).map(|l| &l.kind), Some(LayerKind::Group)) {
+                gone.extend(st.doc.contents(id));
+            }
+        }
+
+        let clean = deletion_is_invisible(&before, st.canvas.as_ref(), &gone);
+        let out = st.doc.delete_chosen();
+        if out {
+            if let Some(canvas) = st.canvas.as_mut() {
+                canvas.name_next_step("delete layers");
+                if clean {
+                    canvas.record_document_clean(before);
+                } else {
+                    canvas.record_document(before);
+                }
+            }
+            st.revision += 1;
+            self.shared.frame(st);
+            true
+        } else {
+            false
+        }
     }
 
     /// Merges the picked layers above the bottom one of what is chosen into it.
@@ -496,11 +642,40 @@ impl CanvasSession {
     }
 
     pub fn delete_layer(&self, id: u64) -> bool {
-        self.change("delete layer", |d| {
-            let unlocked = d.layer(LayerId(id)).is_some() && !d.is_locked(LayerId(id));
-            (unlocked && d.delete_layer(LayerId(id))).then_some(())
-        })
-        .is_some()
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+
+        let id = LayerId(id);
+        let unlocked = st.doc.layer(id).is_some() && !st.doc.is_locked(id);
+        if !unlocked { return false; }
+
+        let before = st.doc.clone();
+
+        let mut gone = vec![id];
+        if let Some(mask) = st.doc.mask_of(id) { gone.push(mask); }
+        if matches!(st.doc.layer(id).map(|l| &l.kind), Some(LayerKind::Group)) {
+            gone.extend(st.doc.contents(id));
+        }
+
+        let clean = deletion_is_invisible(&before, st.canvas.as_ref(), &gone);
+        let out = st.doc.delete_layer(id);
+        if out {
+            if let Some(canvas) = st.canvas.as_mut() {
+                canvas.name_next_step("delete layer");
+                if clean {
+                    canvas.record_document_clean(before);
+                } else {
+                    canvas.record_document(before);
+                }
+            }
+            st.revision += 1;
+            self.shared.frame(st);
+            true
+        } else {
+            false
+        }
     }
 
     /// A copy just above `id` (a layer with its mask, a group with everything in it), made
@@ -907,6 +1082,7 @@ impl CanvasSession {
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
+        st.flush();
         let before = st.doc.clone();
         let unit = st.doc.layer(LayerId(id)).map_or(0, |_| {
             st.doc
@@ -1023,6 +1199,22 @@ impl CanvasSession {
         Some(out)
     }
 
+    pub(crate) fn change_clean<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        let before = st.doc.clone();
+        let out = f(&mut st.doc)?;
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(name);
+            canvas.record_document_clean(before);
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+        Some(out)
+    }
+
     /// A change made continuously, called `name` by undo and redo: shown at once, recorded as one
     /// step when `done`.
     pub(crate) fn change_live(&self, name: &str, done: bool, f: impl FnOnce(&mut Document) -> bool) -> bool {
@@ -1036,7 +1228,7 @@ impl CanvasSession {
         st.pending_doc.get_or_insert(before);
         st.pending_name = Some(name.to_owned());
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.invalidate();
+            canvas.mark_dirty();
         }
         if done {
             st.settle();
@@ -1164,5 +1356,62 @@ mod tests {
         let mut expected = vec![middle, mask];
         expected.sort_unstable();
         assert_eq!(with, expected);
+    }
+    #[test]
+    fn duplicate_layer_and_separate_parts_not_blank() {
+        use procraft_engine::document::LayerId;
+        use procraft_engine::geom::IRect;
+
+        let s = CanvasSession::new(100, 100);
+        let id_raw = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let new_id = st.doc.add_layer();
+            st.doc.rename(new_id, "Imported");
+            let mut pixels = vec![0u8; 100 * 100 * 4];
+            for i in 0..100 * 100 {
+                pixels[i * 4] = 255;
+                pixels[i * 4 + 3] = 255;
+            }
+            if let Some(canvas) = st.canvas.as_mut() {
+                canvas.put_layer(new_id, pixels);
+            }
+            st.doc.set_current(new_id);
+            new_id.0
+        };
+
+        // 1. Test duplicate
+        let dup_id = s.duplicate_layer(id_raw).expect("Duplicate failed");
+
+        // Check duplicate pixels
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let bounds = IRect::new(0, 0, 100, 100);
+            let dup_pixels = st.layer_part(LayerId(dup_id), bounds).expect("No pixels for duplicate");
+            assert!(dup_pixels.iter().any(|&x| x > 0), "Duplicated layer should not be blank");
+        }
+
+        // 2. Test separate
+        let num_parts = s.separate_layer_parts(id_raw, 0.25, 16);
+        assert!(num_parts > 0, "Should have created some parts");
+
+        let mut found_non_empty = false;
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let bounds = IRect::new(0, 0, 100, 100);
+            let ids: Vec<_> = st.doc.layer_ids().collect();
+            for l in ids {
+                let name = st.doc.layer(l).map(|x| x.name.clone()).unwrap_or_default();
+                if name.starts_with("Part ") {
+                    let p = st.layer_part(l, bounds).expect("No pixels for part");
+                    if p.iter().any(|&x| x > 0) {
+                        found_non_empty = true;
+                    }
+                }
+            }
+        }
+        assert!(found_non_empty, "Separated layers should not be blank");
     }
 }

@@ -116,7 +116,7 @@ private val PickReach = 72.dp
 private fun BrushName(name: String, selected: Boolean, shaded: Boolean, modifier: Modifier) {
     Text(
         name,
-        color = if (selected) Color.White else Pc.PanelTitle,
+        color = if (selected) Color.White else if (Pc.light) Color.Black else Color.White,
         fontSize = 14.sp,
         fontWeight = FontWeight.SemiBold,
         maxLines = 1,
@@ -131,7 +131,7 @@ private val NamePill = Color(0x80000000)
 /** The search field with the space above and below it, which scrolls away with the lists. */
 private val SearchBlock = 60.dp
 private val SearchFill = Color(0x1F767680)
-private val SearchHint = Color(0x4DEBEBF5)
+private val SearchHint = Color(0x9DEBEBF5)
 private val ResultFill = Color(0x14FFFFFF)
 
 /**
@@ -217,7 +217,13 @@ private fun SearchResults(vm: CanvasViewModel, query: String) {
                     .background(if (selected) Pc.RowSelected else ResultFill)
                     .clickable { vm.chooseBrush(b) },
             ) {
-                preview?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                preview?.let { 
+                    Image(
+                        it, contentDescription = null, contentScale = ContentScale.Crop, 
+                        colorFilter = if (!selected) androidx.compose.ui.graphics.ColorFilter.tint(Color.Black.copy(alpha = 0.55f), androidx.compose.ui.graphics.BlendMode.SrcIn) else null,
+                        modifier = Modifier.fillMaxSize()
+                    ) 
+                }
                 BrushName(b.name, selected, vm.shadedNames[key] == true, Modifier.padding(start = 14.dp, top = 11.dp, end = 10.dp))
             }
         }
@@ -230,7 +236,7 @@ private fun SearchResults(vm: CanvasViewModel, query: String) {
  * it onto a set or to another place in its own, and add brushes and sets with the plus.
  */
 @Composable
-fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier) {
+fun BrushLibrary(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val sets = vm.brushSets
     // the Recent set, or one of the library's
     val recent = vm.shownSet == RECENT_SET
@@ -316,10 +322,11 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         }
     }
 
-    Popover(LibraryWidth, arrowX, modifier) {
+    Popover(LibraryWidth, modifier) {
         PanelHeader(
             when (vm.tool) {
                 ToolKind.ERASE -> "Erase library"
+                ToolKind.BLUR -> "Blur library"
                 ToolKind.SMUDGE -> "Smudge library"
                 else -> "Brush library"
             },
@@ -395,7 +402,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                                 .clickable { if (recent) recentMenu = true else vm.showSet(RECENT_SET) },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val ink = if (recent) Color.White else Pc.PanelTitle
+                            val ink = if (recent) Color.White else if (Pc.light) Color.Black else Color.White
                             Icon(PcIcons.RecentSet, contentDescription = null, tint = ink, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
                             Text("Recent", color = ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 1.dp, end = 8.dp))
                         }
@@ -446,7 +453,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                                 .clickable { if (selected) setMenu = i else vm.showSet(i) },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val ink = if (selected) Color.White else Pc.PanelTitle
+                            val ink = if (selected) Color.White else if (Pc.light) Color.Black else Color.White
                             // a 40 frame centred 24 in
                             Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = ink, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
                             val nameModifier = Modifier.padding(start = 1.dp, end = 8.dp)
@@ -613,7 +620,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                                             )
                                         }
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(if (selected) Pc.RowSelected else if (picked) PickedBrush else Color.Transparent)
+                                        .background(if (selected) Pc.RowSelected else if (picked) PickedBrush else Pc.LayerRow)
                                         .clickable {
                                             // with a brush swiped open, a tap only closes it
                                             if (vm.swipedBrush != null) {
@@ -636,7 +643,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                                         // the samples are drawn white: dark on the light interface's cells
                                         Image(
                                             it, contentDescription = null, contentScale = ContentScale.Crop,
-                                            colorFilter = if (Pc.light && !selected) androidx.compose.ui.graphics.ColorFilter.tint(Color.Black, androidx.compose.ui.graphics.BlendMode.SrcIn) else null,
+                                            colorFilter = if (!selected) androidx.compose.ui.graphics.ColorFilter.tint(if (Pc.light) Color.Black.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.55f), androidx.compose.ui.graphics.BlendMode.SrcIn) else null,
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     }

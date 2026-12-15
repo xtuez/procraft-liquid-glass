@@ -636,6 +636,7 @@ fn add_item(
                 text: None,
                 private: false,
                 assisted: false,
+                adjustment_data: None,
             });
         }
         _ => {
@@ -667,6 +668,7 @@ fn add_item(
                 text,
                 private: item.bool("private").unwrap_or(false),
                 assisted: item.bool("perspectiveAssisted").unwrap_or(false),
+                adjustment_data: None,
             });
             if !uuid.is_empty() {
                 pixels.push((lid, canvas.pixels(&uuid, 4, 0)?));
@@ -690,6 +692,7 @@ fn add_item(
                     text: None,
                     private: false,
                     assisted: false,
+                    adjustment_data: None,
                 });
                 if let Some(m) = mask.string("UUID") {
                     // a mask stores only the tiles painted on: the rest shows the layer
@@ -1047,7 +1050,12 @@ fn resolution_number(name: &str) -> Option<u8> {
 
 /// The ids of what is directly in `group` (or at the top), top first; masks left out.
 fn top_first(doc: &Document, group: Option<LayerId>) -> Vec<LayerId> {
-    doc.layers().iter().rev().filter(|l| l.kind != LayerKind::Mask && l.parent == group).map(|l| l.id).collect()
+    doc.layers()
+        .iter()
+        .rev()
+        .filter(|l| !matches!(l.kind.clone(), LayerKind::Mask) && l.parent == group)
+        .map(|l| l.id)
+        .collect()
 }
 
 /// Writes a layer (with its mask and tiles) or a group (with what it holds); gives its record.
@@ -1063,7 +1071,7 @@ fn write_item(
     let doc = e.document;
     let (w, h) = (doc.width(), doc.height());
     let Some(l) = doc.layer(id) else { return Builder::null() };
-    if l.kind == LayerKind::Group {
+    if matches!(l.kind.clone(), LayerKind::Group) {
         let children: Vec<Value> = top_first(doc, Some(id))
             .into_iter()
             .map(|c| write_item(b, zip, uuids, e, doc_ref, c, [&mut *selected, &mut *sampled]))
@@ -1574,7 +1582,7 @@ mod tests {
         let d = &back.document;
         assert_eq!((d.width(), d.height()), (w, h));
         assert!((d.background[2] - 0.6).abs() < 1e-6);
-        let kinds: Vec<(LayerKind, &str)> = d.layers().iter().map(|l| (l.kind, l.name.as_str())).collect();
+        let kinds: Vec<(LayerKind, &str)> = d.layers().iter().map(|l| (l.kind.clone(), l.name.as_str())).collect();
         assert_eq!(kinds, [(LayerKind::Paint, "Sketch"), (LayerKind::Mask, "Layer Mask"), (LayerKind::Paint, "Ink")]);
         let sk = d.layers().first().unwrap();
         assert_eq!((sk.blend, sk.opacity), (BlendMode::Multiply, 0.75));
@@ -1676,7 +1684,7 @@ mod tests {
         let zip = ZipReader::new(&bytes).unwrap();
         assert_eq!(zip.names().filter(|n| n.ends_with(".lz4")).count(), 7);
         let back = read(&bytes).unwrap();
-        let m = back.document.layers().iter().find(|l| l.kind == LayerKind::Mask).unwrap();
+        let m = back.document.layers().iter().find(|l| l.kind.clone() == LayerKind::Mask).unwrap();
         assert_eq!(back.pixels.iter().find(|(id, _)| *id == m.id).unwrap().1, grey);
         assert_eq!(bounds(&grey, w, h, 4, 255), [10.0, 496.0, 10.0, 4.0]);
     }
@@ -1776,12 +1784,12 @@ mod tests {
         let back = read(&bytes).unwrap();
         let d = &back.document;
         assert_eq!(back.name, "Untitled Artwork");
-        let group = d.layers().iter().find(|l| l.kind == LayerKind::Group).unwrap();
+        let group = d.layers().iter().find(|l| matches!(l.kind.clone(), LayerKind::Group)).unwrap();
         assert_eq!(group.name, "Pair");
         assert!(group.collapsed);
         // the same tree: kinds, and which group each sits in, bottom first
         let shape = |d: &Document| {
-            d.layers().iter().map(|l| (l.kind, l.parent.and_then(|p| d.index_of(p)))).collect::<Vec<_>>()
+            d.layers().iter().map(|l| (l.kind.clone(), l.parent.and_then(|p| d.index_of(p)))).collect::<Vec<_>>()
         };
         assert_eq!(shape(d), shape(&doc));
     }
@@ -1797,7 +1805,7 @@ mod tests {
         assert!(doc.finish_merge_down(g) && doc.finish_merge_down(g));
         assert_eq!(doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [a, g]);
         let mut pixels = HashMap::new();
-        for l in doc.layers().iter().filter(|l| l.kind != LayerKind::Group) {
+        for l in doc.layers().iter().filter(|l| l.kind.clone() != LayerKind::Group) {
             pixels.insert(l.id, vec![0u8; 64 * 64 * 4]);
         }
         let bytes = write(&Export {
@@ -1815,7 +1823,7 @@ mod tests {
             reference_picture: None,
         });
         let back = read(&bytes).unwrap();
-        let kinds = |d: &Document| d.layers().iter().map(|l| l.kind).collect::<Vec<_>>();
+        let kinds = |d: &Document| d.layers().iter().map(|l| l.kind.clone()).collect::<Vec<_>>();
         assert_eq!(kinds(&back.document), kinds(&doc));
         assert!(back.document.contents(back.document.layers().last().unwrap().id).is_empty());
     }
@@ -2170,7 +2178,7 @@ mod tests {
             "{} x {}, layers {:?}",
             back.document.width(),
             back.document.height(),
-            back.document.layers().iter().map(|l| (&l.name, l.kind, l.blend)).collect::<Vec<_>>()
+            back.document.layers().iter().map(|l| (&l.name, l.kind.clone(), l.blend)).collect::<Vec<_>>()
         );
         assert!(!back.pixels.is_empty());
         // and, if asked, the first layer's coverage as a picture to look at
@@ -2192,7 +2200,7 @@ mod tests {
             let bg = doc.background.map(|c| (c * 255.0).round() as u8);
             let mut composite: Vec<u8> =
                 (0..doc.width() * doc.height()).flat_map(|_| [bg[0], bg[1], bg[2], 255]).collect();
-            for layer in doc.layers().iter().filter(|l| l.kind == LayerKind::Paint && l.visible) {
+            for layer in doc.layers().iter().filter(|l| l.kind.clone() == LayerKind::Paint && l.visible) {
                 let Some((_, px)) = back.pixels.iter().find(|(id, _)| *id == layer.id) else { continue };
                 for (d, s) in composite.as_chunks_mut::<4>().0.iter_mut().zip(px.as_chunks::<4>().0) {
                     let keep = 255 - u32::from(s[3]);

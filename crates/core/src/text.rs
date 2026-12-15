@@ -44,6 +44,13 @@ pub struct TextInfo {
     pub x: f32,
     pub y: f32,
     pub width: f32,
+    pub fill_enabled: bool,
+    pub fill_weight_pt: f32,
+    pub stroke_enabled: bool,
+    pub stroke_width_pt: f32,
+    pub stroke_r: f32,
+    pub stroke_g: f32,
+    pub stroke_b: f32,
 }
 
 impl From<&LayerText> for TextInfo {
@@ -74,6 +81,13 @@ impl From<&LayerText> for TextInfo {
             x: t.origin[0],
             y: t.origin[1],
             width: t.width,
+            fill_enabled: t.fill_enabled,
+            fill_weight_pt: t.fill_weight_pt,
+            stroke_enabled: t.stroke_enabled,
+            stroke_width_pt: t.stroke_width_pt,
+            stroke_r: t.stroke_color[0],
+            stroke_g: t.stroke_color[1],
+            stroke_b: t.stroke_color[2],
         }
     }
 }
@@ -103,6 +117,11 @@ impl From<TextInfo> for LayerText {
             color: [t.r, t.g, t.b],
             origin: [t.x, t.y],
             width: t.width,
+            fill_enabled: t.fill_enabled,
+            fill_weight_pt: t.fill_weight_pt,
+            stroke_enabled: t.stroke_enabled,
+            stroke_width_pt: t.stroke_width_pt,
+            stroke_color: [t.stroke_r, t.stroke_g, t.stroke_b],
         }
     }
 }
@@ -283,6 +302,42 @@ impl CanvasSession {
         let Some(layer) = st.text_edit.as_ref().map(|e| e.layer) else { return false };
         let Some(canvas) = st.canvas.as_mut() else { return false };
         canvas.put_layer(layer, rgba);
+        self.shared.frame(st);
+        true
+    }
+
+    /// Memperbarui area persegi panjang (x, y, width, height) pada layer teks yang sedang diedit.
+    pub fn put_text_region(&self, x: i32, y: i32, width: u32, height: u32, rgba: Vec<u8>) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(layer) = st.text_edit.as_ref().map(|e| e.layer) else { return false };
+        let (cw, ch) = (st.doc.width() as i32, st.doc.height() as i32);
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = x.saturating_add(width as i32).min(cw);
+        let y1 = y.saturating_add(height as i32).min(ch);
+        if x1 <= x0 || y1 <= y0 {
+            self.shared.frame(st);
+            return true;
+        }
+        let uw = (x1 - x0) as u32;
+        let uh = (y1 - y0) as u32;
+        let src_stride = width as usize * 4;
+        let dst_stride = uw as usize * 4;
+        let mut cropped = Vec::with_capacity(dst_stride * uh as usize);
+        for row in 0..uh as usize {
+            let sy = (y0 - y) as usize + row;
+            let sx = (x0 - x) as usize * 4;
+            let start = sy * src_stride + sx;
+            if let Some(slice) = rgba.get(start..start + dst_stride) {
+                cropped.extend_from_slice(slice);
+            } else {
+                cropped.extend(std::iter::repeat_n(0u8, dst_stride));
+            }
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.put_layer_region(layer, x0 as u32, y0 as u32, uw, uh, cropped);
+        }
         self.shared.frame(st);
         true
     }
@@ -563,6 +618,13 @@ mod tests {
             x: 100.0,
             y: 50.0,
             width: 200.0,
+            fill_enabled: false,
+            fill_weight_pt: 0.0,
+            stroke_enabled: false,
+            stroke_width_pt: 0.0,
+            stroke_r: 0.0,
+            stroke_g: 0.0,
+            stroke_b: 0.0,
         }
     }
 

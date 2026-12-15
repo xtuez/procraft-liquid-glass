@@ -228,10 +228,8 @@ private fun LightSettings(
     val top = if (above) y - reach - Pc.ArrowHeight - SettingsHeight else y + reach
     Popover(
         SettingsWidth,
-        (x - left).coerceIn(28.dp, SettingsWidth - 28.dp),
         Modifier.offset(left, top).pointerInput(Unit) { detectTapGestures { } },
         fill = SettingsFill,
-        side = if (above) ArrowSide.BOTTOM else ArrowSide.TOP,
     ) {
         Text("Light Settings", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 5.dp).height(40.dp))
         Column(Modifier.padding(horizontal = 10.dp)) {
@@ -344,7 +342,7 @@ private fun PillButton(label: String, width: androidx.compose.ui.unit.Dp, lit: B
 /** The Environment popover: Show Environment, Exposure, and the environments, the one lighting the model blue. */
 @Composable
 private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
-    Popover(350.dp, 0.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, fill = PopoverFill, side = ArrowSide.NONE) {
+    Popover(350.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, fill = PopoverFill) {
         Text("Environment", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 26.dp, top = 8.dp).height(40.dp))
         Column(Modifier.padding(horizontal = 10.dp)) {
             Spacer(Modifier.height(13.dp))

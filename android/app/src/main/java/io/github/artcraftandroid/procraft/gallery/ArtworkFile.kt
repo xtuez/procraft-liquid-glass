@@ -16,7 +16,7 @@ object ArtworkFile {
     fun read(input: InputStream, dir: File): Boolean {
         val root = dir.canonicalFile
         var found = false
-        ZipInputStream(input.buffered()).use { zip ->
+        ZipInputStream(input.buffered(64 * 1024)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 val name = entry.name
@@ -28,7 +28,7 @@ object ArtworkFile {
                 val target = File(root, name).canonicalFile
                 if (!target.path.startsWith(root.path + File.separator)) continue
                 target.parentFile?.mkdirs()
-                target.outputStream().use { zip.copyTo(it) }
+                target.outputStream().buffered(64 * 1024).use { zip.copyTo(it, bufferSize = 64 * 1024) }
                 if (name == "artwork.json") found = true
             }
         }

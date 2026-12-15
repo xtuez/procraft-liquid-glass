@@ -635,7 +635,7 @@ impl Reference {
             self.press = None;
             let to = local(t.center_pos);
             let from = to - t.translation_delta;
-            self.set_view(reference_view_pinched(self.view(), sizes, from.x, from.y, to.x, to.y, t.zoom_delta));
+            self.set_view(reference_view_pinched(self.view(), sizes, from.x, from.y, to.x, to.y, t.zoom_delta, 0.0));
             return None;
         }
         if touched.hovered()
@@ -643,7 +643,7 @@ impl Reference {
             && let Some(p) = pointer
         {
             let p = local(p);
-            self.set_view(reference_view_pinched(self.view(), sizes, p.x, p.y, p.x, p.y, spread));
+            self.set_view(reference_view_pinched(self.view(), sizes, p.x, p.y, p.x, p.y, spread, 0.0));
         }
         if touched.is_pointer_button_down_on()
             && self.press.is_none()
@@ -673,7 +673,7 @@ impl Reference {
             let d = touched.drag_delta();
             let to = local(now);
             let from = to - d;
-            self.set_view(reference_view_pinched(self.view(), sizes, from.x, from.y, to.x, to.y, 1.0));
+            self.set_view(reference_view_pinched(self.view(), sizes, from.x, from.y, to.x, to.y, 1.0, 0.0));
         }
         None
     }

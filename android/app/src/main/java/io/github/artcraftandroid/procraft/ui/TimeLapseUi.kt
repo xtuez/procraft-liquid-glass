@@ -36,7 +36,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
 // the canvas's surround and grid, light with the light interface
-private val ReplayFill get() = if (Pc.light) Color(0xFFCED1D2) else Color(0xFF252525)
+private val ReplayFill get() = if (Pc.light) Color(0xFFCED1D2) else Color(0xFF000000)
 private val GridLine get() = if (Pc.light) Color(0xFFCACDCE) else Color(0xFF2E2E2E)
 
 /**

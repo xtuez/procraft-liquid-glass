@@ -41,6 +41,10 @@ pub enum Trigger {
     PenSqueeze,
     Hold,
     Scrub,
+    FocusPenMultiTap,
+    FocusPenTapHold,
+    FocusPenMultiTapHold,
+    FocusPenPinch,
 }
 
 /// One switch on a page: its name (a trigger's, or a setting of its own), what it says and does,
@@ -72,7 +76,7 @@ const PURPOSES: [(GesturePurpose, &str, &str, &str); 12] = [
 ];
 
 /// Each trigger's name as kept and its label.
-const TRIGGERS: [(Trigger, &str, &str); 11] = [
+const TRIGGERS: [(Trigger, &str, &str); 15] = [
     (Trigger::TapModify, "TAP_MODIFY", "Tap □"),
     (Trigger::Touch, "TOUCH", "Touch"),
     (Trigger::Pen, "PEN", "Pen"),
@@ -84,6 +88,10 @@ const TRIGGERS: [(Trigger, &str, &str); 11] = [
     (Trigger::PenSqueeze, "PEN_SQUEEZE", "Pen second button"),
     (Trigger::Hold, "HOLD", "Touch and hold"),
     (Trigger::Scrub, "SCRUB", "Scrub"),
+    (Trigger::FocusPenMultiTap, "FOCUS_PEN_MULTI_TAP", "Focus Pen: Multi-tap"),
+    (Trigger::FocusPenTapHold, "FOCUS_PEN_TAP_HOLD", "Focus Pen: Tap and hold"),
+    (Trigger::FocusPenMultiTapHold, "FOCUS_PEN_MULTI_TAP_HOLD", "Focus Pen: Multi-tap and hold"),
+    (Trigger::FocusPenPinch, "FOCUS_PEN_PINCH", "Focus Pen: Pinch"),
 ];
 
 /// The shortest and longest delay, seconds.
@@ -144,7 +152,7 @@ pub fn gesture_purposes() -> Vec<GesturePurpose> {
 #[uniffi::export]
 pub fn gesture_options(purpose: GesturePurpose) -> Vec<GestureOption> {
     use Trigger as T;
-    match purpose {
+    let mut options = match purpose {
         GesturePurpose::Smudge => vec![
             opt(T::Touch, "Finger strokes smudge", false),
             opt(T::Pen, "Pen strokes smudge", false),
@@ -233,12 +241,12 @@ pub fn gesture_options(purpose: GesturePurpose) -> Vec<GestureOption> {
             false,
         )],
         GesturePurpose::General => vec![
-            own("FINGER_PAINT", "Painting with a finger", "One finger paints as the pen does", true, false),
+            own("FINGER_PAINT", "Painting with a finger", "One finger paints as the pen does", false, false),
             own(
                 "ONE_FINGER_PAN",
                 "Move the canvas with one finger",
                 "One finger drags the canvas instead of painting; the pen still paints",
-                false,
+                true,
                 false,
             ),
             own(
@@ -257,7 +265,29 @@ pub fn gesture_options(purpose: GesturePurpose) -> Vec<GestureOption> {
                 false,
             ),
         ],
+    };
+
+    if purpose != GesturePurpose::Hover && purpose != GesturePurpose::General {
+        let action = match purpose {
+            GesturePurpose::Smudge => "smudge",
+            GesturePurpose::Erase => "erase",
+            GesturePurpose::Assisted => "turn drawing assist on or off",
+            GesturePurpose::Eyedropper => "open the eyedropper",
+            GesturePurpose::Quickshape => "turn the last stroke into a shape",
+            GesturePurpose::Quickmenu => "open the quick menu",
+            GesturePurpose::FullScreen => "show or hide the interface",
+            GesturePurpose::ClearLayer => "clear the layer",
+            GesturePurpose::CopyPaste => "open the copy and paste menu",
+            GesturePurpose::LayerSelect => "pick the layer drawn there",
+            _ => "",
+        };
+        options.push(opt(T::FocusPenMultiTap, &format!("Focus Pen multi-tap to {action}"), false));
+        options.push(opt(T::FocusPenTapHold, &format!("Focus Pen tap and hold to {action}"), false));
+        options.push(opt(T::FocusPenMultiTapHold, &format!("Focus Pen multi-tap and hold to {action}"), false));
+        options.push(opt(T::FocusPenPinch, &format!("Focus Pen pinch to {action}"), false));
     }
+
+    options
 }
 
 /// A trigger's label.
@@ -447,6 +477,10 @@ impl GestureSettings {
             three_swipe: action(self.purpose_of(Trigger::ThreeSwipe)),
             pen_button: action(self.purpose_of(Trigger::PenDoubleTap)),
             pen_second_button: action(self.purpose_of(Trigger::PenSqueeze)),
+            focus_pen_multi_tap: action(self.purpose_of(Trigger::FocusPenMultiTap)),
+            focus_pen_tap_hold: action(self.purpose_of(Trigger::FocusPenTapHold)),
+            focus_pen_multi_tap_hold: action(self.purpose_of(Trigger::FocusPenMultiTapHold)),
+            focus_pen_pinch: action(self.purpose_of(Trigger::FocusPenPinch)),
             scrub: self.is_on(GesturePurpose::ClearLayer, "SCRUB".to_owned()),
             hover_touch: self.is_on(GesturePurpose::Hover, "HOVER_TOUCH".to_owned()),
             hold_ms: f64::from(self.delay(hold.unwrap_or(GesturePurpose::Eyedropper))) * 1000.0,

@@ -1,6 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
@@ -36,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
@@ -47,6 +49,9 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -68,25 +73,64 @@ private fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier
 /** The bar across the top of the canvas: artwork actions on the left, painting tools on the right. */
 @Composable
 fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
-    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight).background(Pc.Bar)) {
+    BoxWithConstraints(
+        modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .padding(top = 12.dp)
+            .height(Pc.BarHeight)
+    ) {
         val fit = Pc.barFit(maxWidth)
+        val corner = Pc.BarHeight / 2
+        @Composable
+        fun glassEffect(): Modifier {
+            return if (Pc.disableLiquidGlass) {
+                Modifier
+                    .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
+                    .background(Pc.Bar, RoundedCornerShape(corner))
+            } else {
+                Modifier
+                    .then(rememberFrost(corner))
+                    .clip(RoundedCornerShape(corner))
+                    .background(Color.White.copy(alpha = 0.05f)) // Very subtle tint to let WGSL shader shine
+                    .drawWithContent {
+                        drawContent()
+                        drawRoundRect(
+                            color = Color.White.copy(alpha = 0.15f), // Outer rim highlight
+                            size = size,
+                            cornerRadius = CornerRadius(corner.toPx()),
+                            style = Stroke(width = 1.0.dp.toPx())
+                        )
+                    }
+            }
+        }
+
         Row(
-            Modifier.align(Alignment.CenterStart).padding(start = fit.margin),
+            Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 16.dp)
+                .then(glassEffect())
+                .padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(fit.actionGap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(Pc.GalleryWidth, Pc.BarButtonHeight).tap { vm.closeArtwork() }, contentAlignment = Alignment.CenterStart) {
-                Text("Gallery", color = Pc.BarText, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.offset(y = (-1).dp))
+            Box(Modifier.size(Pc.GalleryWidth, Pc.BarButtonHeight).tap { vm.closeArtwork() }, contentAlignment = Alignment.Center) {
+                Text("Gallery", color = Pc.BarText, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.offset(y = (-1).dp))
             }
-            ActionButton(PcIcons.Actions, "Actions", fit.button, selected = vm.panel == Panel.ACTIONS) { vm.toggle(Panel.ACTIONS) }
-            ActionButton(PcIcons.Adjustments, "Adjustments", fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring) { vm.adjustmentsPressed() }
-            ActionButton(PcIcons.Selection, "Selection", fit.button, selected = vm.selecting, glyph = 33.dp) { vm.toggleSelecting() }
-            ActionButton(PcIcons.Transform, "Transform", fit.button, selected = vm.transforming, glyph = 44.dp) { vm.toggleTransform() }
+            ActionButton(PcIcons.ShapeTool, "Shapes", fit.button, selected = vm.shapeToolActive || vm.panel == Panel.SHAPE_TOOL, glyph = 32.dp, showDisc = false) { vm.shapeToolPressed() }
+            ActionButton(PcIcons.Actions, "Actions", fit.button, selected = vm.panel == Panel.ACTIONS, showDisc = false) { vm.toggle(Panel.ACTIONS) }
+            ActionButton(PcIcons.Adjustments, "Adjustments", fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring, showDisc = false) { vm.adjustmentsPressed() }
+            ActionButton(PcIcons.Selection, "Selection", fit.button, selected = vm.selecting, glyph = 33.dp, showDisc = false) { vm.toggleSelecting() }
+            ActionButton(PcIcons.Transform, "Transform", fit.button, selected = vm.transforming, glyph = 44.dp, showDisc = false) { vm.toggleTransform() }
         }
         // the layers and colour panels take the highlight from the current tool while open
-        val panelOpen = vm.panel == Panel.LAYERS || vm.panel == Panel.COLOR || vm.transforming || vm.selecting || vm.adjustment != null
+        val panelOpen = vm.panel == Panel.LAYERS || vm.panel == Panel.COLOR || vm.transforming || vm.selecting || vm.adjustment != null || vm.shapeToolActive
         Row(
-            Modifier.align(Alignment.CenterEnd).padding(end = fit.margin),
+            Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 16.dp)
+                .then(glassEffect())
+                .padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(fit.toolGap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -95,18 +139,25 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 if (vm.adjustPencil) PcIcons.BrushPaintedOn else PcIcons.Brush,
                 "Paint",
                 fit.button,
-                selected = vm.adjustPencil || (!panelOpen && vm.tool == ToolKind.PAINT),
+                selected = vm.adjustPencil || (!panelOpen && !vm.specialPenActive && vm.tool == ToolKind.PAINT),
+                glyph = if (vm.adjustPencil) 34.dp else 30.dp,
                 onHold = { vm.toolHeld(ToolKind.PAINT) },
             ) {
                 vm.toolPressed(ToolKind.PAINT)
             }
-            ToolButton(PcIcons.Smudge, "Smudge", fit.button, selected = !panelOpen && vm.tool == ToolKind.SMUDGE, onHold = { vm.toolHeld(ToolKind.SMUDGE) }) {
+            ToolButton(PcIcons.AdjustBlur, "Blur", fit.button, selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.BLUR, glyph = 28.dp, onHold = { vm.toolHeld(ToolKind.BLUR) }) {
+                vm.toolPressed(ToolKind.BLUR)
+            }
+            ToolButton(PcIcons.Smudge, "Smudge", fit.button, selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.SMUDGE, glyph = 29.dp, onHold = { vm.toolHeld(ToolKind.SMUDGE) }) {
                 vm.toolPressed(ToolKind.SMUDGE)
             }
-            ToolButton(PcIcons.Erase, "Erase", fit.button, selected = !panelOpen && vm.tool == ToolKind.ERASE, onHold = { vm.toolHeld(ToolKind.ERASE) }) {
+            ToolButton(PcIcons.Erase, "Erase", fit.button, selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.ERASE, glyph = 31.dp, onHold = { vm.toolHeld(ToolKind.ERASE) }) {
                 vm.toolPressed(ToolKind.ERASE)
             }
-            ToolButton(PcIcons.Layers, "Layers", fit.button, selected = vm.panel == Panel.LAYERS) { vm.toggle(Panel.LAYERS) }
+            ToolButton(PcIcons.SpecialPen, "Special Pen", fit.button, selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN, glyph = 31.dp) {
+                vm.specialPenPressed()
+            }
+            ToolButton(PcIcons.Layers, "Layers", fit.button, selected = vm.panel == Panel.LAYERS, glyph = 31.dp) { vm.toggle(Panel.LAYERS) }
             ColorButton(vm, fit.button)
         }
     }
@@ -114,12 +165,14 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 
 /** An action button: its glyph on a dark disc, which turns blue while its panel is open. */
 @Composable
-private fun ActionButton(icon: ImageVector, label: String, width: Dp, selected: Boolean = false, glyph: Dp = 36.dp, onClick: () -> Unit = {}) {
+private fun ActionButton(icon: ImageVector, label: String, width: Dp, selected: Boolean = false, glyph: Dp = 36.dp, showDisc: Boolean = true, onClick: () -> Unit = {}) {
     val lit = animateHighlight(selected)
     Box(Modifier.size(width, Pc.BarButtonHeight).tap(onClick = onClick), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(Pc.ActionDiscSize).clip(CircleShape).background(lerp(Pc.ActionDisc, Pc.BarGlyphSelected, lit)))
+        if (showDisc) {
+            Box(Modifier.size(Pc.ActionDiscSize).clip(CircleShape).background(lerp(Pc.ActionDisc, Pc.BarGlyphSelected, lit)))
+        }
         // the glyphs are drawn in a 44 frame, shown [glyph] across (most 36)
-        Icon(icon, contentDescription = label, tint = lerp(Pc.ActionGlyph, Color.White, lit), modifier = Modifier.requiredSize(glyph))
+        Icon(icon, contentDescription = label, tint = if (showDisc) lerp(Pc.ActionGlyph, Color.White, lit) else lerp(Pc.BarGlyph, Pc.BarGlyphSelected, lit), modifier = Modifier.requiredSize(glyph))
     }
 }
 
@@ -132,11 +185,10 @@ private fun Modifier.tapOrHold(onClick: () -> Unit, onHold: () -> Unit): Modifie
 
 /** A tool button: tapped, the tool (or its brushes); held ([onHold]), it takes the current brush. */
 @Composable
-private fun ToolButton(icon: ImageVector, label: String, width: Dp, selected: Boolean, onHold: (() -> Unit)? = null, onClick: () -> Unit) {
+private fun ToolButton(icon: ImageVector, label: String, width: Dp, selected: Boolean, glyph: Dp = 44.dp, onHold: (() -> Unit)? = null, onClick: () -> Unit) {
     val touch = if (onHold != null) Modifier.tapOrHold(onClick, onHold) else Modifier.tap(onClick = onClick)
     Box(Modifier.size(width, Pc.BarButtonHeight).then(touch), contentAlignment = Alignment.Center) {
-        // a 44 frame shown as it is, over the 38 tall button
-        Icon(icon, contentDescription = label, tint = lerp(Pc.BarGlyph, Pc.BarGlyphSelected, animateHighlight(selected)), modifier = Modifier.requiredSize(44.dp))
+        Icon(icon, contentDescription = label, tint = lerp(Pc.BarGlyph, Pc.BarGlyphSelected, animateHighlight(selected)), modifier = Modifier.requiredSize(glyph))
     }
 }
 
@@ -175,34 +227,72 @@ fun SideBar(vm: CanvasViewModel, modifier: Modifier = Modifier, right: Boolean =
     // its glass slides out with it as the interface hides, its screen side's corners off the screen
     val aside = with(androidx.compose.ui.platform.LocalDensity.current) { Pc.SideBarWidth.toPx() } * (1f - shown) * if (right) 1f else -1f
     val moved = Offset(aside, 0f)
-    val body = BarGlass(shown, moved, pastLeft = if (right) 0.dp else Pc.SideBarCorner, pastRight = if (right) Pc.SideBarCorner else 0.dp)
+    // Make the side bar a floating pill, pastLeft and pastRight = 0.dp
+    val body = BarGlass(shown, moved, pastLeft = 0.dp, pastRight = 0.dp)
     val track = BarGlass(shown, moved, window = true)
+    
+    // Add some padding to make it float from the edge
+    val floatPadding = 12.dp
+    // Memanjangkan bagian atas sidebar agar tulisan persentase size tidak terpotong
+    val percentageExtension = 30.dp
+    
     Box(
-        Modifier.then(rememberFrost(Pc.SideBarCorner, body)).then(modifier).size(Pc.SideBarWidth, Pc.SideBarHeight - shorter * 2)
-            .drawBehind {
-                // translucent, with windows where the slider tracks are: they show what is behind
-                val r = Pc.SideBarCorner.toPx()
-                val track = Size(Pc.SliderWidth.toPx(), trackHeight.toPx())
-                val trackR = CornerRadius(Pc.SliderCorner.toPx())
-                val body = Path().apply {
-                    fillType = PathFillType.EvenOdd
-                    val (inner, outer) = CornerRadius.Zero to CornerRadius(r)
-                    addRoundRect(
-                        if (right) RoundRect(0f, 0f, size.width, size.height, outer, inner, inner, outer)
-                        else RoundRect(0f, 0f, size.width, size.height, inner, outer, outer, inner),
-                    )
-                    for (top in listOf(SizeTrackTop, opacityTop)) {
-                        val o = Offset(x(SliderLeft, Pc.SliderWidth).toPx(), top.toPx())
-                        addRoundRect(RoundRect(o.x, o.y, o.x + track.width, o.y + track.height, trackR))
+        Modifier
+            .padding(start = if (!right) floatPadding else 0.dp, end = if (right) floatPadding else 0.dp, top = percentageExtension)
+            .then(modifier)
+            .size(Pc.SideBarWidth, Pc.SideBarHeight - shorter * 2 + percentageExtension)
+    ) {
+        val baseModifier = if (Pc.disableLiquidGlass) {
+            Modifier
+                .shadow(8.dp, RoundedCornerShape(Pc.SideBarWidth / 2))
+                .clip(RoundedCornerShape(Pc.SideBarWidth / 2))
+                .background(Pc.SideBar)
+        } else {
+            Modifier
+                .then(rememberFrost(Pc.SideBarWidth / 2, body))
+                .clip(RoundedCornerShape(Pc.SideBarWidth / 2))
+                .background(Color.White.copy(alpha = 0.05f))
+        }
+
+        Box(
+            Modifier
+                .matchParentSize()
+                .then(baseModifier)
+                .pointerInput(Unit) { detectTapGestures { /* consume */ } }
+                .drawBehind {
+                    val trackSize = Size(Pc.SliderWidth.toPx(), trackHeight.toPx())
+                    val trackR = CornerRadius(Pc.SliderCorner.toPx())
+                    val trackPath = Path().apply {
+                        for (top in listOf(SizeTrackTop, opacityTop)) {
+                            val o = Offset(x(SliderLeft, Pc.SliderWidth).toPx(), top.toPx() + percentageExtension.toPx())
+                            addRoundRect(RoundRect(o.x, o.y, o.x + trackSize.width, o.y + trackSize.height, trackR))
+                        }
+                    }
+                    drawPath(trackPath, Color.Black.copy(alpha = 0.15f)) // Track indent
+                }
+                .drawWithContent {
+                    drawContent()
+                    if (!Pc.disableLiquidGlass) {
+                        val r = (Pc.SideBarWidth / 2).toPx()
+                        // Inner highlight
+                        drawRoundRect(
+                            color = Color.White.copy(alpha = 0.15f),
+                            size = size,
+                            cornerRadius = CornerRadius(r),
+                            style = Stroke(width = 1.0.dp.toPx())
+                        )
                     }
                 }
-                drawPath(body, Pc.SideBar)
-            },
-    ) {
-        BrushSlider(vm.size, vm::changeSize, Modifier.offset(x(SliderLeft, Pc.SliderWidth), SizeTrackTop).then(rememberFrost(Pc.SliderCorner, track)), panel(vm, CanvasViewModel.SliderPanel.SIZE), vm.sizeNotches, trackHeight)
+        )
+        if (vm.showSliderPercentages) {
+            Box(Modifier.offset(x(SliderLeft, Pc.SliderWidth), SizeTrackTop + percentageExtension - 18.dp).size(Pc.SliderWidth, 18.dp).tap { vm.openSliderNumeric(true, (SizeTrackTop - 18.dp).value) }, contentAlignment = Alignment.Center) {
+                Text("${(vm.size * 100).roundToInt()}%", color = Pc.SideGlyph, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        BrushSlider(vm.size, vm::changeSize, Modifier.offset(x(SliderLeft, Pc.SliderWidth), SizeTrackTop + percentageExtension).then(if (Pc.disableLiquidGlass) Modifier.background(Pc.SliderTrack, RoundedCornerShape(Pc.SliderCorner)) else rememberFrost(Pc.SliderCorner, track)), panel(vm, CanvasViewModel.SliderPanel.SIZE), vm.sizeNotches, trackHeight)
         // the modify button: the next touch on the canvas picks a colour
         Box(
-            Modifier.offset(x(5.dp, 40.dp), 191.dp - shorter).size(40.dp, 41.dp).pointerInput(Unit) {
+            Modifier.offset(x(5.dp, 40.dp), 191.dp - shorter + percentageExtension).size(40.dp, 41.dp).pointerInput(Unit) {
                 // held, it changes what a canvas touch does; tapped, it does what Tap □ is set to
                 awaitEachGesture {
                     awaitFirstDown().consume()
@@ -227,14 +317,19 @@ fun SideBar(vm: CanvasViewModel, modifier: Modifier = Modifier, right: Boolean =
                 },
             )
         }
-        BrushSlider(vm.opacity, vm::changeOpacity, Modifier.offset(x(SliderLeft, Pc.SliderWidth), opacityTop).then(rememberFrost(Pc.SliderCorner, track)), panel(vm, CanvasViewModel.SliderPanel.OPACITY), vm.opacityNotches, trackHeight)
+        if (vm.showSliderPercentages) {
+            Box(Modifier.offset(x(SliderLeft, Pc.SliderWidth), opacityTop + trackHeight + percentageExtension).size(Pc.SliderWidth, 18.dp).tap { vm.openSliderNumeric(false, (opacityTop + trackHeight).value) }, contentAlignment = Alignment.Center) {
+                Text("${(vm.opacity * 100).roundToInt()}%", color = Pc.SideGlyph, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        BrushSlider(vm.opacity, vm::changeOpacity, Modifier.offset(x(SliderLeft, Pc.SliderWidth), opacityTop + percentageExtension).then(if (Pc.disableLiquidGlass) Modifier.background(Pc.SliderTrack, RoundedCornerShape(Pc.SliderCorner)) else rememberFrost(Pc.SliderCorner, track)), panel(vm, CanvasViewModel.SliderPanel.OPACITY), vm.opacityNotches, trackHeight)
         // beside the slider it belongs to, a little above it, outside the bar
         vm.sliderPanel?.let { which ->
             val top = if (which == CanvasViewModel.SliderPanel.SIZE) SizeTrackTop else opacityTop
-            SliderPanel(vm, which, Modifier.offset(x(SliderLeft + Pc.SliderWidth + SliderPanelGap, SliderPanelSide), top - SliderPanelRise))
+            SliderPanel(vm, which, Modifier.offset(x(SliderLeft + Pc.SliderWidth + SliderPanelGap, SliderPanelSide), top - SliderPanelRise + percentageExtension))
         }
-        SideButton(PcIcons.Undo, "Undo", vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2)) { vm.undo() }
-        SideButton(PcIcons.Redo, "Redo", vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2)) { vm.redo() }
+        SideButton(PcIcons.Undo, "Undo", vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2 + percentageExtension)) { vm.undo() }
+        SideButton(PcIcons.Redo, "Redo", vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2 + percentageExtension)) { vm.redo() }
     }
 }
 
@@ -265,8 +360,12 @@ private val SliderPanelSide = 190.dp
 private val SliderPanelGap = 8.dp
 private val SliderPanelRise = 10.dp
 // dark glass over the canvas (what is behind it blurred), or light
-private val SliderPanelFill get() = if (Pc.light) Color(0xFFE7E7E7) else Color(0xC93E3E3E)
-private val SliderPanelInk get() = if (Pc.light) Color(0xFF393939) else Color(0xFFF0F0F0)
+private val SliderPanelFill get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xFFEBEBEB) else Color(0xFF3E3E3E)
+} else {
+    if (Pc.light) Color(0xA6EBEBEB) else Color(0xA63E3E3E)
+}
+private val SliderPanelInk get() = if (Pc.light) Color.Black else Color.White
 // the dot is drawn in the interface's ink, not the brush's colour
 private val SliderPanelDot get() = if (Pc.light) Color.Black else Color.White
 
@@ -280,54 +379,74 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
     val size = which == CanvasViewModel.SliderPanel.SIZE
     val value = if (size) vm.size else vm.opacity
     val diameter = androidx.compose.runtime.remember(vm.size) { vm.brushScreenDiameter() }
-    // the brush's stamp as it paints (soft where it is soft), as many pixels across as it shows
     val density = androidx.compose.ui.platform.LocalDensity.current
     val radius = with(density) { (diameter / 2f).coerceIn(1.5f, SliderPanelSide.toPx() / 2f - 8.dp.toPx()) }
     val side = (radius * 2f).roundToInt().coerceAtLeast(2)
     val stamp = androidx.compose.runtime.remember(vm.size, side) { vm.brushStamp(side) }
-    // its own size, past the bar's edge (the bar's width would otherwise squeeze it)
+    
+    val shadowModifier = if (Pc.disableLiquidGlass) {
+        modifier
+            .wrapContentSize(Alignment.TopStart, unbounded = true)
+            .size(SliderPanelSide)
+            .shadow(4.dp, RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(22.dp))
+            .background(SliderPanelFill)
+            .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp))
+    } else {
+        modifier
+            .wrapContentSize(Alignment.TopStart, unbounded = true)
+            .size(SliderPanelSide)
+            .then(rememberFrost(22.dp))
+            .clip(RoundedCornerShape(22.dp))
+            .background(SliderPanelFill)
+            .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp))
+    }
+
     Box(
-        modifier.wrapContentSize(Alignment.TopStart, unbounded = true).size(SliderPanelSide)
-            .then(if (Pc.light) Modifier else rememberFrost(22.dp))
-            .clip(RoundedCornerShape(22.dp)).background(SliderPanelFill)
-            // a hairline rim, as measured (about 25 over the glass)
-            .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp)),
+        modifier = shadowModifier
     ) {
-        Text(
-            androidx.compose.ui.text.buildAnnotatedString {
-                pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold))
-                append(if (size) "Size" else "Opacity")
-                pop()
-                append(" ${(value * 100f).roundToInt()}%")
-            },
-            color = SliderPanelInk,
-            fontSize = 19.sp,
-            maxLines = 1,
-            modifier = Modifier.offset(16.dp, 6.dp).height(32.dp).wrapContentHeight(Alignment.CenterVertically),
-        )
-        // read again as the notches change, so a value saved or taken away shows at once
-        val notches = if (size) vm.sizeNotches else vm.opacityNotches
-        val onNotch = androidx.compose.runtime.remember(notches, value) { vm.notchAt(size, value) != null }
-        val canSave = androidx.compose.runtime.remember(notches, value) { vm.canSaveNotch(size) }
-        if (onNotch || canSave) {
-            Box(Modifier.offset(150.dp, 6.dp).size(32.dp).tap { vm.toggleNotch(size) }, contentAlignment = Alignment.Center) {
-                Icon(
-                    if (onNotch) PcIcons.NotchRemove else PcIcons.NotchAdd,
-                    contentDescription = if (onNotch) "Remove" else "Save",
-                    tint = SliderPanelInk,
-                    modifier = Modifier.size(24.dp),
-                )
-            }
-        }
+        val ink = if (Pc.light) Color.Black else Color.White
+        val dotAlpha = if (size) 1f else value.coerceIn(0.02f, 1f)
+        val dotColor = ink.copy(alpha = dotAlpha)
+        
         androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-            val ink = SliderPanelDot.copy(alpha = if (size) 1f else value.coerceIn(0.02f, 1f))
             if (stamp == null) {
-                drawCircle(ink, radius, center)
+                drawCircle(dotColor, radius, center)
             } else {
                 drawImage(
                     stamp,
                     topLeft = androidx.compose.ui.geometry.Offset(center.x - side / 2f, center.y - side / 2f),
-                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(ink),
+                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(dotColor),
+                )
+            }
+        }
+        
+        Text(
+            text = (if (size) "Size " else "Opacity ") + "${(value * 100f).roundToInt()}%",
+            color = ink,
+            fontWeight = FontWeight.Bold,
+            fontSize = 19.sp,
+            maxLines = 1,
+            modifier = Modifier.padding(16.dp)
+        )
+        
+        val notches = if (size) vm.sizeNotches else vm.opacityNotches
+        val onNotch = androidx.compose.runtime.remember(notches, value) { vm.notchAt(size, value) != null }
+        val canSave = androidx.compose.runtime.remember(notches, value) { vm.canSaveNotch(size) }
+        if (onNotch || canSave) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .size(32.dp)
+                    .tap { vm.toggleNotch(size) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (onNotch) PcIcons.NotchRemove else PcIcons.NotchAdd,
+                    contentDescription = if (onNotch) "Remove" else "Save",
+                    tint = ink,
+                    modifier = Modifier.size(24.dp),
                 )
             }
         }

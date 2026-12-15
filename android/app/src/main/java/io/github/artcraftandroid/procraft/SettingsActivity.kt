@@ -2,6 +2,7 @@ package io.github.artcraftandroid.procraft
 
 import android.content.Context
 import android.os.Bundle
+import androidx.core.content.edit
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -105,6 +106,7 @@ private val Groups: List<Pair<String, List<Setting>>> = listOf(
         Choice(CanvasViewModel.DRAG_IMAGE_FORMAT, "Preferred image format", CanvasViewModel.DRAG_IMAGE_FORMATS, 0),
     ),
     "Accessibility" to listOf(
+        Toggle(CanvasViewModel.DISABLE_LIQUID_GLASS, "Disable Liquid Glass", "Panels and bars will have a solid background.", false),
         Toggle(CanvasViewModel.SINGLE_TOUCH_COMPANION, "Single Touch Gestures Companion", "A floating bar of undo, redo, zoom, move and fit for one finger.", false),
         Toggle(CanvasViewModel.COLOR_NAMES, "Color Description Notifications", "A message names the colour once it stops changing.", false),
         Toggle(CanvasViewModel.FEEDBACK_SOUNDS, "Feedback Sounds", "Undo, redo, tools and panels click as they are used.", false),
@@ -155,7 +157,7 @@ private fun ToggleRow(prefs: android.content.SharedPreferences, s: Toggle) {
     Row(
         Modifier.fillMaxWidth().clickable {
             on = !on
-            prefs.edit().putBoolean(s.key, on).apply()
+            prefs.edit {putBoolean(s.key, on)}
         }.padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -184,7 +186,7 @@ private fun AmountRow(prefs: android.content.SharedPreferences, s: Amount) {
                         value = at(it.position.x)
                         it.consume()
                     }
-                    prefs.edit().putFloat(s.key, value).apply()
+                    prefs.edit {putFloat(s.key, value)}
                 }
             },
         ) {
@@ -214,7 +216,7 @@ private fun ChoiceRow(prefs: android.content.SharedPreferences, s: Choice) {
                         text = { Text(name, color = if (i == chosen) Blue else Ink, fontSize = 17.sp) },
                         onClick = {
                             chosen = i
-                            prefs.edit().putInt(s.key, i).apply()
+                            prefs.edit {putInt(s.key, i)}
                             open = false
                         },
                     )

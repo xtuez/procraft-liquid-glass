@@ -3221,6 +3221,13 @@ fn text_is_edited_as_one_step_and_rasterized() {
         font: "sans-serif".to_owned(),
         style: "Regular".to_owned(),
         size: 20.0,
+fill_enabled: false,
+fill_weight_pt: 0.0,
+stroke_enabled: false,
+stroke_width_pt: 0.0,
+stroke_r: 0.0,
+stroke_g: 0.0,
+stroke_b: 0.0,
         kerning: 0.0,
         tracking: 0.0,
         leading: 0.0,
@@ -6302,6 +6309,13 @@ fn text_info(text: &str) -> crate::TextInfo {
         x: 10.0,
         y: 10.0,
         width: 0.0,
+        fill_enabled: false,
+        fill_weight_pt: 0.0,
+        stroke_enabled: false,
+        stroke_width_pt: 0.0,
+        stroke_r: 0.0,
+        stroke_g: 0.0,
+        stroke_b: 0.0,
     }
 }
 
@@ -6850,7 +6864,14 @@ fn a_long_run_of_mixed_work_undoes_to_nothing_and_redoes_to_the_end() {
                 }
                 14 => _ = s.undo(),
                 _ => {
-                    let info = crate::TextInfo { size: 20.0, x, y, ..text_info("Ab") };
+                    let info = crate::TextInfo { size: 20.0,
+fill_enabled: false,
+fill_weight_pt: 0.0,
+stroke_enabled: false,
+stroke_width_pt: 0.0,
+stroke_r: 0.0,
+stroke_g: 0.0,
+stroke_b: 0.0, x, y, ..text_info("Ab") };
                     if s.text_begin(None, info.clone()).is_some() {
                         s.set_text(crate::TextInfo { text: "Abc d".to_owned(), ..info });
                         s.draw_text_into_layer();

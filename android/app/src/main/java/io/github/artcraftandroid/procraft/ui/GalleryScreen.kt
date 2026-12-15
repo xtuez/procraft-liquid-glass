@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.core.graphics.createBitmap
+
 import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,6 +62,9 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
@@ -123,8 +128,6 @@ private fun cellSize(screenWidth: Dp, columns: Int): CellSize {
 private val LocalCell = androidx.compose.runtime.staticCompositionLocalOf { cellSize(747.dp, 3) }
 private val NewCanvasWidth = 347.dp
 
-/** How long an artwork can take to open before the gallery says it is opening. */
-private const val SLOW_OPENING_MS = 500L
 
 /** The gallery: every artwork as a thumbnail; + makes a new canvas. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -182,7 +185,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
     if (vm.openStack != null && !selecting) BackHandler { vm.showStack(null) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Pc.GalleryBackground)) {
         val (screenWidth, screenHeight) = maxWidth to maxHeight
-        vm.windowPx = androidx.compose.ui.unit.IntSize(constraints.maxWidth, constraints.maxHeight)
+        vm.windowPx = IntSize(constraints.maxWidth, constraints.maxHeight)
         // out of focus while an artwork is being renamed
         val blur by androidx.compose.animation.core.animateDpAsState(
             if (renaming != null || renamingStack != null || about) RenameBlur else 0.dp,
@@ -191,8 +194,10 @@ fun GalleryScreen(vm: CanvasViewModel) {
         )
         val dropCell = cellSize(screenWidth, if (screenWidth > screenHeight) 4 else 3)
         Column(
-            Modifier.fillMaxSize().then(if (blur > 0.dp) Modifier.blur(blur) else Modifier).then(
-                galleryDrop(
+            Modifier.fillMaxSize()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .then(if (blur > 0.dp) Modifier.blur(blur) else Modifier).then(
+                Modifier.galleryDrop(
                     dropPlaces, vm.galleryEntries, dropCell, stacking = vm.openStack == null,
                     onBack = { vm.showStack(null) },
                     onOpen = vm::showStack,
@@ -209,11 +214,12 @@ fun GalleryScreen(vm: CanvasViewModel) {
             ),
         ) {
             if (selecting) {
-                val screen = androidx.compose.ui.platform.LocalConfiguration.current
+                val windowSize = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
                 SelectHeader(
                     title = vm.openStack?.name ?: "ProCraft",
+                    isHome = vm.openStack == null,
                     count = selected.size,
-                    wide = screen.screenWidthDp > screen.screenHeightDp,
+                    wide = windowSize.width > windowSize.height,
                     canStack = vm.openStack == null,
                     onStack = {
                         vm.stackArtworks(picked())
@@ -296,7 +302,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     ) {
                         items(entries, key = { it.dir.name }) { entry ->
                             if (entry is io.github.artcraftandroid.procraft.gallery.Stack) {
-                                val faint = androidx.compose.animation.core.animateFloatAsState(
+                                val faint = animateFloatAsState(
                                     if (dragging == entry.dir.name) DRAGGED_ALPHA else 1f, Motion.artworkLift(), label = "dragged",
                                 )
                                 val view = LocalView.current
@@ -460,7 +466,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                         contentAlignment = Alignment.BottomCenter,
                                     ) {
                                         // where it is, for zooming into it, unless the gallery is zooming itself
-                                        Thumbnail(a, vm.galleryVersion, if (selecting) chosen else null, wash = dropOnto == a.dir.name) {
+                                        Thumbnail(vm, a, vm.galleryVersion, if (selecting) chosen else null, wash = dropOnto == a.dir.name) {
                                             if (vm.galleryZoom == null) vm.thumbAt[a.dir.name] = it
                                         }
                                     }
@@ -505,7 +511,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val newArrow = maxWidth - 49.dp - newLeft
         MenuPresence(newCanvas, androidx.compose.ui.graphics.TransformOrigin(newArrow / NewCanvasWidth, 0f)) { look ->
             NewCanvasPanel(
-                Modifier.offset(x = newLeft, y = 56.5.dp).then(look), arrowX = newArrow, presets = vm.canvasPresets,
+                Modifier.offset(x = newLeft, y = 56.5.dp).then(look), presets = vm.canvasPresets,
                 // Custom Canvas opens over the list, which is still there when it closes
                 onCustom = { vm.openCustomCanvas() },
                 onEdit = { vm.openCustomCanvas(it) },
@@ -523,10 +529,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
         // under More, kept 4 from the screen's edge
         val morePlace = popoverPlace(250.dp, maxWidth - 20.dp - 44.dp - 13.dp - 61.dp / 2, maxWidth, minRight = 4.dp)
         MenuPresence(moreOpen, androidx.compose.ui.graphics.TransformOrigin(morePlace.arrowX / 250.dp, 0f)) { look ->
-            val place = morePlace
             MoreOptions(
-                Modifier.offset(x = place.left, y = 60.dp).then(look),
-                place.arrowX,
+                Modifier.offset(x = morePlace.left, y = 60.dp).then(look),
                 count = selected.size,
                 canStack = vm.openStack == null,
                 onStack = {
@@ -555,7 +559,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             val from = share.from?.let { r -> androidx.compose.ui.geometry.Rect(r.left / density, r.top / density, r.right / density, r.bottom / density) }
             val place = formatsPlace(from, maxWidth, maxHeight, selectShareCentre(maxWidth))
             MenuPresence(sharing != null, place.origin) { look ->
-                ImageFormats(Modifier.offset(x = place.left, y = place.top).then(look), place.side, place.arrowAt) { format ->
+                ImageFormats(Modifier.offset(x = place.left, y = place.top).then(look)) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
@@ -602,18 +606,53 @@ fun GalleryScreen(vm: CanvasViewModel) {
         LaunchedEffect(vm.opening) {
             slowOpening = false
             if (vm.opening) {
-                delay(SLOW_OPENING_MS)
+                delay(kotlin.time.Duration.parse("PT0.25S"))
                 slowOpening = true
             }
         }
         if (vm.opening && slowOpening) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
-                Text("Opening…", color = Pc.Text, fontSize = 17.sp)
+                Box(
+                    Modifier
+                        .width(300.dp)
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(Color(0xFF141414))
+                        .padding(horizontal = 28.dp, vertical = 28.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = vm.openingTitle.orEmpty(),
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Normal,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(22.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(10.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFD9D9D9))
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(vm.openingProgress.coerceIn(0.04f, 1f))
+                                    .fillMaxHeight()
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF2E9BFF))
+                            )
+                        }
+                    }
+                }
             }
         }
         vm.message?.let { text ->
             LaunchedEffect(text) {
-                delay(3000)
+                delay(kotlin.time.Duration.parse("PT3S"))
                 vm.message = null
             }
         }
@@ -658,7 +697,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                             vm.recoverLostArtworks()
                             pie.join()
                             recovered = true
-                            kotlinx.coroutines.delay(RECOVERY_DONE_MS)
+                            kotlinx.coroutines.delay(kotlin.time.Duration.parse("PT0.9S"))
                             recovery = null
                             recovered = false
                             about = false
@@ -749,14 +788,23 @@ private fun GalleryHeader(
                     Text(name, color = ink, fontSize = 36.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
             } else {
-                Text(
-                    "ProCraft",
-                    color = Pc.GalleryTitle,
-                    fontSize = 36.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 32.dp, top = 11.dp)
+                Column(
+                    modifier = Modifier.padding(start = 32.dp, top = 2.dp)
                         .clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = onAbout),
-                )
+                ) {
+                    Row {
+                        Text("Liquid Glass ", color = Pc.GalleryTitle, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text("EDITION", color = Color(0xFFFFD700), fontSize = 6.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 1.dp))
+                    }
+                    Text(
+                        "ProCraft",
+                        color = Pc.GalleryTitle,
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.offset(y = (-5).dp),
+                    )
+                }
             }
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -795,6 +843,7 @@ private class SelectAction(val label: String, val width: Dp, val enabled: Boolea
 @Composable
 private fun SelectHeader(
     title: String,
+    isHome: Boolean,
     count: Int,
     wide: Boolean,
     canStack: Boolean,
@@ -819,7 +868,17 @@ private fun SelectHeader(
         listOf(SelectAction("Share", 65.dp, any, onShare), SelectAction("Delete", 70.dp, any, onDelete), SelectAction("More", 61.dp, true, onMore))
     }
     Box(Modifier.fillMaxWidth().height(55.dp)) {
-        Text(title, color = Pc.GalleryTitle, fontSize = 36.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 32.dp, top = 11.dp))
+        if (isHome) {
+            Column(modifier = Modifier.padding(start = 32.dp, top = 2.dp)) {
+                Row {
+                    Text("Liquid Glass ", color = Pc.GalleryTitle, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text("EDITION", color = Color(0xFFFFD700), fontSize = 6.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 1.dp))
+                }
+                Text(title, color = Pc.GalleryTitle, fontSize = 36.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.offset(y = (-5).dp))
+            }
+        } else {
+            Text(title, color = Pc.GalleryTitle, fontSize = 36.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 32.dp, top = 11.dp))
+        }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.height(45.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
                 for (a in actions) {
@@ -934,7 +993,6 @@ private const val DRAGGED_ALPHA = 0.3f
 private val DropWash = Color(0x800064DC)
 
 /** How long a dragged artwork rests on a stack (or a stack's way back) before it opens (the gallery). */
-private const val SPRING_MS = 600L
 
 /** Where the gallery's own drags land: the grid showing (its state, and its place and height in the root), and a stack's way back. */
 private class DropPlaces {
@@ -991,7 +1049,7 @@ private fun dropAt(grid: androidx.compose.foundation.lazy.grid.LazyGridState, en
  * out of one.
  */
 @Composable
-private fun galleryDrop(
+private fun Modifier.galleryDrop(
     places: DropPlaces,
     entries: List<GalleryEntry>,
     cell: CellSize,
@@ -1053,7 +1111,7 @@ private fun galleryDrop(
                 springOn = on
                 backLit.value(on.isEmpty())
                 spring = scope.launch {
-                    kotlinx.coroutines.delay(SPRING_MS)
+                    kotlinx.coroutines.delay(kotlin.time.Duration.parse("PT0.6S"))
                     stopSpring()
                     then()
                 }
@@ -1152,7 +1210,7 @@ private fun SwipeActions(open: Float, modifier: Modifier, onShare: (androidx.com
         },
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        for ((label, delete, action) in listOf(Triple("Share", false, { onShare(shareAt) }), Triple("Duplicate", false, onDuplicate), Triple("Delete", true, onDelete))) {
+        for ((label, delete, action) in listOf(Triple("Share", false) { onShare(shareAt) }, Triple("Duplicate", false, onDuplicate), Triple("Delete", true, onDelete))) {
             Box(
                 Modifier.size(SwipePillWidth, SwipePillHeight)
                     .then(if (label == "Share") Modifier.onGloballyPositioned { shareAt = it.boundsInWindow() } else Modifier)
@@ -1175,7 +1233,7 @@ private val FormatsRow = 40.dp
 private val FormatsHeight = FormatsTitleHeight + FormatsRow * CanvasViewModel.SHARE_FORMATS.size + (CanvasViewModel.SHARE_FORMATS.size - 1).dp + 10.dp
 
 /** Where Share's formats go: their top left, the arrow's side and place, and where they grow from. */
-private class FormatsPlace(val left: Dp, val top: Dp, val side: ArrowSide, val arrowAt: Dp, val origin: androidx.compose.ui.graphics.TransformOrigin)
+private class FormatsPlace(val left: Dp, val top: Dp, val origin: androidx.compose.ui.graphics.TransformOrigin)
 
 /** Select's Share button's centre: left of Delete and More, in the capsule 77 from the right. */
 private fun selectShareCentre(screenWidth: Dp): Dp = screenWidth - 20.dp - 44.dp - 13.dp - 61.dp - 70.dp - 65.dp / 2
@@ -1188,7 +1246,7 @@ private fun selectShareCentre(screenWidth: Dp): Dp = screenWidth - 20.dp - 44.dp
 private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: Dp, screenHeight: Dp, selectShare: Dp): FormatsPlace {
     if (from == null) {
         val left = (selectShare - FormatsWidth / 2).coerceIn(4.dp, (screenWidth - 4.dp - FormatsWidth).coerceAtLeast(4.dp))
-        return FormatsPlace(left, 69.dp, ArrowSide.NONE, 0.dp, androidx.compose.ui.graphics.TransformOrigin((selectShare - left) / FormatsWidth, 0f))
+        return FormatsPlace(left, 69.dp, androidx.compose.ui.graphics.TransformOrigin((selectShare - left) / FormatsWidth, 0f))
     }
     val gap = 2.dp
     val centreY = from.center.y.dp
@@ -1202,16 +1260,16 @@ private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: 
     val roomLeft = from.left.dp - gap - 2.dp
     val right = if (roomRight >= roomLeft) roomRight >= total || roomLeft < total else roomLeft < total && roomRight >= total
     return if (right) {
-        FormatsPlace(from.right.dp + gap, top, ArrowSide.LEFT, arrowAt, androidx.compose.ui.graphics.TransformOrigin(0f, y))
+        FormatsPlace(from.right.dp + gap, top, androidx.compose.ui.graphics.TransformOrigin(0f, y))
     } else {
-        FormatsPlace((from.left.dp - gap - total).coerceAtLeast(2.dp), top, ArrowSide.RIGHT, arrowAt, androidx.compose.ui.graphics.TransformOrigin(1f, y))
+        FormatsPlace((from.left.dp - gap - total).coerceAtLeast(2.dp), top, androidx.compose.ui.graphics.TransformOrigin(1f, y))
     }
 }
 
 /** Share's formats, the animated ones last: a tap on one shares in it. */
 @Composable
-private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, onPick: (String) -> Unit) {
-    Popover(FormatsWidth, arrowAt, modifier, fill = Pc.GalleryPopover, side = side) {
+private fun ImageFormats(modifier: Modifier, onPick: (String) -> Unit) {
+    Popover(FormatsWidth, modifier, fill = Pc.GalleryPopover) {
         Box(Modifier.height(FormatsTitleHeight).padding(start = 22.dp), contentAlignment = Alignment.CenterStart) {
             Text("Image Format", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
@@ -1228,8 +1286,8 @@ private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, onPic
 
 /** More options for the picked artworks: Preview, Stack (two or more), Duplicate. */
 @Composable
-private fun MoreOptions(modifier: Modifier, arrowX: Dp, count: Int, canStack: Boolean, onStack: () -> Unit, onPreview: () -> Unit, onDuplicate: () -> Unit) {
-    Popover(250.dp, arrowX, modifier, fill = Pc.GalleryPopover) {
+private fun MoreOptions(modifier: Modifier, count: Int, canStack: Boolean, onStack: () -> Unit, onPreview: () -> Unit, onDuplicate: () -> Unit) {
+    Popover(250.dp, modifier, fill = Pc.GalleryPopover) {
         Text("More Options", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
         Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
             for ((i, row) in listOf(Triple("Preview", true, onPreview), Triple("Stack", canStack && count >= 2, onStack), Triple("Duplicate", true, onDuplicate)).withIndex()) {
@@ -1305,10 +1363,10 @@ private fun StackCell(
             // the top artwork drawn again on two cards under it, a little turned (none for one)
             if (s.artworks.size > 1) {
                 for (turn in listOf(5f, -4f)) {
-                    Box(Modifier.graphicsLayer { rotationZ = turn }, contentAlignment = Alignment.BottomCenter) { Thumbnail(top, version) }
+                    Box(Modifier.graphicsLayer { rotationZ = turn }, contentAlignment = Alignment.BottomCenter) { Thumbnail(null, top, version) }
                 }
             }
-            Thumbnail(top, version, wash = wash)
+            Thumbnail(null, top, version, wash = wash)
         }
         Text(s.name, color = if (dim) Pc.GallerySize else Pc.GalleryText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
         Text("${s.artworks.size} artworks", color = Pc.GallerySize, fontSize = 10.sp)
@@ -1410,7 +1468,8 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, onClos
             value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
         }
         // an animated artwork plays as its settings say, its thumbnail showing until its frames are read
-        val side = androidx.compose.ui.platform.LocalConfiguration.current.let { with(androidx.compose.ui.platform.LocalDensity.current) { maxOf(it.screenWidthDp, it.screenHeightDp).dp.roundToPx() } }
+        val containerSize = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
+        val side = maxOf(containerSize.width, containerSize.height)
         val played by produceState<PlayedFrames?>(null, a.dir.path, version) {
             value = null
             value = withContext(Dispatchers.Default) { readFrames(a.dir.path, side) }
@@ -1466,7 +1525,7 @@ private fun readFrames(dir: String, side: Int): PlayedFrames? {
         val fit = kotlin.math.sqrt(PLAYED_MOST / 4.0 / count.coerceAtLeast(1u).toDouble()).toInt()
         val pictures = (0u until count).mapNotNull { i ->
             s.animationFrame(i, false, minOf(side, fit).toUInt())?.let { t ->
-                val bitmap = CanvasSpace.tag(android.graphics.Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), android.graphics.Bitmap.Config.ARGB_8888))
+                val bitmap = CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                 bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(t.rgba))
                 bitmap.asImageBitmap()
             }
@@ -1484,7 +1543,7 @@ private fun readTurntable(s: io.github.artcraftandroid.procraft.core.CanvasSessi
     val fit = kotlin.math.sqrt(PLAYED_MOST / 4.0 / count.coerceAtLeast(1u).toDouble()).toInt()
     val pictures = (0u until count).mapNotNull { i ->
         s.modelPreviewPicture(i, minOf(side, fit).toUInt())?.let { t ->
-            val bitmap = CanvasSpace.tag(android.graphics.Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), android.graphics.Bitmap.Config.ARGB_8888))
+            val bitmap = CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
             bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(t.rgba))
             bitmap.asImageBitmap()
         }
@@ -1556,9 +1615,13 @@ private val ThumbRim get() = if (Pc.light) Color(0xFFBEBEBE) else Color(0xFF4242
  * a circle at its top right ([chosen]: filled blue with a tick).
  */
 @Composable
-private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: Boolean = false, onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit = {}) {
-    val image by produceState<ImageBitmap?>(null, a.dir.path, a.modified, version) {
-        value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
+private fun Thumbnail(vm: CanvasViewModel?, a: Artwork, version: Int, chosen: Boolean? = null, wash: Boolean = false, onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit = {}) {
+    val image by produceState<ImageBitmap?>(vm?.cachedGalleryThumbnail(a), a.dir.path, a.modified, version) {
+        if (value == null) {
+            val loaded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
+            if (loaded != null) vm?.cacheGalleryThumbnail(a, loaded)
+            value = loaded
+        }
     }
     val ratio = if (a.width > 0 && a.height > 0) a.width.toFloat() / a.height else 0.75f
     val cell = LocalCell.current
@@ -1572,6 +1635,7 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
                     val shadow = Paint().apply {
                         color = ThumbShadow
                         // a Gaussian 2 across (the blur's radius as the framework takes it)
+                        @Suppress("DEPRECATION")
                         asFrameworkPaint().maskFilter = BlurMaskFilter((2.dp.toPx() - 0.5f) / 0.57735f, BlurMaskFilter.Blur.NORMAL)
                     }
                     val drop = ThumbShadowDrop.toPx()
@@ -1608,7 +1672,6 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
 @Composable
 private fun NewCanvasPanel(
     modifier: Modifier,
-    arrowX: Dp,
     presets: List<CanvasPreset>,
     onCustom: () -> Unit,
     onEdit: (Int) -> Unit,
@@ -1621,7 +1684,7 @@ private fun NewCanvasPanel(
     val (sw, sh) = root.width.coerceAtLeast(1) to root.height.coerceAtLeast(1)
     // the row swiped open, if one is
     var opened by remember { mutableStateOf<Int?>(null) }
-    Popover(NewCanvasWidth, arrowX, modifier, fill = Pc.LightPanel, corner = 32.dp) {
+    Popover(NewCanvasWidth, modifier, fill = Pc.LightPanel, corner = 32.dp) {
         Box(Modifier.fillMaxWidth()) {
             Text(
                 "New canvas",
@@ -1762,12 +1825,18 @@ private fun AboutApp(onRecover: () -> Unit, onClose: () -> Unit) {
             // the launcher icon: its field, and its picture drawn at the adaptive icon's full size
             Box(Modifier.size(300.dp).clip(RoundedCornerShape(67.dp)).background(AboutIconField), contentAlignment = Alignment.Center) {
                 androidx.compose.foundation.Image(
-                    androidx.compose.ui.res.painterResource(io.github.artcraftandroid.procraft.R.drawable.procraft_mark),
+                    androidx.compose.ui.res.painterResource(io.github.artcraftandroid.procraft.R.drawable.ic_launcher_playstore),
                     contentDescription = null,
-                    modifier = Modifier.requiredSize(450.dp),
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
-            Text("ProCraft", color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
+            Column(modifier = Modifier.padding(top = 12.dp)) {
+                Row {
+                    Text("Liquid Glass ", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text("EDITION", color = Color(0xFFFFD700), fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
+                }
+                Text("ProCraft", color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
             Text(version, color = AboutInk, fontSize = 13.sp, maxLines = 1, modifier = Modifier.padding(top = 14.dp))
         }
         Box(
@@ -1802,4 +1871,3 @@ private val AboutButtonTop = 615.dp
 private val AboutButtonFill = Color(0xFF1A1A1A)
 private val AboutButtonInk = Color(0xFFC4C4C4)
 private const val RECOVERY_SEARCH_MS = 700
-private const val RECOVERY_DONE_MS = 900L

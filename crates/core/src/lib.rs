@@ -45,6 +45,7 @@ mod layers;
 mod liquify;
 mod modes;
 mod palettes;
+mod parts_separation;
 mod pick;
 mod pickers;
 mod plugin_file;
@@ -64,6 +65,7 @@ mod reference_window;
 mod render;
 mod scene3d;
 mod selection;
+mod shape_tool;
 mod studio;
 #[cfg(test)]
 mod tests;
@@ -164,6 +166,7 @@ pub use scene3d::{
     unpack_model_artwork, zip_model_name,
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
+pub use shape_tool::{ShapeToolConfig, ShapeToolKind};
 pub use studio::{
     SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
     small_source, source_from_picture, source_library, source_size,
@@ -180,7 +183,7 @@ pub use timelapse::{
 };
 pub use touch::{
     COMPANION_ZOOM_DISTANCE, CompanionMode, Fill, GestureAction, HoverCursor, PenHover, PenPreferred, SelectKind,
-    SelectTouch, SqueezePhase, TouchCommand, TouchSettings, TransformTouch,
+    SelectTouch, SpecialPenMode, SpecialPenTouch, SqueezePhase, TouchCommand, TouchSettings, TransformTouch,
 };
 pub use transform::{
     GuideSettings, Interpolation, ScreenBox, TransformAction, TransformBox, TransformHandle, TransformKind, handle_at,
@@ -189,7 +192,7 @@ pub use transform::{
 
 /// Colour around the canvas, sRGB; and with the light interface.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) const SURROUND: [f32; 3] = [37.0 / 255.0, 37.0 / 255.0, 37.0 / 255.0];
+pub(crate) const SURROUND: [f32; 3] = [0.0, 0.0, 0.0];
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) const SURROUND_LIGHT: [f32; 3] = [206.0 / 255.0, 209.0 / 255.0, 210.0 / 255.0];
 
@@ -265,9 +268,18 @@ impl From<PointerKind> for Pointer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum PourSource {
+    Canvas,
+    CurrentLayer,
+    #[default]
+    ReferenceLayer,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum ToolKind {
     Paint,
+    Blur,
     Erase,
     Smudge,
 }
@@ -276,6 +288,7 @@ impl ToolKind {
     fn stroke_tool(self) -> StrokeTool {
         match self {
             ToolKind::Paint => StrokeTool::Paint,
+            ToolKind::Blur => StrokeTool::Blur,
             ToolKind::Erase => StrokeTool::Erase,
             ToolKind::Smudge => StrokeTool::Smudge,
         }
@@ -379,6 +392,7 @@ impl State {
 }
 
 pub(crate) struct State {
+    pub(crate) parts_preview_cache: Option<(procraft_engine::document::LayerId, Vec<u8>, procraft_engine::geom::IRect)>,
     pub(crate) doc: Document,
     /// Fitted once the window's size is known.
     pub(crate) view: Option<View>,
@@ -388,6 +402,10 @@ pub(crate) struct State {
     pub(crate) key_drag: Option<keys::KeyDragging>,
     pub(crate) window_size: (u32, u32),
     pub(crate) reconfigure: bool,
+    pub(crate) pour_source: PourSource,
+    pub(crate) pour_expand: f32,
+    pub(crate) special_lasso: Option<pour::SpecialLassoState>,
+    pub(crate) shape_tool_run: Option<shape_tool::ShapeToolRun>,
     tool: ToolKind,
     /// The tool chosen before this one (not one a stroke only borrowed).
     previous_tool: Option<ToolKind>,
@@ -415,6 +433,7 @@ pub(crate) struct State {
     pub(crate) text_steps: Vec<(u64, procraft_engine::document::LayerId)>,
     /// A colour dropped on the canvas whose threshold can still change.
     pub(crate) pour: Option<pour::Pour>,
+    pub(crate) pour_cache: Option<pour::PourCache>,
     /// Recolor, while it is on.
     pub(crate) recolor: Option<recolor::Recolor>,
     /// The library as the user has it, and as it ships.
@@ -424,6 +443,7 @@ pub(crate) struct State {
     fallback: Brush,
     /// The brush each tool uses: (set, brush) in the library.
     paint_brush: (usize, usize),
+    blur_brush: (usize, usize),
     erase_brush: (usize, usize),
     smudge_brush: (usize, usize),
     /// Each set's last chosen brush, (set, brush) in the library, the latest choice last.
@@ -493,8 +513,14 @@ pub(crate) struct State {
     pub(crate) name: String,
     /// What the artwork keeps about itself: when it was made, strokes, time spent, its author.
     pub(crate) info: project::ArtworkInfo,
+    /// The fast full-res composite cache path, if it exists.
+    pub(crate) fast_composite: Option<std::path::PathBuf>,
     /// Saved layer pixels waiting for the canvas (an opened artwork before it is shown).
     pub(crate) pending_pixels: Vec<(procraft_engine::document::LayerId, project::Opened)>,
+    /// Whether background layer hydration is running.
+    pub(crate) hydrating: bool,
+    /// Whether `make_canvas` is currently running, to prevent concurrent execution.
+    pub(crate) making_canvas: bool,
     /// The canvas couldn't be made from these pixels (a failure elsewhere doesn't stop the next try).
     pub(crate) canvas_failed: bool,
     /// Let go of (see [`CanvasSession::release_canvas`]): no canvas is made again.
@@ -580,7 +606,7 @@ pub(crate) struct State {
     /// stroke that gave back, which redo makes a shape again.
     kept_shape: Option<quickshape::KeptShape>,
     unkept_shape: Option<quickshape::KeptShape>,
-    /// Strokes follow the drawing guide even where drawing assist is off (□ held down).
+    /// Strokes follow the drawing guide even where drawing assist is off (Ã¢â€“Â¡ held down).
     force_assist: bool,
     /// Where the stroke began (canvas pixels), for assisted drawing; the guide and view as the
     /// guide editor opened.
@@ -679,6 +705,7 @@ impl State {
     fn brush_ref(&self, tool: ToolKind) -> (usize, usize) {
         match tool {
             ToolKind::Paint => self.paint_brush,
+            ToolKind::Blur => self.blur_brush,
             ToolKind::Erase => self.erase_brush,
             ToolKind::Smudge => self.smudge_brush,
         }
@@ -1027,6 +1054,7 @@ impl Shared {
         for _ in 0..100_000 {
             {
                 let mut guard = self.lock();
+                if guard.hydrating { return; }
                 let st = &mut *guard;
                 let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return };
                 canvas.render(gpu, &mut st.doc, None);
@@ -1044,6 +1072,11 @@ impl Shared {
     /// time, the lock let go between): what is read under it is the picture as it is, and
     /// nothing waits on a whole remake.
     pub(crate) fn lock_finished(&self) -> parking_lot::MutexGuard<'_, State> {
+        let mut guard = self.lock();
+        if guard.hydrating {
+            self.wake.wait_while(&mut guard, |st| st.hydrating);
+        }
+        parking_lot::MutexGuard::unlock_fair(guard);
         for _ in 0..1000 {
             self.finish_caches();
             let guard = self.lock();
@@ -1070,12 +1103,20 @@ impl Shared {
     /// has it); if
     /// the document or what was opened changed meanwhile, the canvas is made again under the hold.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn make_canvas(&self) {
+    pub(crate) fn make_canvas(self: &Arc<Shared>) {
         let (gpu, doc, ids) = {
-            let st = self.lock();
-            let Some(gpu) = st.gpu.as_ref().filter(|_| st.canvas.is_none() && !st.closed) else { return };
-            (gpu.clone(), st.doc.clone(), st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+            let mut st = self.lock();
+            let Some(gpu) = st.gpu.clone().filter(|_| st.canvas.is_none() && !st.closed && !st.making_canvas) else { return };
+            st.making_canvas = true;
+            (gpu, st.doc.clone(), st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>())
         };
+        struct MakingGuard<'a>(&'a Shared);
+        impl Drop for MakingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().making_canvas = false;
+            }
+        }
+        let _guard = MakingGuard(self);
         let started = std::time::Instant::now();
         /// A layer read, for the GPU or (past what fits) to keep compressed.
         enum Read {
@@ -1083,9 +1124,11 @@ impl Shared {
             /// soon be paged.
             Upload(Vec<u8>, Option<procraft_engine::geom::IRect>, Option<procraft_gpu::ReadyToPark>),
             Park(procraft_gpu::ReadyToPark),
+            ParkEmpty,
         }
         // every layer up as it was read, or no canvas (what was opened kept): one the GPU had no
         // memory for would show empty, and be saved so once painted on
+
         let made = gpu.checked(|| -> Result<Canvas, procraft_gpu::GpuError> {
             let budget = crate::layers::resident_budget();
             let (w, h) = (doc.width(), doc.height());
@@ -1097,33 +1140,52 @@ impl Shared {
             // only those that pack to a quarter or less are kept
             let copy_room = budget / 8;
             let mut copies = 0u64;
-            // and only when the layers take half the textures' budget or more: far under it,
-            // none is likely to be let go (one that is is read back then)
-            let layers_bytes = ids.len() as u64 * u64::from(w) * u64::from(h) * 4;
-            let copying = budget > 0 && layers_bytes.saturating_mul(2) >= budget;
-            let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 6);
+            let layer_bytes = u64::from(w) * u64::from(h) * 4;
+            let mem_workers = (512 * 1024 * 1024 / layer_bytes.max(1)).clamp(1, 16) as usize;
+            let workers =
+                std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, mem_workers).clamp(1, 6);
             let next = std::sync::atomic::AtomicUsize::new(0);
+            let at_atomic = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 let (send, receive) = std::sync::mpsc::sync_channel(workers);
                 for _ in 0..workers {
                     let (send, next, ids) = (send.clone(), &next, &ids);
+                    let at_atomic = &at_atomic;
                     scope.spawn(move || {
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            while i > at_atomic.load(std::sync::atomic::Ordering::Relaxed) + workers * 2 {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
                             let Some(id) = ids.get(i) else { break };
                             // none if the artwork changed meanwhile: what is made is let go
-                            let layer =
-                                self.lock().pending_pixels.get(i).filter(|(at, _)| at == id).map(|(_, p)| p.clone());
+                            let layer = {
+                                let st = self.lock();
+                                st.pending_pixels.get(i).filter(|(at, _)| at == id).map(|(_, p)| match p {
+                                    project::Opened::File(path) => project::Opened::File(path.clone()),
+                                    project::Opened::Png(bytes) => project::Opened::Png(bytes.clone()),
+                                    project::Opened::Pixels(rgba) => project::Opened::Pixels(rgba.clone()),
+                                })
+                            };
+                            let decode_start = std::time::Instant::now();
                             let read = layer.map(|l| {
-                                l.pixels(w, h).map(|px| {
-                                    let hash = project::pixels_hash(&px);
-                                    if i >= first_resident {
-                                        let copy = copying.then(|| procraft_gpu::ReadyToPark::of(&px, w, h));
+                                l.pixels_if_nonempty(w, h).map(|px_opt| {
+                                    let decode_ms = decode_start.elapsed().as_millis();
+                                    let park_start = std::time::Instant::now();
+                                    let res = if let Some(px) = px_opt {
+                                        let hash = project::pixels_hash(&px);
                                         let painted = crate::layer_ops::painted_rect(&px, w);
-                                        (Read::Upload(px, painted, copy), hash)
+                                        if i >= first_resident {
+                                            let copy = procraft_gpu::ReadyToPark::of(&px, w, h, painted);
+                                            (Read::Upload(px, painted, Some(copy)), Some(hash))
+                                        } else {
+                                            (Read::Park(procraft_gpu::ReadyToPark::of(&px, w, h, painted)), Some(hash))
+                                        }
                                     } else {
-                                        (Read::Park(procraft_gpu::ReadyToPark::of(&px, w, h)), hash)
-                                    }
+                                        (Read::ParkEmpty, None)
+                                    };
+                                    let park_ms = park_start.elapsed().as_millis();
+                                    (res.0, res.1, decode_ms, park_ms)
                                 })
                             });
                             if send.send((i, read)).is_err() {
@@ -1138,32 +1200,51 @@ impl Shared {
                 let mut c = Canvas::unfilled(&gpu, &doc)?;
                 c.set_resident_budget(budget);
                 let mut waiting = std::collections::BTreeMap::new();
+                let mut total_decode_ms = 0;
+                let mut total_park_ms = 0;
+                let mut total_upload_ms = 0;
                 let mut at = 0;
                 for (i, read) in receive {
                     waiting.insert(i, read);
                     while let Some(read) = waiting.remove(&at) {
+                        at_atomic.store(at + 1, std::sync::atomic::Ordering::Relaxed);
                         let Some(id) = ids.get(at) else { break };
                         at += 1;
                         match read {
                             None => {}
-                            Some(Ok((layer, hash))) => {
-                                if let Ok(mut saved) = self.saving.lock() {
-                                    saved.read(*id, hash);
+                            Some(Ok((layer, hash_opt, decode_ms, park_ms))) => {
+                                total_decode_ms += decode_ms;
+                                total_park_ms += park_ms;
+                                let upload_start = std::time::Instant::now();
+                                if let Some(hash) = hash_opt {
+                                    if let Ok(mut saved) = self.saving.lock() {
+                                        saved.read(*id, hash);
+                                    }
                                 }
                                 match layer {
-                                    Read::Upload(px, painted, Some(copy))
-                                        if copy.bytes() * 4 <= px.len()
-                                            && copies + copy.bytes() as u64 <= copy_room =>
-                                    {
-                                        copies += copy.bytes() as u64;
-                                        c.upload_layer_kept(&gpu, *id, &px, copy, painted)
+                                    Read::ParkEmpty => {
+                                        c.park_empty(*id);
+                                        Ok(())
                                     }
-                                    Read::Upload(px, painted, _) => c.upload_layer_painted(&gpu, *id, &px, painted),
+                                    Read::Upload(px, painted, copy) => {
+                                        if c.has_room() {
+                                            if let Some(cp) = copy.filter(|cp| cp.bytes() * 4 <= px.len() && copies + cp.bytes() as u64 <= copy_room) {
+                                                copies += cp.bytes() as u64;
+                                                c.upload_layer_kept(&gpu, *id, &px, cp, painted)
+                                            } else {
+                                                c.upload_layer_painted(&gpu, *id, &px, painted)
+                                            }
+                                        } else {
+                                            c.park_ready(*id, copy.unwrap_or_else(|| procraft_gpu::ReadyToPark::of(&px, w, h, painted)));
+                                            Ok(())
+                                        }
+                                    }
                                     Read::Park(ready) => {
                                         c.park_ready(*id, ready);
                                         Ok(())
                                     }
                                 }?;
+                                total_upload_ms += upload_start.elapsed().as_millis();
                             }
                             Some(Err(e)) => log::error!("layer {id:?}: {e}"),
                         }
@@ -1172,6 +1253,8 @@ impl Shared {
                 c.fill_rest(&gpu, &doc);
                 // as read: not changed
                 c.take_changed();
+                log::info!("make_canvas timing: total decode ms (sum across threads): {}, park ms (sum): {}, upload/park main thread ms: {}, workers: {}",
+                    total_decode_ms, total_park_ms, total_upload_ms, workers);
                 log::info!(
                     "canvas made in {} ms: {} layers, {} kept compressed, {} KB of copies of the rest",
                     started.elapsed().as_millis(),
@@ -1188,11 +1271,13 @@ impl Shared {
         }
         let same = st.doc == doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
         match made.and_then(|made| made) {
-            Ok(c) if same => {
+            Ok(mut c) => {
+                if !same {
+                    c.sync_layers(&gpu, &st.doc);
+                }
                 st.pending_pixels.clear();
                 st.canvas = Some(c);
             }
-            Ok(_) => st.ensure_canvas(),
             Err(e) => {
                 log::error!("canvas: {e}");
                 st.error = Some(e.to_string());
@@ -1210,7 +1295,19 @@ pub struct CanvasSession {
 
 #[uniffi::export]
 impl CanvasSession {
-    /// A new artwork of `width` × `height` pixels.
+    /// Preloads the canvas (decoding PNGs and compositing) in the background if a GPU device is kept.
+    pub fn preload_canvas(&self) {
+        if let Some(gpu) = crate::device::kept().as_ref().cloned() {
+            {
+                let mut st = self.shared.lock();
+                st.gpu.get_or_insert(gpu);
+            }
+            self.shared.make_canvas();
+            self.shared.finish_caches();
+        }
+    }
+
+    /// A new artwork of `width` Ãƒâ€” `height` pixels.
     #[uniffi::constructor]
     pub fn new(width: u32, height: u32) -> Arc<CanvasSession> {
         let most = procraft_engine::document::canvas_edge_most();
@@ -1235,22 +1332,28 @@ impl CanvasSession {
         device::start_log();
         let shipped = library();
         let shelf = brush_library::LibrarySet::shipped(&shipped);
-        // the round pen to paint, the soft airbrush to erase, the round brush to smudge
-        let [paint_brush, erase_brush, smudge_brush] =
-            [(1, 0), (3, 0), (2, 0)].map(|origin| brush_library::place_of(&shelf, origin));
+        // the round pen to paint, the soft airbrush to erase, the round brush to smudge, the soft airbrush for blur
+        let [paint_brush, blur_brush, erase_brush, smudge_brush] =
+            [(1, 0), (3, 0), (3, 0), (2, 0)].map(|origin| brush_library::place_of(&shelf, origin));
         let state = State {
             doc,
+            parts_preview_cache: None,
             view: None,
             view_motion: None,
             key_drag: None,
             window_size: (1, 1),
             reconfigure: false,
+            pour_source: PourSource::default(),
+            pour_expand: 0.0,
             tool: ToolKind::Paint,
             previous_tool: None,
             text_edit: None,
             text_drawn: None,
             text_steps: Vec::new(),
             pour: None,
+            pour_cache: None,
+            special_lasso: None,
+            shape_tool_run: None,
             recolor: None,
             crop_undo: None,
             selection_visibility: 0.25,
@@ -1262,6 +1365,7 @@ impl CanvasSession {
             shipped,
             fallback: Brush::round_pen(),
             paint_brush,
+            blur_brush,
             erase_brush,
             smudge_brush,
             set_choices: Vec::new(),
@@ -1306,6 +1410,8 @@ impl CanvasSession {
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0)),
                 ..project::ArtworkInfo::default()
             },
+            fast_composite: None,
+            hydrating: false,
             revision: 0,
             transform: None,
             transform_mode: procraft_engine::transform::TransformMode::Freeform,
@@ -1349,6 +1455,7 @@ impl CanvasSession {
             guide_before: None,
             name,
             pending_pixels: project::opened(pixels),
+            making_canvas: false,
             canvas_failed: false,
             closed: false,
             fit_insets: [0.0; 4],
@@ -1378,7 +1485,7 @@ impl CanvasSession {
 #[uniffi::export]
 impl CanvasSession {
     /// Starts drawing into the window `window` (an id from `NativeWindows.acquire`, or on iPadOS
-    /// from `acquire_layer`), `width` × `height` pixels. The session owns the window from
+    /// from `acquire_layer`), `width` Ãƒâ€” `height` pixels. The session owns the window from
     /// here on.
     pub fn attach_window(&self, window: u64, width: u32, height: u32) -> Result<(), MobileError> {
         self.detach_window();
@@ -1447,6 +1554,12 @@ impl CanvasSession {
 
     /// A stroke starts: `samples` are its first input.
     pub fn stroke_begin(&self, pointer: PointerKind, samples: Vec<PenSample>) {
+        {
+            let mut guard = self.shared.lock();
+            if guard.hydrating {
+                self.shared.wake.wait_while(&mut guard, |st| st.hydrating);
+            }
+        }
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         // the graphics stopped (perhaps while the app was away, its notice long gone): nothing
@@ -2065,6 +2178,9 @@ impl CanvasSession {
         // text being edited is kept first: it is the step undone
         self.text_end(true);
         let mut guard = self.shared.lock();
+        if guard.hydrating {
+            self.shared.wake.wait_while(&mut guard, |st| st.hydrating);
+        }
         let st = &mut *guard;
         st.finish_stroke();
         // painting an adjustment on, undo and redo step through the strokes and it stays open

@@ -201,6 +201,20 @@ fn with_stroke(c0: vec4<f32>, p: vec2<i32>) -> vec4<f32> {
 
 // a layer as it composites: stroke, mask, clipping, opacity
 fn layer_color(p: vec2<i32>) -> vec4<f32> {
+    var base = 1.0;
+    if (lu.clipped != 0u) {
+        base = textureLoad(clip_tex, p, 0).a;
+        if (base <= 0.0) {
+            return vec4<f32>(0.0);
+        }
+        if (lu.clip_masked > 0.5) {
+            // the base as its mask shows it
+            base = base * clamp(dot(textureLoad(clip_mask_tex, p, 0).rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+            if (base <= 0.0) {
+                return vec4<f32>(0.0);
+            }
+        }
+    }
     var c = textureLoad(layer_tex, p, 0);
     if (lu.stroke_on_mask < 0.5) {
         c = with_stroke(c, p);
@@ -214,12 +228,10 @@ fn layer_color(p: vec2<i32>) -> vec4<f32> {
         c = c * clamp(dot(m.rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
     }
     if (lu.clipped != 0u) {
-        var base = textureLoad(clip_tex, p, 0).a;
-        if (lu.clip_masked > 0.5) {
-            // the base as its mask shows it
-            base = base * clamp(dot(textureLoad(clip_mask_tex, p, 0).rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
-        }
         c = c * base;
+    }
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
     }
     if (lu.tint.a > 0.0) {
         // screen, premultiplied: black leaves the layer as it is
@@ -238,7 +250,89 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
-    return blend(textureLoad(backdrop_tex, p, 0), layer_color(p), lu.blend);
+    let s = layer_color(p);
+    let b = textureLoad(backdrop_tex, p, 0);
+    if (s.a <= 0.0) {
+        return b;
+    }
+    return blend(b, s, lu.blend);
+}
+
+@fragment
+fn fs_blend_multiply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let s = layer_color(p);
+    let b = textureLoad(backdrop_tex, p, 0);
+    if (s.a <= 0.0) {
+        return b;
+    }
+    let cb = unpremultiply(b);
+    let cs = unpremultiply(s);
+    let mixed = cb * cs;
+    let rgb = s.a * (1.0 - b.a) * cs + s.a * b.a * mixed + (1.0 - s.a) * b.rgb;
+    return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
+}
+
+@fragment
+fn fs_blend_screen(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let s = layer_color(p);
+    let b = textureLoad(backdrop_tex, p, 0);
+    if (s.a <= 0.0) {
+        return b;
+    }
+    let cb = unpremultiply(b);
+    let cs = unpremultiply(s);
+    let mixed = cb + cs - cb * cs;
+    let rgb = s.a * (1.0 - b.a) * cs + s.a * b.a * mixed + (1.0 - s.a) * b.rgb;
+    return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
+}
+
+@fragment
+fn fs_blend_color_dodge(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let s = layer_color(p);
+    let b = textureLoad(backdrop_tex, p, 0);
+    if (s.a <= 0.0) {
+        return b;
+    }
+    let cb = unpremultiply(b);
+    let cs = unpremultiply(s);
+    let denom = max(vec3(1.0) - cs, vec3(1e-4));
+    let raw_dodge = min(vec3(1.0), cb / denom);
+    let mixed = select(select(raw_dodge, vec3(1.0), cs >= vec3(1.0)), vec3(0.0), cb <= vec3(0.0));
+    let rgb = s.a * (1.0 - b.a) * cs + s.a * b.a * mixed + (1.0 - s.a) * b.rgb;
+    return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
+}
+
+@fragment
+fn fs_blend_add(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let s = layer_color(p);
+    let b = textureLoad(backdrop_tex, p, 0);
+    if (s.a <= 0.0) {
+        return b;
+    }
+    let cb = unpremultiply(b);
+    let cs = unpremultiply(s);
+    let mixed = min(cb + cs, vec3<f32>(1.0));
+    let rgb = s.a * (1.0 - b.a) * cs + s.a * b.a * mixed + (1.0 - s.a) * b.rgb;
+    return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
+}
+
+@fragment
+fn fs_blend_overlay(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let s = layer_color(p);
+    let b = textureLoad(backdrop_tex, p, 0);
+    if (s.a <= 0.0) {
+        return b;
+    }
+    let cb = unpremultiply(b);
+    let cs = unpremultiply(s);
+    let mixed = vec3<f32>(hard(cs.x, cb.x), hard(cs.y, cb.y), hard(cs.z, cb.z));
+    let rgb = s.a * (1.0 - b.a) * cs + s.a * b.a * mixed + (1.0 - s.a) * b.rgb;
+    return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
 }
 
 // the background colour (written, not blended)

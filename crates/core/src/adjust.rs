@@ -22,6 +22,7 @@ pub enum SwipeAdjustment {
     ChromaticAberration,
     Halftone,
     Bloom,
+    DeepGlow,
 }
 
 /// The kinds of noise.
@@ -274,6 +275,10 @@ impl State {
                 Some(Filter::Curves) => Some("adjust Curves"),
                 Some(Filter::ColorBalance { .. }) => Some("change Color Balance"),
                 Some(Filter::GradientMap { .. }) => Some("change Gradient Map"),
+                Some(Filter::DropShadow { .. }) => Some("Drop Shadow"),
+                Some(Filter::LongShadow { .. }) => Some("Long Shadow"),
+                Some(Filter::Repeater { .. }) => Some("Repeater"),
+                Some(Filter::Threshold { .. }) => Some("Threshold"),
                 Some(Filter::Zoom { .. }) => None,
                 _ => Some("adjustment"),
             };
@@ -354,6 +359,174 @@ impl CanvasSession {
         self.shared.frame(st);
     }
 
+    pub fn adjust_black_and_white(&self, reds: f32, yellows: f32, greens: f32, cyans: f32, blues: f32, magentas: f32) {
+        let [r, y, g, c, b, m] = [reds, yellows, greens, cyans, blues, magentas]
+            .map(|v| if v.is_finite() { (v.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 });
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::BlackAndWhite { reds: r, yellows: y, greens: g, cyans: c, blues: b, magentas: m });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_color_offset(&self, r: f32, g: f32, b: f32) {
+        let [or, og, ob] = [r, g, b].map(|v| if v.is_finite() { (v.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 });
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::ColorOffset { offset: [or, og, ob] });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_unsharp_mask(&self, radius: f32, amount: f32, threshold: f32) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::UnsharpMask { radius: radius * 32.0, amount: amount * 5.0, threshold: threshold * 0.2 });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_fast_lens_blur(
+        &self,
+        radius: f32,
+        blades: f32,
+        roundness: f32,
+        rotation: f32,
+        threshold: f32,
+        gain: f32,
+        ring: f32,
+    ) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::FastLensBlur {
+            radius: radius * 64.0,
+            blades: 3.0 + blades * 9.0,
+            roundness,
+            rotation: rotation * std::f32::consts::TAU,
+            threshold,
+            gain: gain * 10.0,
+            ring,
+        });
+        self.shared.frame(st);
+    }
+    pub fn adjust_camera_lens_blur(&self, radius: f32, blades: f32, roundness: f32, gain: f32) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::CameraLensBlur {
+            radius: radius * 32.0,
+            blades: 3.0 + blades * 9.0,
+            roundness,
+            gain: 1.0 + gain * 4.0,
+        });
+        self.shared.frame(st);
+    }
+    pub fn adjust_tritone(&self, shadows: Vec<f32>, midtones: Vec<f32>, highlights: Vec<f32>) {
+        let mut sh = [0.0; 3];
+        if shadows.len() >= 3 {
+            sh.copy_from_slice(&shadows[0..3]);
+        }
+        let mut mi = [0.0; 3];
+        if midtones.len() >= 3 {
+            mi.copy_from_slice(&midtones[0..3]);
+        }
+        let mut hi = [0.0; 3];
+        if highlights.len() >= 3 {
+            hi.copy_from_slice(&highlights[0..3]);
+        }
+        let (shadows, midtones, highlights) = (sh, mi, hi);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Tritone { shadows, midtones, highlights });
+        self.shared.frame(st);
+    }
+    pub fn adjust_vibrance(&self, amount: f32) {
+        let amount = if amount.is_finite() { (amount.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Vibrance { amount });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_exposure(&self, exposure: f32, offset: f32, gamma: f32) {
+        // map exposure from 0..1 to -10..10. (0.5 is 0)
+        let ex = if exposure.is_finite() { (exposure.clamp(0.0, 1.0) - 0.5) * 20.0 } else { 0.0 };
+        // map offset from 0..1 to -0.5..0.5
+        let off = if offset.is_finite() { offset.clamp(0.0, 1.0) - 0.5 } else { 0.0 };
+        // map gamma from 0..1 to 0.1..5.0
+        let gam = if gamma.is_finite() { 0.1 + gamma.clamp(0.0, 1.0) * 4.9 } else { 1.0 };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Exposure { exposure: ex, offset: off, gamma: gam });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_drop_shadow(
+        &self,
+        angle: f32,
+        distance: f32,
+        softness: f32,
+        opacity: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        shadow_only: bool,
+    ) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::DropShadow {
+            angle: angle * std::f32::consts::TAU,
+            distance: distance * 300.0,
+            softness: softness * 100.0,
+            opacity,
+            color: [r, g, b],
+            shadow_only,
+        });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_long_shadow(
+        &self,
+        angle: f32,
+        distance: f32,
+        opacity: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        shadow_only: bool,
+    ) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::LongShadow {
+            angle: angle * std::f32::consts::TAU,
+            distance: distance * 500.0,
+            opacity,
+            color: [r, g, b],
+            shadow_only,
+        });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_repeater(&self, copies: u32, pos_x: f32, pos_y: f32, rot_x: f32, rot_y: f32, rot_z: f32) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Repeater {
+            copies: copies.clamp(1, 64),
+            pos_x,
+            pos_y,
+            rot_x: rot_x.to_radians(),
+            rot_y: rot_y.to_radians(),
+            rot_z: rot_z.to_radians(),
+        });
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_brightness_contrast(&self, brightness: f32, contrast: f32) {
+        let [b, c] = [brightness, contrast].map(|v| if v.is_finite() { (v.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 });
+        // contrast mapped from 0..4, default 1 when c=0
+        let c_factor = (c + 1.0).max(0.0);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::BrightnessContrast { brightness: b, contrast: c_factor });
+        self.shared.frame(st);
+    }
+
     /// One of the dragged adjustments at `amount` (0..1), with its other values at their defaults.
     pub fn adjust_swipe(&self, kind: SwipeAdjustment, amount: f32) {
         let a = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
@@ -371,6 +544,22 @@ impl CanvasSession {
             }
             SwipeAdjustment::Halftone => Filter::Halftone { pitch: halftone_pitch(a), kind: 0 },
             SwipeAdjustment::Bloom => bloom(a, 1.0, BLOOM_SIZE, BLOOM_BURN),
+            SwipeAdjustment::DeepGlow => Filter::DeepGlow {
+                radius: 1.0 + a * 6.0,
+                exposure: 0.5 + a * 2.5,
+                threshold: 0.55,
+                soft_knee: 0.35,
+                falloff: 1.2,
+                aspect_ratio: 1.0,
+                chromatic_aberration: 0.005,
+                core_tint: [1.0, 1.0, 1.0],
+                core_mix: 0.0,
+                outer_tint: [1.0, 1.0, 1.0],
+                outer_mix: 0.0,
+                highlight_desaturation: 0.25,
+                aces_tonemap: true,
+                blend_mode: 0,
+            },
         };
         st.adjust(filter);
         self.shared.frame(st);
@@ -719,6 +908,26 @@ impl CanvasSession {
         let middle = [st.doc.width() as f32 / 2.0, st.doc.height() as f32 / 2.0];
         let centre = origin.filter(|o| o.iter().all(|v| v.is_finite())).unwrap_or(middle);
         st.adjust(perspective(centre, kind, unit(amount), arrow));
+        self.shared.frame(st);
+    }
+
+    pub fn adjust_threshold(&self, threshold: f32, blend_with_original: f32, color1: Vec<f32>, color2: Vec<f32>) {
+        let mut c1 = [0.0; 3];
+        if color1.len() >= 3 {
+            c1.copy_from_slice(&color1[0..3]);
+        }
+        let mut c2 = [1.0; 3];
+        if color2.len() >= 3 {
+            c2.copy_from_slice(&color2[0..3]);
+        }
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Threshold {
+            threshold: unit(threshold),
+            blend_with_original: unit(blend_with_original),
+            color1: c1.map(unit),
+            color2: c2.map(unit),
+        });
         self.shared.frame(st);
     }
 }

@@ -14,6 +14,8 @@ pub struct Modes {
     pub transform: bool,
     pub selection: bool,
     pub adjustment: bool,
+    pub special_pen: bool,
+    pub shape_tool: bool,
 }
 
 impl Modes {
@@ -27,6 +29,8 @@ impl Modes {
             transform: self.transform && !kept.transform,
             selection: self.selection && !kept.selection,
             adjustment: self.adjustment && !kept.adjustment,
+            special_pen: self.special_pen && !kept.special_pen,
+            shape_tool: self.shape_tool && !kept.shape_tool,
         }
     }
 
@@ -45,6 +49,8 @@ const NONE: Modes = Modes {
     transform: false,
     selection: false,
     adjustment: false,
+    special_pen: false,
+    shape_tool: false,
 };
 
 /// A button pressed that goes between modes.
@@ -67,6 +73,8 @@ pub enum ModeButton {
     Adjustment,
     Recolor,
     LayerOpacity,
+    SpecialPen,
+    ShapeTool,
     /// The button that hides the interface.
     Bars,
 }
@@ -123,6 +131,8 @@ pub fn mode_switch(button: ModeButton, open: Modes) -> ModeSwitch {
         ModeButton::Selection => own(Modes { selection: true, ..NONE }),
         ModeButton::Recolor => own(Modes { recolor: true, ..NONE }),
         ModeButton::LayerOpacity => ends(Modes { layer_opacity: true, ..NONE }, true),
+        ModeButton::SpecialPen => own(Modes { special_pen: true, ..NONE }),
+        ModeButton::ShapeTool => own(Modes { shape_tool: true, ..NONE }),
         // a new adjustment ends the one open too
         ModeButton::Adjustment => ends(NONE, true),
         ModeButton::Adjustments => {
@@ -157,6 +167,8 @@ mod tests {
         transform: true,
         selection: true,
         adjustment: true,
+        special_pen: true,
+        shape_tool: true,
     };
 
     fn open(f: impl FnOnce(&mut Modes)) -> Modes {

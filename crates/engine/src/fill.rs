@@ -67,7 +67,27 @@ impl Flood {
         }
         let i = (seed.1 as usize * width as usize + seed.0 as usize) * 4;
         let colour: [u8; 4] = pixels.get(i..i + 4)?.try_into().ok()?;
-        let distance = Arc::new(pixels.as_chunks::<4>().0.iter().take(count).map(|p| distance(p, &colour)).collect());
+
+        let mut dist_vec = vec![0u8; count];
+        let cores = crate::par::cores().max(1);
+        if count >= 262_144 && cores > 1 {
+            let rows_per_band = (height as usize).div_ceil(cores).max(1);
+            let band_px = rows_per_band * width as usize;
+            std::thread::scope(|scope| {
+                for (d_chunk, p_chunk) in dist_vec.chunks_mut(band_px).zip(pixels[..count * 4].chunks(band_px * 4)) {
+                    scope.spawn(move || {
+                        for (dst, px) in d_chunk.iter_mut().zip(p_chunk.as_chunks::<4>().0) {
+                            *dst = distance(px, &colour);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (dst, px) in dist_vec.iter_mut().zip(pixels[..count * 4].as_chunks::<4>().0) {
+                *dst = distance(px, &colour);
+            }
+        }
+        let distance = Arc::new(dist_vec);
         Some(Flood {
             width,
             height,
@@ -140,44 +160,52 @@ impl Flood {
         let (w, h) = (self.width as usize, self.height as usize);
         // a pixel not yet filled (filled ones are at least 1) that the fill can reach
         let open = |(m, d): (&u8, &u8)| *m == 0 && *d <= cut;
-        fn before(s: &[u8], n: usize) -> &[u8] {
-            s.get(..n).unwrap_or_default()
-        }
-        fn after(s: &[u8], n: usize) -> &[u8] {
-            s.get(n..).unwrap_or_default()
-        }
         // scanlines: each span filled whole, then the runs above and below it seeded; each row
         // looked along as a slice
         let mut stack = vec![(self.seed.0 as usize, self.seed.1 as usize)];
         let mut filled = 0;
         while let Some((x, y)) = stack.pop() {
-            let (Some(line), Some(far)) = (m.data.get_mut(y * w..(y + 1) * w), self.distance.get(y * w..(y + 1) * w))
-            else {
+            let row = y * w;
+            let (Some(line), Some(far)) = (m.data.get_mut(row..row + w), self.distance.get(row..row + w)) else {
                 continue;
             };
             if !line.get(x).zip(far.get(x)).is_some_and(open) {
                 continue;
             }
-            let l = x - before(line, x).iter().rev().zip(before(far, x).iter().rev()).take_while(|&p| open(p)).count();
-            let r = x + after(line, x + 1).iter().zip(after(far, x + 1)).take_while(|&p| open(p)).count();
+            let mut l = x;
+            while l > 0 && open((&line[l - 1], &far[l - 1])) {
+                l -= 1;
+            }
+            let mut r = x;
+            while r + 1 < w && open((&line[r + 1], &far[r + 1])) {
+                r += 1;
+            }
             filled += r + 1 - l;
             if filled > most {
                 return None;
             }
-            for (v, &d) in line.get_mut(l..=r).unwrap_or_default().iter_mut().zip(far.get(l..=r).unwrap_or_default()) {
+            for (v, &d) in line[l..=r].iter_mut().zip(&far[l..=r]) {
                 *v = weights.get(usize::from(d)).copied().unwrap_or(0);
             }
             for ny in [y.wrapping_sub(1), y + 1] {
                 if ny >= h {
                     continue;
                 }
-                let under = m.data.get(ny * w + l..=ny * w + r).unwrap_or_default();
-                let far = self.distance.get(ny * w + l..=ny * w + r).unwrap_or_default();
+                let nrow = ny * w;
+                let under = m.data.get(nrow + l..=nrow + r).unwrap_or_default();
+                let far_under = self.distance.get(nrow + l..=nrow + r).unwrap_or_default();
                 let mut xi = 0;
-                while let Some(start) = after(under, xi).iter().zip(after(far, xi)).position(open) {
-                    stack.push((l + xi + start, ny));
-                    xi += start;
-                    xi += after(under, xi).iter().zip(after(far, xi)).take_while(|&p| open(p)).count();
+                let len = under.len();
+                while xi < len {
+                    if open((&under[xi], &far_under[xi])) {
+                        let start = xi;
+                        while xi < len && open((&under[xi], &far_under[xi])) {
+                            xi += 1;
+                        }
+                        stack.push((l + start, ny));
+                    } else {
+                        xi += 1;
+                    }
                 }
             }
         }
@@ -478,6 +506,109 @@ fn distance(a: &[u8; 4], b: &[u8; 4]) -> u8 {
 /// How far past a flood's bounds a soft edge is followed, pixels.
 const EDGE_MOST: usize = 32;
 
+pub fn expand_mask(mask: &mut [u8], width: usize, height: usize, expand_px: f32) {
+    if expand_px <= 0.01 {
+        return;
+    }
+
+    let mut min_x = width;
+    let mut max_x = 0;
+    let mut min_y = height;
+    let mut max_y = 0;
+
+    for y in 0..height {
+        let row_start = y * width;
+        for x in 0..width {
+            if mask[row_start + x] >= 128 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let pad = expand_px.ceil() as usize + 1;
+    min_x = min_x.saturating_sub(pad);
+    min_y = min_y.saturating_sub(pad);
+    max_x = (max_x + pad).min(width.saturating_sub(1));
+    max_y = (max_y + pad).min(height.saturating_sub(1));
+
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+
+    let mut dist2 = vec![f32::INFINITY; bw * bh];
+
+    for x in 0..bw {
+        let mut d = f32::INFINITY;
+        for y in 0..bh {
+            let i = (min_y + y) * width + (min_x + x);
+            if mask[i] >= 128 {
+                d = 0.0;
+            } else {
+                d += 1.0;
+            }
+            dist2[y * bw + x] = d * d;
+        }
+        d = f32::INFINITY;
+        for y in (0..bh).rev() {
+            let i = (min_y + y) * width + (min_x + x);
+            if mask[i] >= 128 {
+                d = 0.0;
+            } else {
+                d += 1.0;
+            }
+            if d * d < dist2[y * bw + x] {
+                dist2[y * bw + x] = d * d;
+            }
+        }
+    }
+
+    let mut final_dist = vec![f32::INFINITY; bw * bh];
+    let r = expand_px.ceil() as i32 + 1;
+
+    for y in 0..bh {
+        for x in 0..bw {
+            let mut min_d2 = dist2[y * bw + x];
+            if min_d2 > 0.0 {
+                let start_x = (x as i32 - r).max(0) as usize;
+                let end_x = (x as i32 + r).min(bw as i32 - 1) as usize;
+                for nx in start_x..=end_x {
+                    let d2 = dist2[y * bw + nx];
+                    let dx = (x as i32 - nx as i32) as f32;
+                    let cur_d2 = d2 + dx * dx;
+                    if cur_d2 < min_d2 {
+                        min_d2 = cur_d2;
+                    }
+                }
+            }
+            final_dist[y * bw + x] = min_d2;
+        }
+    }
+
+    for y in 0..bh {
+        for x in 0..bw {
+            let d2 = final_dist[y * bw + x];
+            let i = (min_y + y) * width + (min_x + x);
+            if d2 == 0.0 {
+                mask[i] = 255;
+                continue;
+            }
+            let d = d2.sqrt();
+            if d <= expand_px {
+                mask[i] = 255;
+            } else if d < expand_px + 1.0 {
+                let alpha = ((1.0 - (d - expand_px)) * 255.0).round() as u8;
+                mask[i] = mask[i].max(alpha);
+            }
+        }
+    }
+}
+
 /// `mask`, a flood out of see-through `pixels` (premultiplied RGBA8), taken on up the soft edges it
 /// stopped at, each pixel as much as the one below it on the way up: the colour goes behind them
 /// as far as their solid middle, leaving no pale rim between a fill and its line. Only ever up, so
@@ -592,6 +723,127 @@ fn pour_with(pixels: &mut [u8], mask: &Mask, alpha_lock: bool, full: impl Fn([f3
 /// black, lighter toward white.
 fn recolour(p: f32, s: f32, f: f32) -> f32 {
     if p <= s { if s > 0.0 { p / s * f } else { f } } else { f + (p - s) / (1.0 - s) * (1.0 - f) }
+}
+
+pub fn erase(pixels: &mut [u8], mask: &Mask, alpha_lock: bool) {
+    if alpha_lock {
+        return;
+    }
+    for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&mask.data) {
+        if m == 0 {
+            continue;
+        }
+        if m == 255 {
+            *px = [0, 0, 0, 0];
+            continue;
+        }
+        let keep = 1.0 - (f32::from(m) / 255.0);
+        for c in px.iter_mut() {
+            *c = (f32::from(*c) * keep).round() as u8;
+        }
+    }
+}
+
+pub fn lasso_bucket_mask(lasso: &Mask, source_rgba: &[u8], width: u32, height: u32, threshold: f32) -> Mask {
+    let mut out = Mask::empty(width, height);
+    let Some([x, y, bw, bh]) = lasso.bounds() else { return out };
+    let (w, h) = (width as usize, height as usize);
+    let px0 = (x as usize).saturating_sub(1);
+    let py0 = (y as usize).saturating_sub(1);
+    let px1 = (x as usize + bw as usize + 1).min(w);
+    let py1 = (y as usize + bh as usize + 1).min(h);
+
+    let threshold_byte = (threshold.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    let mut counts = std::collections::HashMap::new();
+    let mut add_color = |x: usize, y: usize| {
+        let i = y * w + x;
+        if let Some(chunk) = source_rgba.get(i * 4..i * 4 + 4) {
+            let color = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            *counts.entry(color).or_insert(0) += 1;
+        }
+    };
+    for x in px0..px1 {
+        add_color(x, py0);
+        add_color(x, py1 - 1);
+    }
+    for y in py0..py1 {
+        add_color(px0, y);
+        add_color(px1 - 1, y);
+    }
+    let mut bg_color = [0, 0, 0, 0];
+    let mut max_c = 0;
+    for (color, count) in counts {
+        if count > max_c {
+            max_c = count;
+            bg_color = color;
+        }
+    }
+
+    let is_open = |px: &[u8]| -> bool { distance(px.try_into().unwrap(), &bg_color) <= threshold_byte };
+
+    let mut visited = vec![false; (px1 - px0) * (py1 - py0)];
+    let v_idx = |x: usize, y: usize| (y - py0) * (px1 - px0) + (x - px0);
+    let mut stack = Vec::new();
+
+    let mut try_push = |x: usize, y: usize| {
+        let idx = y * w + x;
+        if lasso.data.get(idx).copied().unwrap_or(0) < 128 {
+            if let Some(chunk) = source_rgba.get(idx * 4..idx * 4 + 4) {
+                if is_open(chunk) {
+                    let vi = v_idx(x, y);
+                    if !visited[vi] {
+                        visited[vi] = true;
+                        stack.push((x, y));
+                    }
+                }
+            }
+        }
+    };
+
+    for x in px0..px1 {
+        try_push(x, py0);
+        try_push(x, py1 - 1);
+    }
+    for y in py0..py1 {
+        try_push(px0, y);
+        try_push(px1 - 1, y);
+    }
+
+    while let Some((cx, cy)) = stack.pop() {
+        for (dx, dy) in [(!0, 0), (1, 0), (0, !0), (0, 1)] {
+            let nx = cx.wrapping_add(dx);
+            let ny = cy.wrapping_add(dy);
+            if nx >= px0 && nx < px1 && ny >= py0 && ny < py1 {
+                let vi = v_idx(nx, ny);
+                if !visited[vi] {
+                    let idx = ny * w + nx;
+                    if let Some(chunk) = source_rgba.get(idx * 4..idx * 4 + 4) {
+                        if is_open(chunk) {
+                            visited[vi] = true;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for y in py0..py1 {
+        for x in px0..px1 {
+            let idx = y * w + x;
+            if lasso.data.get(idx).copied().unwrap_or(0) >= 128 {
+                if !visited[v_idx(x, y)] {
+                    if let Some(m) = out.data.get_mut(idx) {
+                        *m = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    under_edges(&mut out, source_rgba);
+    out
 }
 
 #[cfg(test)]

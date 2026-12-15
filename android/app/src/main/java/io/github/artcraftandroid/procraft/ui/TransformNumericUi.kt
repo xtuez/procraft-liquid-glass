@@ -38,11 +38,11 @@ import io.github.artcraftandroid.procraft.core.TransformKind
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val FieldIdle = Color(0xFF383838)
-private val TopKey = Color(0xFF2E2E2E)
-private val DigitKey = Color(0xFF414141)
+private val FieldIdle = Color(0x1AFFFFFF)
+private val TopKey = Color(0x0AFFFFFF)
+private val DigitKey = Color(0x14FFFFFF)
 private val KeyInk = Color(0xFFDADADA)
-private val LinkOn = Color(0xFF1F436B)
+private val LinkOn = Color(0x334381C1)
 private const val NUMERIC_WIDTH = 248
 /** How far the arrow's tip stands from the node's middle (the panel's edge 17 from it). */
 private val NUMERIC_NODE_GAP = 5.dp
@@ -104,12 +104,10 @@ fun TransformNumeric(vm: CanvasViewModel) {
         val top = (at.second - height / 2).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
         Popover(
             width,
-            (at.second - top).coerceIn(28.dp, (height - 28.dp).coerceAtLeast(28.dp)),
             Modifier.offset(left, top).alpha(if (tall == null) 0f else 1f)
                 .onSizeChanged { tall = with(density) { it.height.toDp() } }
                 .pointerInput(Unit) { detectTapGestures { } },
             corner = 20.dp,
-            side = if (open.right) ArrowSide.LEFT else ArrowSide.RIGHT,
         ) {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                 Text(if (open.angle) "Rotation" else "Dimensions", color = KeyInk, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp))

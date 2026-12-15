@@ -169,6 +169,10 @@ pub struct TouchSettings {
     /// back).
     pub pen_button: Option<GestureAction>,
     pub pen_second_button: Option<GestureAction>,
+    pub focus_pen_multi_tap: Option<GestureAction>,
+    pub focus_pen_tap_hold: Option<GestureAction>,
+    pub focus_pen_multi_tap_hold: Option<GestureAction>,
+    pub focus_pen_pinch: Option<GestureAction>,
     /// Three fingers rubbed back and forth clear the layer.
     pub scrub: bool,
     /// While the pen hovers over the canvas, a finger dragged across moves the brush's opacity and
@@ -198,6 +202,10 @@ impl Default for TouchSettings {
             three_swipe: Some(GestureAction::CopyPaste),
             pen_button: None,
             pen_second_button: None,
+            focus_pen_multi_tap: None,
+            focus_pen_tap_hold: None,
+            focus_pen_multi_tap_hold: None,
+            focus_pen_pinch: None,
             scrub: true,
             hover_touch: false,
             hold_ms: 400.0,
@@ -205,6 +213,23 @@ impl Default for TouchSettings {
             rapid_undo_ms: 650.0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SpecialPenMode {
+    LassoFill,
+    LassoBucket,
+    LassoEraser,
+    BucketEraser,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct SpecialPenTouch {
+    pub mode: SpecialPenMode,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub threshold: f32,
 }
 
 /// What the touches ask of the app (the canvas itself they paint and move on their own).
@@ -267,10 +292,24 @@ pub enum TouchCommand {
     /// Continue filling: a touch slid the fill's threshold to this (keep it for the next, and redo
     /// the fill with it, `pour_threshold`, when next drawing: it redoes the whole fill, so once a
     /// frame at most), and the fill was let go of (kept, at the threshold it was let go at).
+    FillBegan {
+        x: f32,
+        y: f32,
+    },
     FillThreshold {
         threshold: f32,
     },
+    FillEnded {
+        keep: bool,
+    },
     Filled,
+    SpecialLassoChanged,
+    SpecialLassoEnded,
+    BucketEraseBegan {
+        x: f32,
+        y: f32,
+    },
+    ShapeToolEnded,
     /// A transform's touch came down (its popovers close); the box as it now is; the node held and
     /// where (window pixels), and let go of there (a rotate or box-turning node springs back); a
     /// node tapped, whose numbers are typed beside it (`angle` for the rotate node, else the size),
@@ -352,6 +391,8 @@ enum Mode {
     Transform,
     /// The selection tool's touch.
     Select,
+    SpecialLasso,
+    ShapeTool,
     /// An adjustment open: the touch drags its amount (or a motion blur, or chromatic aberration's
     /// fringes) across the canvas; a tap opens its menu.
     Adjust,
@@ -395,9 +436,38 @@ struct Held {
     moves: Vec<PenSample>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingFill {
+    pub pointer_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub down_ms: f64,
+    pub fill: Fill,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSpecialPen {
+    pub pointer_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub down_ms: f64,
+    pub spec: SpecialPenTouch,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingBucketErase {
+    pub pointer_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub down_ms: f64,
+    pub threshold: f32,
+}
+
 /// The touches' state: kept by the session, apart from the canvas's (they call into it).
 pub(crate) struct Touches {
     settings: TouchSettings,
+    special_pen: Option<SpecialPenTouch>,
+    shape_tool: Option<crate::ShapeToolConfig>,
     mode: Mode,
     down: Vec<Down>,
     stroke_pointer: u64,
@@ -450,6 +520,9 @@ pub(crate) struct Touches {
     /// Continue filling is on: each touch fills; the fill's threshold as slid, and the touch's
     /// last place and time.
     filling: Option<Fill>,
+    pending_fill: Option<PendingFill>,
+    pending_bucket_erase: Option<PendingBucketErase>,
+    pending_special_pen: Option<PendingSpecialPen>,
     /// The selection tool is open; its touch has moved past the slop; a freehand path held still
     /// snapped to a shape; the colour selection's threshold as slid; the freehand path (canvas
     /// pixels).
@@ -522,6 +595,8 @@ impl Default for Touches {
     fn default() -> Touches {
         Touches {
             settings: TouchSettings::default(),
+            special_pen: None,
+            shape_tool: None,
             mode: Mode::None,
             down: Vec::new(),
             stroke_pointer: 0,
@@ -558,6 +633,9 @@ impl Default for Touches {
             shape_dragged: false,
             shape_last: (0.0, 0.0),
             filling: None,
+            pending_fill: None,
+            pending_bucket_erase: None,
+            pending_special_pen: None,
             selecting: None,
             select_moved: false,
             lasso_snapped: false,
@@ -746,6 +824,14 @@ impl CanvasSession {
         self.touches().transforming = transforming;
     }
 
+    pub fn set_touch_special_pen(&self, special_pen: Option<SpecialPenTouch>) {
+        self.touches().special_pen = special_pen;
+    }
+
+    pub fn set_touch_shape_tool(&self, shape_tool: Option<crate::ShapeToolConfig>) {
+        self.touches().shape_tool = shape_tool;
+    }
+
     /// Continue filling on (each touch on the canvas fills with `fill`) or off.
     pub fn set_touch_filling(&self, fill: Option<Fill>) {
         self.touches().filling = fill;
@@ -793,7 +879,17 @@ impl CanvasSession {
     /// When the touches next need [`CanvasSession::touch_tick`] (a hold, a repeat), if ever.
     pub fn touch_deadline(&self) -> Option<f64> {
         let t = self.touches();
-        [t.hold_due, t.quickshape_due, t.rapid_due, t.liquify_due].into_iter().flatten().reduce(f64::min)
+        [
+            t.hold_due,
+            t.quickshape_due,
+            t.rapid_due,
+            t.liquify_due,
+            t.pending_fill.as_ref().map(|f| f.down_ms + 65.0),
+            t.pending_bucket_erase.as_ref().map(|f| f.down_ms + 65.0),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
     }
 
     /// A pointer goes down on the canvas (`samples` its first input).
@@ -808,6 +904,12 @@ impl CanvasSession {
         let at = (first.x, first.y);
         t.down.retain(|d| d.id != id);
         t.down.push(Down { id, at, from: at });
+
+        // Skenario A: Jari kedua mendarat, batalkan pending_fill
+        if t.down.len() >= 2 {
+            t.pending_fill = None;
+        }
+
         // the companion's Zoom or Move takes a lone press, and others while it is held do nothing
         if t.mode == Mode::Companion {
             return out;
@@ -904,6 +1006,46 @@ impl CanvasSession {
         let at = (last.x, last.y);
         let Some(d) = t.down.iter_mut().find(|d| d.id == id) else { return out };
         d.at = at;
+
+        if let Some(pf) = t.pending_fill.clone() {
+            if pf.pointer_id == id {
+                if dist(at, (pf.x, pf.y)) > TAP_SLOP * t.scale {
+                    t.pending_fill = None;
+                    t.stroke_pointer = id;
+                    t.pour_moved = true;
+                    t.pour_last = (at.0, last.time_ms);
+                    out.push(TouchCommand::FillBegan { x: pf.x, y: pf.y });
+                    t.mode = Mode::Pour;
+                }
+            }
+        }
+
+        if let Some(pf) = t.pending_bucket_erase.clone() {
+            if pf.pointer_id == id {
+                if dist(at, (pf.x, pf.y)) > TAP_SLOP * t.scale {
+                    t.pending_bucket_erase = None;
+                    t.stroke_pointer = id;
+                    t.pour_moved = true;
+                    t.pour_last = (at.0, last.time_ms);
+                    out.push(TouchCommand::BucketEraseBegan { x: pf.x, y: pf.y });
+                    t.mode = Mode::Pour;
+                }
+            }
+        }
+
+        if let Some(pf) = t.pending_special_pen.clone() {
+            if pf.pointer_id == id {
+                if dist(at, (pf.x, pf.y)) > TAP_SLOP * t.scale {
+                    t.pending_special_pen = None;
+                    t.stroke_pointer = id;
+                    self.special_lasso_begin(pf.spec.mode, PointerKind::Finger, pf.spec.r, pf.spec.g, pf.spec.b, pf.spec.threshold);
+                    t.mode = Mode::SpecialLasso;
+                    self.special_lasso_move(samples.clone());
+                    out.push(TouchCommand::SpecialLassoChanged);
+                }
+            }
+        }
+
         if let Some((pointer, purpose)) = t.modify_pointer {
             if pointer == id {
                 match purpose {
@@ -1027,6 +1169,15 @@ impl CanvasSession {
             Mode::Select if id == t.stroke_pointer => {
                 drop(t);
                 self.select_step(at, last.time_ms, false, &mut out);
+            }
+            Mode::SpecialLasso if id == t.stroke_pointer => {
+                drop(t);
+                self.special_lasso_move(samples);
+                out.push(TouchCommand::SpecialLassoChanged);
+            }
+            Mode::ShapeTool if id == t.stroke_pointer => {
+                drop(t);
+                self.shape_tool_drag(at.0, at.1);
             }
             Mode::Adjust if id == t.stroke_pointer => {
                 if dist(at, t.down_at) > TAP_SLOP * t.scale {
@@ -1200,6 +1351,34 @@ impl CanvasSession {
     pub fn touch_tick(&self, now_ms: f64) -> Vec<TouchCommand> {
         let mut out = Vec::new();
         let mut t = self.touches();
+        if let Some(pf) = &t.pending_fill {
+            if pf.down_ms + 65.0 <= now_ms {
+                let id = pf.pointer_id;
+                let x = pf.x;
+                let y = pf.y;
+                let down_ms = pf.down_ms;
+                t.pending_fill = None;
+                t.stroke_pointer = id;
+                t.pour_moved = false;
+                t.pour_last = (x, down_ms);
+                out.push(TouchCommand::FillBegan { x, y });
+                t.mode = Mode::Pour;
+            }
+        }
+        if let Some(pf) = &t.pending_bucket_erase {
+            if pf.down_ms + 65.0 <= now_ms {
+                let id = pf.pointer_id;
+                let x = pf.x;
+                let y = pf.y;
+                let down_ms = pf.down_ms;
+                t.pending_bucket_erase = None;
+                t.stroke_pointer = id;
+                t.pour_moved = false;
+                t.pour_last = (x, down_ms);
+                out.push(TouchCommand::BucketEraseBegan { x, y });
+                t.mode = Mode::Pour;
+            }
+        }
         // a finger waiting for a panel held still: the hold goes on below, the panel staying
         if t.mode == Mode::Held && t.hold_due.is_some_and(|due| due <= now_ms) {
             self.held_goes_on(t, false, &mut out);
@@ -1381,6 +1560,7 @@ impl CanvasSession {
             out.push(TouchCommand::Pick { x: at.0, y: at.1 });
             return;
         }
+
         // Hover: with the pen held over the canvas, a finger drags the opacity and a pinch the size
         let hovering = t.pen_hovering.is_some_and(|at| at.elapsed().as_secs_f32() < PEN_HOVER_STALE_S);
         if kind == PointerKind::Finger && hovering && t.settings.hover_touch && self.shared.lock().shape.is_none() {
@@ -1517,17 +1697,84 @@ impl CanvasSession {
         }
         // Continue filling: the touch fills where it lands; slid, it changes the threshold
         if let Some(fill) = t.filling {
-            t.stroke_pointer = id;
-            t.pour_moved = false;
-            t.pour_last = (at.0, now);
-            if self.current_is_text() {
-                out.push(TouchCommand::TextLayer);
-                t.mode = Mode::Idle;
-            } else {
-                let poured = self.pour_begin(at.0, at.1, fill.r, fill.g, fill.b, fill.threshold);
-                t.mode = if poured { Mode::Pour } else { Mode::Idle };
+            let is_mouse = kind == PointerKind::Mouse;
+            if kind == PointerKind::Finger {
+                if t.settings.finger_paint && t.down.len() == 1 && !self.current_is_text() {
+                    t.pending_fill = Some(PendingFill { pointer_id: id, x: at.0, y: at.1, down_ms: now, fill });
+                    t.mode = Mode::Idle;
+                    return;
+                }
+            } else if t.down.len() == 1 || is_pen(kind) || is_mouse {
+                t.stroke_pointer = id;
+                t.pour_moved = false;
+                t.pour_last = (at.0, now);
+                if self.current_is_text() {
+                    out.push(TouchCommand::TextLayer);
+                    t.mode = Mode::Idle;
+                } else {
+                    out.push(TouchCommand::FillBegan { x: at.0, y: at.1 });
+                    t.mode = Mode::Pour;
+                }
+                return;
             }
-            return;
+        }
+        if let Some(spec) = t.special_pen {
+            let is_mouse = kind == PointerKind::Mouse;
+            if kind == PointerKind::Finger {
+                if t.settings.finger_paint && t.down.len() == 1 && !self.current_is_text() {
+                    if spec.mode == SpecialPenMode::BucketEraser {
+                        t.pending_bucket_erase = Some(PendingBucketErase { pointer_id: id, x: at.0, y: at.1, down_ms: now, threshold: spec.threshold });
+                    } else {
+                        t.pending_special_pen = Some(PendingSpecialPen { pointer_id: id, x: at.0, y: at.1, down_ms: now, spec });
+                    }
+                    t.mode = Mode::Idle;
+                    return;
+                }
+            } else if t.down.len() == 1 || is_pen(kind) || is_mouse {
+                if spec.mode == SpecialPenMode::BucketEraser {
+                    t.stroke_pointer = id;
+                    t.pour_moved = false;
+                    t.pour_last = (at.0, now);
+                    if self.current_is_text() {
+                        out.push(TouchCommand::TextLayer);
+                        t.mode = Mode::Idle;
+                    } else {
+                        out.push(TouchCommand::BucketEraseBegan { x: at.0, y: at.1 });
+                        t.mode = Mode::Pour;
+                    }
+                    return;
+                } else {
+                    if self.current_is_text() {
+                        out.push(TouchCommand::TextLayer);
+                        t.mode = Mode::Idle;
+                    } else {
+                        t.stroke_pointer = id;
+                        self.special_lasso_begin(spec.mode, kind, spec.r, spec.g, spec.b, spec.threshold);
+                        t.mode = Mode::SpecialLasso;
+                        self.special_lasso_move(samples.to_vec());
+                        out.push(TouchCommand::SpecialLassoChanged);
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(cfg) = t.shape_tool {
+            if kind == PointerKind::Finger && !t.settings.finger_paint {
+                t.mode = Mode::Idle;
+                return;
+            }
+            if t.down.len() == 1 || is_pen(kind) || kind == PointerKind::Mouse {
+                if self.current_is_text() {
+                    out.push(TouchCommand::TextLayer);
+                    t.mode = Mode::Idle;
+                } else if self.shape_tool_begin(cfg, at.0, at.1, kind) {
+                    t.stroke_pointer = id;
+                    t.mode = Mode::ShapeTool;
+                } else {
+                    t.mode = Mode::Idle;
+                }
+                return;
+            }
         }
         // on a shown model a finger turns it, unless set to paint; the pen paints. Held still, it
         // does what a hold does anywhere
@@ -1626,6 +1873,18 @@ impl CanvasSession {
             t.rapid_due = None;
             return;
         }
+
+        t.pending_fill = None;
+        t.pending_bucket_erase = None;
+        t.pending_special_pen = None;
+
+        if t.tap_moved < FINGERS_TAP_SLOP * t.scale {
+            t.tap_moved = 0.0;
+            for d in &mut t.down {
+                d.from = d.at;
+            }
+        }
+
         t.hold_due = None;
         t.quickshape_due = None;
         t.pan_last = None;
@@ -1648,7 +1907,15 @@ impl CanvasSession {
         // of what the box holds is kept when the fingers go on to take it); it keeps the opacity
         // dragged so far
         if t.mode == Mode::Pour {
-            self.pour_end(false, None);
+            out.push(TouchCommand::FillEnded { keep: false });
+        }
+        if t.mode == Mode::SpecialLasso {
+            self.special_lasso_end(false);
+            out.push(TouchCommand::SpecialLassoEnded);
+        }
+        if t.mode == Mode::ShapeTool {
+            self.shape_tool_end(false);
+            out.push(TouchCommand::ShapeToolEnded);
         }
         if t.mode == Mode::Opacity {
             self.opacity_lifted(t);
@@ -1720,6 +1987,46 @@ impl CanvasSession {
         let mut t = self.touches();
         let Some(i) = t.down.iter().position(|d| d.id == id) else { return out };
         t.down.remove(i);
+
+        if let Some(pf) = t.pending_fill.clone() {
+            if pf.pointer_id == id {
+                t.pending_fill = None;
+                if !cancelled {
+                    t.stroke_pointer = id;
+                    t.pour_moved = false;
+                    t.pour_last = (pf.x, pf.down_ms);
+                    out.push(TouchCommand::FillBegan { x: pf.x, y: pf.y });
+                    t.mode = Mode::Pour; // let the match below handle the end
+                }
+            }
+        }
+
+        if let Some(pf) = t.pending_bucket_erase.clone() {
+            if pf.pointer_id == id {
+                t.pending_bucket_erase = None;
+                if !cancelled {
+                    t.stroke_pointer = id;
+                    t.pour_moved = false;
+                    t.pour_last = (pf.x, pf.down_ms);
+                    out.push(TouchCommand::BucketEraseBegan { x: pf.x, y: pf.y });
+                    t.mode = Mode::Pour;
+                }
+            }
+        }
+
+        if let Some(pf) = t.pending_special_pen.clone() {
+            if pf.pointer_id == id {
+                t.pending_special_pen = None;
+                if !cancelled {
+                    t.stroke_pointer = id;
+                    self.special_lasso_begin(pf.spec.mode, PointerKind::Finger, pf.spec.r, pf.spec.g, pf.spec.b, pf.spec.threshold);
+                    t.mode = Mode::SpecialLasso;
+                    self.special_lasso_move(samples.clone());
+                    out.push(TouchCommand::SpecialLassoChanged);
+                }
+            }
+        }
+
         let now = last_of(&samples).map_or(t.tap_start, |s| s.time_ms);
         // the touch made while the modify button is held ends
         if let Some((pointer, purpose)) = t.modify_pointer
@@ -1842,6 +2149,19 @@ impl CanvasSession {
                     }
                 }
             }
+            Mode::SpecialLasso => {
+                drop(t);
+                if !samples.is_empty() {
+                    self.special_lasso_move(samples);
+                }
+                self.special_lasso_end(!cancelled);
+                out.push(TouchCommand::SpecialLassoEnded);
+            }
+            Mode::ShapeTool => {
+                drop(t);
+                self.shape_tool_end(!cancelled);
+                out.push(TouchCommand::ShapeToolEnded);
+            }
             Mode::Transform => {
                 let (handle, grabbed, tapped) = (t.transform_handle, t.transform_grabbed, now - t.tap_start <= TAP_MS);
                 let at = last_of(&samples).map_or(t.down_at, |s| (s.x, s.y));
@@ -1882,10 +2202,9 @@ impl CanvasSession {
                 let slid = last_of(&samples).and_then(|s| Self::pour_slide(&mut t, (s.x, s.y), s.time_ms));
                 drop(t);
                 if let Some(threshold) = slid.filter(|_| !cancelled) {
-                    self.pour_threshold(threshold);
                     out.push(TouchCommand::FillThreshold { threshold });
                 }
-                self.pour_end(!cancelled, None);
+                out.push(TouchCommand::FillEnded { keep: !cancelled });
                 out.push(TouchCommand::Filled);
             }
             // a tap, on its outline or elsewhere, ends the editing; a drag only turned or moved it
@@ -2186,6 +2505,8 @@ impl CanvasSession {
         t.settings.undo_taps
             || t.transforming.is_some()
             || t.selecting.is_some()
+            || t.special_pen.is_some()
+            || t.shape_tool.is_some()
             || self.shared.lock().adjust.open().is_some_and(|(open, _)| open == Adjustment::Liquify)
     }
 

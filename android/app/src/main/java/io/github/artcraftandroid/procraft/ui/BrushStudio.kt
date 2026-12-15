@@ -186,12 +186,18 @@ val STUDIO_TABS: List<StudioTab> by lazy {
         StudioTab("Taper", PcIcons.StudioTaper, 41.dp, listOf(
             StudioSection("Pressure taper", listOf(
                 StudioControl.TaperBar("pen_taper_start", "pen_taper_end", "pen_taper_link"),
-                slider("pen_taper_size", "Size"), slider("pen_taper_opacity", "Opacity"), slider("pen_taper_pressure", "Pressure"),
+                slider("pen_taper_size", "Size"),
+                slider("pen_taper_size_start", "Size Start", Shown.BOTH), 
+                slider("pen_taper_size_end", "Size End", Shown.BOTH),
+                slider("pen_taper_opacity", "Opacity"), slider("pen_taper_pressure", "Pressure"),
                 slider("pen_taper_tip", "Tip", Shown.TIP), toggle("pen_tip_animation", "Tip animation"),
             )),
             StudioSection("Touch taper", listOf(
                 StudioControl.TaperBar("touch_taper_start", "touch_taper_end", "touch_taper_link"),
-                slider("touch_taper_size", "Size"), slider("touch_taper_opacity", "Opacity"), slider("touch_taper_tip", "Tip", Shown.TIP),
+                slider("touch_taper_size", "Size"),
+                slider("touch_taper_size_start", "Size Start", Shown.BOTH), 
+                slider("touch_taper_size_end", "Size End", Shown.BOTH),
+                slider("touch_taper_opacity", "Opacity"), slider("touch_taper_tip", "Tip", Shown.TIP),
             )),
             StudioSection("Taper properties", listOf(toggle("classic_taper", "Classic taper"))),
         )),
@@ -1258,10 +1264,9 @@ private fun SliderKeypad(
     }
     val density = LocalDensity.current
     val screen = with(density) { androidx.compose.ui.platform.LocalView.current.rootView.height.toDp() }
-    val (top, arrowAt) = with(density) {
+    val top = with(density) {
         val middle = (pill.top + pill.height / 2f).toDp()
-        val top = (middle - height / 2).coerceIn(2.dp, (screen - height - 2.dp).coerceAtLeast(2.dp))
-        top to (middle - top)
+        (middle - height / 2).coerceIn(2.dp, (screen - height - 2.dp).coerceAtLeast(2.dp))
     }
     // the arrow's tip a little into the pill, the body 3 past its end
     val offset = with(density) { androidx.compose.ui.unit.IntOffset((pill.width - (Pc.ArrowHeight - 3.dp).toPx()).roundToInt(), (top.toPx() - pill.top).roundToInt()) }
@@ -1270,7 +1275,7 @@ private fun SliderKeypad(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
     ) {
-        Popover(KeypadWidth, arrowAt, Modifier.height(height), fill = KeypadFill, corner = 22.dp, side = ArrowSide.LEFT) {
+        Popover(KeypadWidth, Modifier.height(height), fill = KeypadFill, corner = 22.dp) {
             Text(title, color = KeypadInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 25.dp, top = 19.dp).height(if (pages.size > 1) 43.dp else 51.dp))
             if (pages.size > 1) {
                 KeypadTabRow(pages, page) { page = it }
@@ -1614,7 +1619,7 @@ private val TiltLabel get() = if (Pc.light) Color(0xFF808080) else Color(0xFF8E8
 @Composable
 internal fun PressureCurve(
     points: List<Offset>,
-    modifier: Modifier = Modifier.padding(horizontal = 8.dp).fillMaxWidth().aspectRatio(1f),
+    modifier: Modifier = Modifier,
     grid: Color = Color(0xFF3A3A3A),
     edge: Color = grid,
     /** The box's own fill and corners, the curve's colour and width, and its handles' radii (ring, middle). */

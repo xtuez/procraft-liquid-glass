@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.canvas
 
+import androidx.core.graphics.drawable.toDrawable
+
 import android.app.Presentation
 import android.content.Context
 import android.graphics.Color
@@ -13,7 +15,7 @@ import android.view.SurfaceView
 class ProjectionPresentation(context: Context, display: Display, private val vm: CanvasViewModel) : Presentation(context, display) {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        window?.setBackgroundDrawable(Color.BLACK.toDrawable())
         val view = SurfaceView(context)
         view.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) = Unit

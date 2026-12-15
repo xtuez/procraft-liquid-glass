@@ -154,16 +154,98 @@ pub fn mask_grey([r, g, b, _]: [u8; 4]) -> u8 {
 }
 
 /// What a layer in the stack is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_stroke_color() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+fn default_stroke_width_pt() -> f32 {
+    2.0
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TextLayerData {
+    pub content: String,
+    pub font_family: String,
+    /// Ukuran huruf dalam points (pt).
+    pub font_size_pt: f32,
+    pub align: TextAlign,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub letter_spacing: f32,
+    pub line_height_mult: f32,
+
+    /// Fill (Isi Teks): bisa di-show/hide terpisah dari Stroke
+    #[serde(default = "default_true")]
+    pub fill_enabled: bool,
+    /// Warna Fill sRGB [r, g, b, a] dalam rentang 0.0..=1.0
+    pub color: [f32; 4],
+    /// Ketebalan Fill (untuk menebalkan dari dalam) dalam satuan points (pt), rentang 0.0..=24.0
+    #[serde(default)]
+    pub fill_weight_pt: f32,
+
+    /// Stroke (Outline Luar Teks): bisa di-show/hide terpisah dari Fill
+    #[serde(default)]
+    pub stroke_enabled: bool,
+    /// Warna Stroke sRGB [r, g, b, a] dalam rentang 0.0..=1.0
+    #[serde(default = "default_stroke_color")]
+    pub stroke_color: [f32; 4],
+    /// Ketebalan Stroke dalam satuan points (pt), rentang 0.5..=64.0
+    #[serde(default = "default_stroke_width_pt")]
+    pub stroke_width_pt: f32,
+
+    pub position: [f32; 2],
+    pub box_width: f32,
+    /// Bounding box piksel terakhir yang dirender ke tekstur GPU (untuk dirty region clear)
+    #[serde(skip)]
+    pub last_rendered_rect: Option<[i32; 4]>,
+}
+
+impl Default for TextLayerData {
+    fn default() -> Self {
+        Self {
+            content: "Test doang".to_string(),
+            font_family: "sans-serif".to_string(),
+            font_size_pt: 48.0,
+            align: TextAlign::Left,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: 0.0,
+            line_height_mult: 1.2,
+            fill_enabled: true,
+            color: [0.05, 0.45, 0.95, 1.0],
+            fill_weight_pt: 0.0,
+            stroke_enabled: false,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            stroke_width_pt: 2.0,
+            position: [120.0, 120.0],
+            box_width: 600.0,
+            last_rendered_rect: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LayerKind {
-    /// Pixels to paint on.
-    #[default]
     Paint,
-    /// A group: the layers just below it whose parent it is, composited together first.
+    Adjustment,
     Group,
-    /// A mask: just above the layer it belongs to (its parent), showing that layer as much as it
-    /// is light.
     Mask,
+    Text(TextLayerData),
+}
+
+impl Default for LayerKind {
+    fn default() -> Self {
+        LayerKind::Paint
+    }
 }
 
 /// How lines of text line up.
@@ -205,6 +287,11 @@ pub struct LayerText {
     /// The text box's top left corner, canvas pixels, and how wide it wraps (0: no wrapping).
     pub origin: [f32; 2],
     pub width: f32,
+    pub fill_enabled: bool,
+    pub fill_weight_pt: f32,
+    pub stroke_enabled: bool,
+    pub stroke_width_pt: f32,
+    pub stroke_color: [f32; 3],
 }
 
 impl Default for LayerText {
@@ -227,6 +314,11 @@ impl Default for LayerText {
             color: [0.0; 3],
             origin: [0.0; 2],
             width: 0.0,
+            fill_enabled: true,
+            fill_weight_pt: 0.0,
+            stroke_enabled: false,
+            stroke_width_pt: 2.5,
+            stroke_color: [0.0; 3],
         }
     }
 }
@@ -244,6 +336,11 @@ impl LayerText {
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.origin = self.origin.map(|c| if c.is_finite() { c.clamp(-1.0e6, 1.0e6) } else { 0.0 });
         self.width = if self.width.is_finite() { self.width.clamp(0.0, 1.0e6) } else { 0.0 };
+        self.fill_weight_pt =
+            if self.fill_weight_pt.is_finite() { self.fill_weight_pt.clamp(-12.0, 24.0) } else { 0.0 };
+        self.stroke_width_pt =
+            if self.stroke_width_pt.is_finite() { self.stroke_width_pt.clamp(0.5, 64.0) } else { 2.5 };
+        self.stroke_color = self.stroke_color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.text = self.text.chars().take(100_000).collect();
         self
     }
@@ -302,6 +399,9 @@ pub struct Layer {
     /// Strokes on it follow the drawing guide (drawing assist).
     #[serde(default)]
     pub assisted: bool,
+    /// The serialized active filter/adjustment for this layer (if it is an adjustment layer).
+    #[serde(default)]
+    pub adjustment_data: Option<String>,
 }
 
 impl Layer {
@@ -323,6 +423,7 @@ impl Layer {
             text: None,
             private: false,
             assisted: false,
+            adjustment_data: None,
         }
     }
 
@@ -330,7 +431,7 @@ impl Layer {
     /// it as they would ungrouped. A group given another mode or opacity (by Layer Opacity or a
     /// file) is composited on its own first, then blended.
     pub fn passes_through(&self) -> bool {
-        self.kind == LayerKind::Group && self.blend == BlendMode::Normal && self.opacity >= 1.0
+        matches!(self.kind, LayerKind::Group) && self.blend == BlendMode::Normal && self.opacity >= 1.0
     }
 }
 
@@ -375,10 +476,8 @@ pub const LAYER_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(LAYER_BUDGET);
 
 /// How many layers with pixels a canvas `width` × `height` holds on this device.
-pub fn layer_cap_for(width: u32, height: u32) -> usize {
-    let bytes = u64::from(width) * u64::from(height) * 4;
-    let budget = BUDGET.load(std::sync::atomic::Ordering::Relaxed);
-    usize::try_from(budget / bytes.max(1)).unwrap_or(usize::MAX).max(1)
+pub fn layer_cap_for(_width: u32, _height: u32) -> usize {
+    usize::MAX
 }
 
 /// The memory layers may take on this device, bytes.
@@ -527,8 +626,8 @@ impl Document {
         }
         doc.layers = layers;
         let mut doc = doc.repaired();
-        let first = doc.layers.iter().find(|l| l.kind == LayerKind::Paint).map(|l| l.id);
-        doc.current = if doc.layer(current).is_some_and(|l| l.kind == LayerKind::Paint) {
+        let first = doc.layers.iter().find(|l| matches!(l.kind, LayerKind::Paint)).map(|l| l.id);
+        doc.current = if doc.layer(current).is_some_and(|l| matches!(l.kind, LayerKind::Paint)) {
             current
         } else {
             first.unwrap_or(current)
@@ -650,7 +749,7 @@ impl Document {
 
     /// The layers whose pixels are colours (paint layers, not masks), bottom first.
     pub fn colour_layer_ids(&self) -> impl Iterator<Item = LayerId> + '_ {
-        self.layers.iter().filter(|l| l.kind == LayerKind::Paint).map(|l| l.id)
+        self.layers.iter().filter(|l| matches!(l.kind, LayerKind::Paint)).map(|l| l.id)
     }
 
     /// Bottom layer first.
@@ -678,7 +777,7 @@ impl Document {
         if id == solo || self.mask_of(solo) == Some(id) || self.is_inside(id, solo) {
             return false;
         }
-        !(self.layer(id).is_some_and(|l| l.kind == LayerKind::Group) && self.is_inside(solo, id))
+        !(self.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Group)) && self.is_inside(solo, id))
     }
 
     /// Whether what is drawn on layer `id` is seen: it can show ([`Document::shows`]) and isn't
@@ -702,7 +801,7 @@ impl Document {
         if !self.shows(id) {
             return Some(Unseen::Group);
         }
-        if l.kind == LayerKind::Group && self.layers.iter().any(|o| !o.visible && self.is_inside(o.id, id)) {
+        if matches!(l.kind, LayerKind::Group) && self.layers.iter().any(|o| !o.visible && self.is_inside(o.id, id)) {
             return Some(Unseen::Inside);
         }
         (self.soloed_out(id) && self.picked().iter().all(|p| self.soloed_out(*p))).then_some(Unseen::Solo)
@@ -710,7 +809,7 @@ impl Document {
 
     /// The layer mask `id` belongs to, if it is a mask.
     fn mask_owner(&self, id: LayerId) -> Option<LayerId> {
-        let l = self.layer(id).filter(|l| l.kind == LayerKind::Mask)?;
+        let l = self.layer(id).filter(|l| matches!(l.kind, LayerKind::Mask))?;
         l.parent.filter(|p| self.mask_of(*p) == Some(id))
     }
 
@@ -745,7 +844,7 @@ impl Document {
         self.layers.iter().find(|l| l.id == id)
     }
 
-    fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
+    pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
         self.layers.iter_mut().find(|l| l.id == id)
     }
 
@@ -830,13 +929,16 @@ impl Document {
         let mut items: Vec<LayerId> = Vec::new();
         for id in self.chosen() {
             let Some(l) = self.layer(id) else { continue };
-            let item = if l.kind == LayerKind::Mask { l.parent } else { Some(id) };
+            let item = if matches!(l.kind, LayerKind::Mask) { l.parent } else { Some(id) };
             if let Some(item) = item.filter(|i| !items.contains(i)) {
                 items.push(item);
             }
         }
-        let groups: Vec<LayerId> =
-            items.iter().copied().filter(|g| self.layer(*g).is_some_and(|l| l.kind == LayerKind::Group)).collect();
+        let groups: Vec<LayerId> = items
+            .iter()
+            .copied()
+            .filter(|g| self.layer(*g).is_some_and(|l| matches!(l.kind, LayerKind::Group)))
+            .collect();
         items.retain(|id| !groups.iter().any(|g| self.is_inside(*id, *g)));
         items.sort_by_key(|id| self.index_of(*id).unwrap_or(usize::MAX));
         items
@@ -895,7 +997,7 @@ impl Document {
                 c.id = renamed(l.id);
                 c.reference = false;
                 c.parent = if l.id == *id { parent } else { l.parent.map(renamed) };
-                if l.kind != LayerKind::Group {
+                if !matches!(l.kind, LayerKind::Group) {
                     pairs.push((l.id, c.id));
                 }
                 copies.push(c);
@@ -925,7 +1027,7 @@ impl Document {
         }
         let mut to = to.min(self.layers.len());
         // never between a layer and its mask
-        if self.layers.get(to).is_some_and(|l| l.kind == LayerKind::Mask) {
+        if self.layers.get(to).is_some_and(|l| matches!(l.kind, LayerKind::Mask)) {
             to += 1;
         }
         let parent = self.layers.get(to).and_then(|above| match above.kind {
@@ -944,9 +1046,27 @@ impl Document {
 
     /// Whether what is chosen (and what is in a chosen group) holds a locked layer.
     pub fn chosen_locked(&self) -> bool {
-        let chosen = self.chosen();
+        let chosen: std::collections::HashSet<LayerId> = self.chosen().into_iter().collect();
+        let mut parents = std::collections::HashMap::new();
+        for l in &self.layers {
+            parents.insert(l.id, l.parent);
+        }
+
         self.layers.iter().any(|l| {
-            (chosen.contains(&l.id) || chosen.iter().any(|c| self.is_inside(l.id, *c))) && self.is_locked(l.id)
+            if !self.is_locked(l.id) {
+                return false;
+            }
+            let mut curr = l.id;
+            loop {
+                if chosen.contains(&curr) {
+                    return true;
+                }
+                if let Some(Some(pid)) = parents.get(&curr) {
+                    curr = *pid;
+                } else {
+                    return false;
+                }
+            }
         })
     }
 
@@ -957,14 +1077,61 @@ impl Document {
         if self.chosen_locked() {
             return false;
         }
-        let mut any = false;
-        for id in self.chosen().into_iter().rev() {
-            if self.layer(id).is_some() {
-                any |= self.delete_layer(id);
+
+        let chosen: std::collections::HashSet<LayerId> = self.chosen().into_iter().collect();
+        if chosen.is_empty() {
+            return false;
+        }
+
+        let mut parents = std::collections::HashMap::new();
+        for l in &self.layers {
+            parents.insert(l.id, l.parent);
+        }
+
+        let mut gone = std::collections::HashSet::new();
+        for l in &self.layers {
+            let mut curr = l.id;
+            loop {
+                if chosen.contains(&curr) {
+                    gone.insert(l.id);
+                    break;
+                }
+                if let Some(Some(pid)) = parents.get(&curr) {
+                    curr = *pid;
+                } else {
+                    break;
+                }
             }
         }
+
+        let total_paint = self.layers.iter().filter(|l| matches!(l.kind, LayerKind::Paint)).count();
+        let gone_paint =
+            self.layers.iter().filter(|l| matches!(l.kind, LayerKind::Paint) && gone.contains(&l.id)).count();
+
+        if total_paint > 0 && total_paint <= gone_paint {
+            if let Some(bottom_paint) =
+                self.layers.iter().find(|l| matches!(l.kind, LayerKind::Paint) && gone.contains(&l.id)).map(|l| l.id)
+            {
+                gone.remove(&bottom_paint);
+                if let Some(mask) = self.mask_of(bottom_paint) {
+                    gone.remove(&mask);
+                }
+            }
+        }
+
+        if gone.is_empty() {
+            return false;
+        }
+
+        let current_at = self.index_of(self.current).unwrap_or(0);
+        let below = self.layers[..current_at].iter().filter(|l| gone.contains(&l.id)).count();
+        let settle_idx = current_at.saturating_sub(below);
+
+        self.layers.retain(|l| !gone.contains(&l.id));
+        self.settle_current(settle_idx);
+        self.fix_clips();
         self.picked.clear();
-        any
+        true
     }
 
     /// Merging what is chosen: its bottom paint layer, and what is chosen above that (layers and
@@ -976,7 +1143,7 @@ impl Document {
         if items.iter().any(|id| self.is_locked(*id)) {
             return None;
         }
-        let at = items.iter().position(|id| self.layer(*id).is_some_and(|l| l.kind == LayerKind::Paint))?;
+        let at = items.iter().position(|id| self.layer(*id).is_some_and(|l| matches!(l.kind, LayerKind::Paint)))?;
         let lower = *items.get(at)?;
         let uppers: Vec<LayerId> = items
             .get(at + 1..)?
@@ -1060,7 +1227,7 @@ impl Document {
         // above the current layer's mask, or above the current group, in the same group
         let (at, parent) = match self.layer(self.current) {
             Some(c) => {
-                let owner = if c.kind == LayerKind::Mask { c.parent.unwrap_or(c.id) } else { c.id };
+                let owner = if matches!(c.kind, LayerKind::Mask) { c.parent.unwrap_or(c.id) } else { c.id };
                 let top = self.mask_of(owner).unwrap_or(owner);
                 (self.index_of(top).map_or(self.layers.len(), |i| i + 1), self.group_of(owner))
             }
@@ -1073,20 +1240,38 @@ impl Document {
         id
     }
 
+    /// Adds an adjustment layer.
+    pub fn add_adjustment_layer(&mut self) -> LayerId {
+        let name = format!("Adjustment {}", self.layers.len() + 1);
+        let (at, parent) = match self.layer(self.current) {
+            Some(c) => {
+                let owner = if matches!(c.kind, LayerKind::Mask) { c.parent.unwrap_or(c.id) } else { c.id };
+                let top = self.mask_of(owner).unwrap_or(owner);
+                (self.index_of(top).map_or(self.layers.len(), |i| i + 1), self.group_of(owner))
+            }
+            None => (self.layers.len(), None),
+        };
+        let layer = self.blank(LayerKind::Adjustment, name, parent);
+        let id = layer.id;
+        self.layers.insert(at.min(self.layers.len()), layer);
+        self.current = id;
+        id
+    }
+
     /// The mask of layer `id`, if it has one.
     pub fn mask_of(&self, id: LayerId) -> Option<LayerId> {
         let at = self.index_of(id)?;
-        self.layers.get(at + 1).filter(|l| l.kind == LayerKind::Mask && l.parent == Some(id)).map(|l| l.id)
+        self.layers.get(at + 1).filter(|l| matches!(l.kind, LayerKind::Mask) && l.parent == Some(id)).map(|l| l.id)
     }
 
     /// The group directly holding `id` (for a mask, its layer's group), if any.
     pub fn group_of(&self, id: LayerId) -> Option<LayerId> {
         let l = self.layer(id)?;
         let l = match l.kind {
-            LayerKind::Mask => self.layer(l.parent?).filter(|o| o.kind == LayerKind::Paint)?,
+            LayerKind::Mask => self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint))?,
             _ => l,
         };
-        l.parent.filter(|p| *p != l.id && self.layer(*p).is_some_and(|g| g.kind == LayerKind::Group))
+        l.parent.filter(|p| *p != l.id && self.layer(*p).is_some_and(|g| matches!(g.kind.clone(), LayerKind::Group)))
     }
 
     /// Whether `id` takes no change: it is locked, or a group it is inside is.
@@ -1143,7 +1328,11 @@ impl Document {
     /// The layers and groups directly in `group` (None: the top level), bottom first, without
     /// masks.
     pub fn members(&self, group: Option<LayerId>) -> Vec<LayerId> {
-        self.layers.iter().filter(|l| l.kind != LayerKind::Mask && self.group_of(l.id) == group).map(|l| l.id).collect()
+        self.layers
+            .iter()
+            .filter(|l| !matches!(l.kind, LayerKind::Mask) && self.group_of(l.id) == group)
+            .map(|l| l.id)
+            .collect()
     }
 
     /// Everything inside group `id`, at any depth, masks included, bottom first.
@@ -1157,9 +1346,12 @@ impl Document {
         let at = self.index_of(id)?;
         let l = self.layers.get(at)?;
         match l.kind {
-            LayerKind::Paint => Some(at..at + 1 + usize::from(self.mask_of(id).is_some())),
+            LayerKind::Paint | LayerKind::Adjustment | LayerKind::Text(_) => {
+                Some(at..at + 1 + usize::from(self.mask_of(id).is_some()))
+            }
             LayerKind::Mask => {
-                let owner = self.layer(l.parent?).filter(|o| o.kind == LayerKind::Paint)?.id;
+                let owner =
+                    self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint | LayerKind::Adjustment))?.id;
                 self.unit(owner)
             }
             LayerKind::Group => {
@@ -1176,20 +1368,20 @@ impl Document {
     pub fn below(&self, id: LayerId) -> Option<LayerId> {
         let start = self.unit(id)?.start;
         let b = self.layers.get(start.checked_sub(1)?)?;
-        let b = if b.kind == LayerKind::Mask { b.parent? } else { b.id };
+        let b = if matches!(b.kind, LayerKind::Mask) { b.parent? } else { b.id };
         (self.group_of(b) == self.group_of(id)).then_some(b)
     }
 
     /// Paint layers in the stack.
     fn paint_count(&self) -> usize {
-        self.layers.iter().filter(|l| l.kind == LayerKind::Paint).count()
+        self.layers.iter().filter(|l| matches!(l.kind, LayerKind::Paint)).count()
     }
 
     /// Adds a mask to paint layer `id` (just above it) and makes it current; the renderer fills it
     /// white. None if the layer can't take one or has one.
     pub fn add_mask(&mut self, id: LayerId) -> Option<LayerId> {
         let at = self.index_of(id)?;
-        if self.layer(id)?.kind != LayerKind::Paint || self.mask_of(id).is_some() {
+        if !matches!(self.layer(id)?.kind, LayerKind::Paint) || self.mask_of(id).is_some() {
             return None;
         }
         let mask = self.blank(LayerKind::Mask, "Layer Mask".to_owned(), Some(id));
@@ -1203,12 +1395,12 @@ impl Document {
     /// there, or, when that is a group, `id` goes in it at its top. Returns the group; None if
     /// nothing is below.
     pub fn combine_down(&mut self, id: LayerId) -> Option<LayerId> {
-        if self.layer(id)?.kind == LayerKind::Mask {
+        if matches!(self.layer(id)?.kind, LayerKind::Mask) {
             return None;
         }
         let below = self.below(id)?;
         let unit = self.unit(id)?;
-        if self.layer(below)?.kind == LayerKind::Group {
+        if matches!(self.layer(below)?.kind, LayerKind::Group) {
             // the group's entry moves up over the layer, which joins it at its top
             let at = self.index_of(below)?;
             let entry = self.layers.remove(at);
@@ -1230,7 +1422,7 @@ impl Document {
     /// Takes the layers in group `id` out one level and removes the group; its top layer becomes
     /// current.
     pub fn ungroup(&mut self, id: LayerId) -> bool {
-        if self.layer(id).is_none_or(|l| l.kind != LayerKind::Group) {
+        if self.layer(id).is_none_or(|l| !matches!(l.kind, LayerKind::Group)) {
             return false;
         }
         let up = self.group_of(id);
@@ -1254,13 +1446,13 @@ impl Document {
     /// bottom layer and with the group's opacity, blend and visibility, made current. The renderer
     /// draws the group into it.
     pub fn flatten(&mut self, id: LayerId) -> Option<LayerId> {
-        let group = self.layer(id).filter(|l| l.kind == LayerKind::Group)?.clone();
+        let group = self.layer(id).filter(|l| matches!(l.kind, LayerKind::Group))?.clone();
         let unit = self.unit(id)?;
         let name = self
             .layers
             .get(unit.clone())?
             .iter()
-            .find(|l| l.kind == LayerKind::Paint)
+            .find(|l| matches!(l.kind, LayerKind::Paint))
             .map_or_else(|| group.name.clone(), |l| l.name.clone());
         let mut layer = self.blank(LayerKind::Paint, name, self.group_of(id));
         layer.visible = group.visible;
@@ -1276,7 +1468,7 @@ impl Document {
     }
 
     pub fn set_collapsed(&mut self, id: LayerId, collapsed: bool) -> bool {
-        self.layer_mut(id).filter(|l| l.kind == LayerKind::Group).map(|l| l.collapsed = collapsed).is_some()
+        self.layer_mut(id).filter(|l| matches!(l.kind, LayerKind::Group)).map(|l| l.collapsed = collapsed).is_some()
     }
 
     /// A copy of `id` just above it (same name and settings), made current. The renderer copies
@@ -1289,7 +1481,7 @@ impl Document {
     /// current; returns the copy and each (original, copy) pair of layers whose pixels the
     /// renderer copies.
     pub fn duplicate(&mut self, id: LayerId) -> Option<(LayerId, Vec<(LayerId, LayerId)>)> {
-        if self.layer(id)?.kind == LayerKind::Mask {
+        if matches!(self.layer(id)?.kind, LayerKind::Mask) {
             return None;
         }
         let unit = self.unit(id)?;
@@ -1312,7 +1504,8 @@ impl Document {
                 c
             })
             .collect();
-        let pairs = originals.iter().filter(|l| l.kind != LayerKind::Group).map(|l| (l.id, renamed(l.id))).collect();
+        let pairs =
+            originals.iter().filter(|l| !matches!(l.kind, LayerKind::Group)).map(|l| (l.id, renamed(l.id))).collect();
         let copy = renamed(id);
         self.layers.splice(unit.end..unit.end, copies);
         self.current = copy;
@@ -1325,11 +1518,12 @@ impl Document {
         let Some(layer) = self.layer(id) else { return false };
         let mut gone: Vec<LayerId> = match layer.kind {
             LayerKind::Group => self.contents(id),
-            LayerKind::Paint => self.mask_of(id).into_iter().collect(),
+            LayerKind::Paint | LayerKind::Adjustment => self.mask_of(id).into_iter().collect(),
             LayerKind::Mask => Vec::new(),
+            LayerKind::Text(_) => Vec::new(),
         };
         gone.push(id);
-        let painted = self.layers.iter().filter(|l| l.kind == LayerKind::Paint && gone.contains(&l.id)).count();
+        let painted = self.layers.iter().filter(|l| matches!(l.kind, LayerKind::Paint) && gone.contains(&l.id)).count();
         if self.paint_count() <= painted {
             return false;
         }
@@ -1367,14 +1561,14 @@ impl Document {
     /// (0 = bottom, counted without them), clamped to the stack. It joins the group it lands in,
     /// or leaves its group.
     pub fn move_layer(&mut self, id: LayerId, to: usize) -> bool {
-        if self.layer(id).is_none_or(|l| l.kind == LayerKind::Mask) {
+        if self.layer(id).is_none_or(|l| matches!(l.kind, LayerKind::Mask)) {
             return false;
         }
         let Some(range) = self.unit(id) else { return false };
         let unit: Vec<Layer> = self.layers.drain(range).collect();
         let mut to = to.min(self.layers.len());
         // never between a layer and its mask
-        if self.layers.get(to).is_some_and(|l| l.kind == LayerKind::Mask) {
+        if self.layers.get(to).is_some_and(|l| matches!(l.kind, LayerKind::Mask)) {
             to += 1;
         }
         // landing below a group's entry, or among its layers, it joins that group
@@ -1397,9 +1591,15 @@ impl Document {
     /// and the one below's are each applied to its layer first.
     pub fn merge_target(&self, id: LayerId) -> Option<LayerId> {
         match self.layer(id)?.kind {
-            LayerKind::Paint => self.below(id).filter(|b| self.layer(*b).is_some_and(|l| l.kind == LayerKind::Paint)),
+            LayerKind::Paint | LayerKind::Adjustment => self.below(id).filter(|b| {
+                self.layer(*b)
+                    .is_some_and(|l| matches!(l.kind, LayerKind::Paint) || matches!(l.kind, LayerKind::Adjustment))
+            }),
             LayerKind::Group => self.group_merge_pair(id).map(|(_, into)| into),
             LayerKind::Mask => None,
+            LayerKind::Text(_) => {
+                self.below(id).filter(|b| matches!(self.layer(*b).unwrap().kind, LayerKind::Paint | LayerKind::Text(_)))
+            }
         }
     }
 
@@ -1412,9 +1612,10 @@ impl Document {
             at = at.checked_sub(1)?;
             let l = self.layers.get(at)?;
             match l.kind {
-                LayerKind::Paint => break l.id,
+                LayerKind::Paint | LayerKind::Adjustment => break l.id,
                 LayerKind::Mask => break l.parent?,
                 LayerKind::Group => {}
+                LayerKind::Text(_) => {}
             }
         };
         if !self.is_inside(top, group) {
@@ -1422,15 +1623,15 @@ impl Document {
         }
         let start = self.unit(top)?.start;
         let under = self.layers.get(start.checked_sub(1)?)?;
-        let under = if under.kind == LayerKind::Mask { self.layer(under.parent?)? } else { under };
-        (under.kind == LayerKind::Paint).then_some((top, under.id))
+        let under = if matches!(under.kind, LayerKind::Mask) { self.layer(under.parent?)? } else { under };
+        matches!(under.kind, LayerKind::Paint).then_some((top, under.id))
     }
 
     /// Removes `id` after it was merged down; the layer below becomes current. For a group, its
     /// top layer was merged (see [`Document::group_merge_pair`]): that goes, and the group stays
     /// current.
     pub fn finish_merge_down(&mut self, id: LayerId) -> bool {
-        if self.layer(id).is_some_and(|l| l.kind == LayerKind::Group) {
+        if self.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Group)) {
             let Some((top, into)) = self.group_merge_pair(id) else { return false };
             return self.finish_merge_into(top, into, id);
         }
@@ -1457,8 +1658,8 @@ impl Document {
 
     /// Whether paint layer `id` can be clipped: a paint layer is just below it in its group.
     pub fn can_clip(&self, id: LayerId) -> bool {
-        self.layer(id).is_some_and(|l| l.kind == LayerKind::Paint)
-            && self.below(id).and_then(|b| self.layer(b)).is_some_and(|b| b.kind == LayerKind::Paint)
+        self.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Paint))
+            && self.below(id).and_then(|b| self.layer(b)).is_some_and(|b| matches!(b.kind, LayerKind::Paint))
     }
 
     /// The layer `id` is clipped to: the nearest unclipped paint layer below it in its group.
@@ -1469,7 +1670,7 @@ impl Document {
         let mut at = self.below(id);
         for _ in 0..self.layers.len() {
             let l = self.layer(at?)?;
-            if l.kind != LayerKind::Paint {
+            if !matches!(l.kind, LayerKind::Paint) {
                 return None;
             }
             if !l.clipped {
@@ -1494,7 +1695,8 @@ impl Document {
     pub fn is_assisted(&self, id: LayerId) -> bool {
         self.layer(id).is_some_and(|l| {
             l.assisted
-                || (l.kind == LayerKind::Mask && l.parent.and_then(|p| self.layer(p)).is_some_and(|o| o.assisted))
+                || (matches!(l.kind, LayerKind::Mask)
+                    && l.parent.and_then(|p| self.layer(p)).is_some_and(|o| o.assisted))
         })
     }
 
@@ -1580,8 +1782,8 @@ impl Document {
         self.next_id = self.next_id.max(top + 1);
         // masks only just above their layers; parents only groups that exist
         let ids: Vec<LayerId> = self.layers.iter().map(|l| l.id).collect();
-        let kinds: Vec<(LayerId, LayerKind)> = self.layers.iter().map(|l| (l.id, l.kind)).collect();
-        let kind_of = |id: LayerId| kinds.iter().find(|(i, _)| *i == id).map(|(_, k)| *k);
+        let kinds: Vec<(LayerId, LayerKind)> = self.layers.iter().map(|l| (l.id, l.kind.clone())).collect();
+        let kind_of = |id: LayerId| kinds.iter().find(|(i, _)| *i == id).map(|(_, k)| k.clone());
         let mut keep = Vec::with_capacity(self.layers.len());
         for (i, l) in self.layers.iter().enumerate() {
             let ok = match l.kind {
@@ -1596,7 +1798,7 @@ impl Document {
         let mut k = keep.iter();
         self.layers.retain(|_| k.next().copied().unwrap_or(true));
         for l in &mut self.layers {
-            if l.kind != LayerKind::Mask
+            if !matches!(l.kind, LayerKind::Mask)
                 && (l.parent == Some(l.id) || l.parent.and_then(kind_of) != Some(LayerKind::Group))
             {
                 l.parent = None;
@@ -1660,12 +1862,14 @@ impl Document {
             return;
         }
         for m in self.members(group) {
-            if self.layer(m).is_some_and(|l| l.kind == LayerKind::Group) {
+            if self.layer(m).is_some_and(|l| matches!(l.kind, LayerKind::Group)) {
                 self.emit(Some(m), order, depth + 1);
                 order.push(m);
             } else {
                 order.push(m);
-                if let Some(mask) = self.layers.iter().find(|l| l.kind == LayerKind::Mask && l.parent == Some(m)) {
+                if let Some(mask) =
+                    self.layers.iter().find(|l| matches!(l.kind, LayerKind::Mask) && l.parent == Some(m))
+                {
                     order.push(mask.id);
                 }
             }
@@ -1679,7 +1883,7 @@ impl Document {
 
     /// The layers with pixels of their own (not groups).
     pub fn pixel_layer_ids(&self) -> impl Iterator<Item = LayerId> + '_ {
-        self.layers.iter().filter(|l| l.kind != LayerKind::Group).map(|l| l.id)
+        self.layers.iter().filter(|l| !matches!(l.kind, LayerKind::Group)).map(|l| l.id)
     }
 }
 
@@ -2110,22 +2314,22 @@ mod tests {
         assert_eq!(unique.len(), ids.len(), "{why}: ids repeat");
         for (i, l) in layers.iter().enumerate() {
             assert_ne!(l.parent, Some(l.id), "{why}: {:?} its own parent", l.id);
-            if l.kind == LayerKind::Mask {
+            if matches!(l.kind, LayerKind::Mask) {
                 let below = i.checked_sub(1).and_then(|b| layers.get(b));
                 assert!(
-                    below.is_some_and(|b| Some(b.id) == l.parent && b.kind == LayerKind::Paint),
+                    below.is_some_and(|b| Some(b.id) == l.parent && matches!(b.kind, LayerKind::Paint)),
                     "{why}: mask {:?} not over its layer",
                     l.id
                 );
             } else if let Some(p) = l.parent {
-                assert_eq!(d.layer(p).map(|g| g.kind), Some(LayerKind::Group), "{why}: {:?}'s parent", l.id);
+                assert_eq!(d.layer(p).map(|g| g.kind.clone()), Some(LayerKind::Group), "{why}: {:?}'s parent", l.id);
             }
             let mut at = d.group_of(l.id);
             for _ in 0..=layers.len() {
                 at = at.and_then(|g| d.group_of(g));
             }
             assert_eq!(at, None, "{why}: {:?} inside a loop of groups", l.id);
-            if l.kind == LayerKind::Group {
+            if matches!(l.kind, LayerKind::Group) {
                 let inside = d.contents(l.id);
                 assert!(
                     inside.iter().rev().zip((0..i).rev()).all(|(id, j)| layers.get(j).map(|x| x.id) == Some(*id)),
@@ -2134,7 +2338,7 @@ mod tests {
                 );
             }
         }
-        assert!(layers.iter().any(|l| l.kind == LayerKind::Paint), "{why}: no paint layer");
+        assert!(layers.iter().any(|l| matches!(l.kind, LayerKind::Paint)), "{why}: no paint layer");
         assert!(d.layer(d.current()).is_some(), "{why}: the current layer");
     }
 
@@ -2217,7 +2421,7 @@ mod tests {
             let kept: Vec<LayerId> = damaged
                 .layers()
                 .iter()
-                .filter(|l| first.insert(l.id) && l.kind != LayerKind::Mask)
+                .filter(|l| first.insert(l.id) && !matches!(l.kind, LayerKind::Mask))
                 .map(|l| l.id)
                 .collect();
             let fixed = damaged.repaired();

@@ -208,7 +208,7 @@ fn a_built_stroke_with_taper_and_clear() {
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     let brush = Brush {
         streamline: 0.0,
-        pen_taper: Taper { start: 0.0, end: 0.3, size: 1.0, opacity: 0.0 },
+        pen_taper: Taper { start: 0.0, end: 0.3, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
         ..Brush::round_pen()
     };
     let mut stroke = StrokeBuilder::new(brush, 12.0, Pointer::Stylus);
@@ -270,7 +270,7 @@ fn draws_to_a_target_through_the_view() {
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, 200, 100);
@@ -319,7 +319,7 @@ fn zoomed_in_to_its_mark_the_canvas_shows_each_pixel_as_a_square() {
                 convert: None,
                 lut: None,
                 crisp_from,
-                grey: false,
+                grey: false, skip_composite: false,
             }),
         );
         let px = read(&gpu, &target, 100, 100);
@@ -371,7 +371,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, 100, 100);
@@ -397,7 +397,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, 100, 100);
@@ -444,11 +444,11 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0 }),
+            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, light_interface: false }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, 400, 100);
@@ -494,11 +494,11 @@ fn frosted_edge(gpu: &Gpu, regions: &[[f32; 6]], windows: &[[f32; 6]]) -> Vec<u8
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions, windows, sigma: 24.0 }),
+            backdrop: Some(Backdrop { regions, windows, sigma: 24.0, light_interface: false }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     read(gpu, &target, 400, 100)
@@ -571,7 +571,7 @@ fn glass_cost() {
                         convert: None,
                         lut: None,
                         crisp_from: f32::INFINITY,
-                        grey: false,
+                        grey: false, skip_composite: false,
                     }),
                 );
                 gpu.flush();
@@ -582,7 +582,7 @@ fn glass_cost() {
         each.sort_by(f64::total_cmp);
         (each[each.len() / 2], each[each.len() * 9 / 10])
     };
-    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma });
+    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma, light_interface: false });
     for round in 0..3 {
         let (none, none_90) = frames(None);
         let (with, with_90) = frames(glass);
@@ -629,7 +629,7 @@ fn the_canvas_is_shown_in_the_targets_colour_space() {
             convert,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, 10, 10);
@@ -683,7 +683,7 @@ fn a_colour_table_moves_the_canvas_colours() {
             convert: None,
             lut: Some(&lut),
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, 10, 10);
@@ -755,7 +755,7 @@ fn the_predicted_tail_shows_but_never_paints() {
                 convert: None,
                 lut: None,
                 crisp_from: f32::INFINITY,
-                grey: false,
+                grey: false, skip_composite: false,
             }),
         );
         read(&gpu, &target, 100, 100)
@@ -815,7 +815,7 @@ fn a_predicted_tail_shows_a_tiny_stamp_as_strong_as_the_stamp_that_replaces_it()
                     convert: None,
                     lut: None,
                     crisp_from: f32::INFINITY,
-                    grey: false,
+                    grey: false, skip_composite: false,
                 }),
             );
             let px = read(&gpu, &target, 100, 100);
@@ -1049,7 +1049,7 @@ fn a_selection_keeps_paint_inside_and_stripes_the_rest() {
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let shown = read(&gpu, &texture, 64, 64);
@@ -2781,7 +2781,7 @@ fn a_shape_at_its_own_size_lays_as_the_brush_images_do_where_they_hold_enough() 
                 convert: None,
                 lut: None,
                 crisp_from: f32::INFINITY,
-                grey: false,
+                grey: false, skip_composite: false,
             }),
         );
         let px = read(&gpu, &target, w, h);
@@ -2871,7 +2871,7 @@ fn a_predicted_tail_shows_a_shape_at_its_own_size() {
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
-            grey: false,
+            grey: false, skip_composite: false,
         }),
     );
     let px = read(&gpu, &target, w, h);

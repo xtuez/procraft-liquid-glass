@@ -5,12 +5,18 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
+import androidx.core.content.edit
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
+import androidx.core.graphics.get
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import kotlinx.coroutines.isActive
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -42,6 +48,8 @@ import io.github.artcraftandroid.procraft.core.GuideUnit
 import io.github.artcraftandroid.procraft.core.SymmetryType
 import io.github.artcraftandroid.procraft.core.HalftoneKind
 import io.github.artcraftandroid.procraft.core.NoiseKind
+import io.github.artcraftandroid.procraft.core.ShapeToolConfig
+import io.github.artcraftandroid.procraft.core.ShapeToolKind
 import io.github.artcraftandroid.procraft.core.Adjustment
 import io.github.artcraftandroid.procraft.core.GesturePurpose
 import io.github.artcraftandroid.procraft.core.QuickAction
@@ -66,6 +74,8 @@ import io.github.artcraftandroid.procraft.core.TransformAction
 import io.github.artcraftandroid.procraft.core.TransformBox
 import io.github.artcraftandroid.procraft.core.TransformHandle
 import io.github.artcraftandroid.procraft.core.TransformKind
+import io.github.artcraftandroid.procraft.core.SpecialPenMode
+import io.github.artcraftandroid.procraft.core.SpecialPenTouch
 import io.github.artcraftandroid.procraft.gallery.PALETTE_SLOTS
 import io.github.artcraftandroid.procraft.gallery.Palette
 import io.github.artcraftandroid.procraft.core.blendModes
@@ -74,6 +84,7 @@ import io.github.artcraftandroid.procraft.core.brushBlendModes
 import io.github.artcraftandroid.procraft.core.grainBlendModes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.ui.text.TextRange
@@ -102,7 +113,7 @@ internal fun placeAfterSetMove(set: Int, from: Int, to: Int): Int = when (set) {
     else -> set
 }
 
-enum class Panel { NONE, LAYERS, COLOR, BRUSHES, ACTIONS, ADJUSTMENTS }
+enum class Panel { NONE, LAYERS, COLOR, BRUSHES, ACTIONS, ADJUSTMENTS, SPECIAL_PEN, SHAPE_TOOL }
 
 /** The eyedropper while it is open: the window point (pixels), what is shown around it, the colour it would pick. */
 class PickState(val x: Float, val y: Float, val image: ImageBitmap?, val rgb: Int?, val fromReference: Boolean = false)
@@ -141,13 +152,62 @@ internal fun brushFileName(name: String, single: Boolean): String {
     return base + if (single) ".${CanvasViewModel.BRUSH_EXTENSION}" else ".${CanvasViewModel.BRUSH_SET_EXTENSION}"
 }
 
+data class RepeaterNumericTarget(
+    val index: Int,
+    val label: String,
+    val unit: String,
+    val isInteger: Boolean,
+    val minValue: Float?,
+    val maxValue: Float?,
+    val anchorCenterX: Float,
+    val anchorTopY: Float
+)
+
 /** The gallery, the open artwork and the state of the controls around it; outlives configuration changes. */
 class CanvasViewModel(app: Application) : AndroidViewModel(app) {
+    private val layerMutex = Mutex()
+
+    var repeaterNumeric by mutableStateOf<RepeaterNumericTarget?>(null)
+        private set
+
+    fun openRepeaterNumeric(target: RepeaterNumericTarget) {
+        repeaterNumeric = target
+    }
+
+    fun closeRepeaterNumeric() {
+        repeaterNumeric = null
+    }
+
     var session: CanvasSession? = null
+        private set
+    private var warmLayerJob: Job? = null
+
+
+    var specialPenActive by mutableStateOf(false)
+        private set
+    var specialPenMode by mutableStateOf(SpecialPenMode.LASSO_FILL)
+        private set
+    var specialPenPath by mutableStateOf<List<Float>>(emptyList())
+        private set
+var shapeToolActive by mutableStateOf(false)
+        private set
+var shapeToolKind by mutableStateOf(ShapeToolKind.RECTANGLE)
+        private set
+var shapeToolSides by mutableIntStateOf(5)
+        private set
+var shapeToolCornerRadius by mutableFloatStateOf(0.25f)
+        private set
+var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private set
 
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
-    val backdrops = io.github.artcraftandroid.procraft.ui.Backdrops { regions, windows -> session?.setGlass(regions, windows) }
+    val backdrops = io.github.artcraftandroid.procraft.ui.Backdrops { regions, windows ->
+        if (disableLiquidGlass) {
+            session?.setGlass(emptyList(), emptyList())
+        } else {
+            session?.setGlass(regions, windows)
+        }
+    }
 
     var screen by mutableStateOf(Screen.GALLERY)
         private set
@@ -164,9 +224,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** Bumped when artworks are saved, so thumbnails reload. */
-    var galleryVersion by mutableStateOf(0)
+    var galleryVersion by mutableIntStateOf(0)
         private set
     var opening by mutableStateOf(false)
+        private set
+    var openingTitle by mutableStateOf<String?>(null)
+        private set
+    var openingProgress by mutableFloatStateOf(0f)
         private set
     var message by mutableStateOf<String?>(null)
     private var artworkDir: File? = null
@@ -206,7 +270,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var brightness by mutableFloatStateOf(1f)
         private set
 
-    private var secondaryState by mutableStateOf(0xFFFFFF)
+    private var secondaryState by mutableIntStateOf(0xFFFFFF)
 
     /**
      * The second colour (0xRRGGBB), beside the current one in the colour panel: swapped with it,
@@ -237,6 +301,36 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private val interfacePrefs = app.getSharedPreferences("interface", android.content.Context.MODE_PRIVATE)
 
     /** Whether a mask is current, the colour then the one masks paint with. */
+    var combineToolSize by mutableStateOf(false)
+        private set
+
+    fun changeCombineToolSize(value: Boolean) {
+        combineToolSize = value
+        interfacePrefs.edit {putBoolean("combine_tool_size", value)}
+    }
+
+    var showSliderPercentages by mutableStateOf(true)
+        private set
+
+    fun changeShowSliderPercentages(value: Boolean) {
+        showSliderPercentages = value
+        interfacePrefs.edit {putBoolean("show_slider_percentages", value)}
+    }
+
+    var sliderNumeric by mutableStateOf<Boolean?>(null) // true if size, false if opacity
+        private set
+    var sliderNumericPos by mutableStateOf(Offset.Zero)
+        private set
+
+    fun openSliderNumeric(isSize: Boolean, y: Float) {
+        sliderNumeric = isSize
+        sliderNumericPos = Offset(0f, y)
+    }
+
+    fun closeSliderNumeric() {
+        sliderNumeric = null
+    }
+
     private var onMask = false
 
     /**
@@ -251,16 +345,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         saturation = interfacePrefs.getFloat(KEPT_SATURATION, 1f).coerceIn(0f, 1f)
         brightness = interfacePrefs.getFloat(KEPT_BRIGHTNESS, 1f).coerceIn(0f, 1f)
         otherColour = listOf(KEPT_MASK_HUE, KEPT_MASK_SATURATION, KEPT_MASK_BRIGHTNESS).map { interfacePrefs.getFloat(it, 0f).coerceIn(0f, 1f) }.toFloatArray()
+        
+        combineToolSize = interfacePrefs.getBoolean("combine_tool_size", false)
+        showSliderPercentages = interfacePrefs.getBoolean("show_slider_percentages", true)
     }
 
     /** Keeps the brush colour and the masks' for the next session. */
     private fun keepColour() {
         val now = floatArrayOf(hue, saturation, brightness)
         val (brush, mask) = if (onMask) otherColour to now else now to otherColour
-        interfacePrefs.edit()
-            .putFloat(KEPT_HUE, brush[0]).putFloat(KEPT_SATURATION, brush[1]).putFloat(KEPT_BRIGHTNESS, brush[2])
-            .putFloat(KEPT_MASK_HUE, mask[0]).putFloat(KEPT_MASK_SATURATION, mask[1]).putFloat(KEPT_MASK_BRIGHTNESS, mask[2])
-            .apply()
+        interfacePrefs.edit {
+                putFloat(KEPT_HUE, brush[0]).putFloat(KEPT_SATURATION, brush[1]).putFloat(KEPT_BRIGHTNESS, brush[2])
+                .putFloat(KEPT_MASK_HUE, mask[0]).putFloat(KEPT_MASK_SATURATION, mask[1]).putFloat(KEPT_MASK_BRIGHTNESS, mask[2])
+            }
     }
 
     /**
@@ -282,7 +379,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         get() = colorModeState
         set(mode) {
             colorModeState = mode
-            interfacePrefs.edit().putInt(COLOR_MODE, mode.ordinal).apply()
+            interfacePrefs.edit {putInt(COLOR_MODE, mode.ordinal)}
         }
 
     /** The side bar on the right edge instead of the left. */
@@ -290,8 +387,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** How long two fingers are held before undo repeats, seconds. */
-    var rapidUndoDelay by mutableStateOf(interfacePrefs.getFloat(RAPID_UNDO_DELAY, 0.65f))
+    var rapidUndoDelay by mutableFloatStateOf(interfacePrefs.getFloat(RAPID_UNDO_DELAY, 0.65f))
         private set
+
+    var pourSource by mutableStateOf(
+        io.github.artcraftandroid.procraft.core.PourSource.entries.getOrElse(
+            interfacePrefs.getInt(POUR_SOURCE, io.github.artcraftandroid.procraft.core.PourSource.REFERENCE_LAYER.ordinal)
+        ) { io.github.artcraftandroid.procraft.core.PourSource.REFERENCE_LAYER }
+    )
+        private set
+
+    fun changePourSource(source: io.github.artcraftandroid.procraft.core.PourSource) {
+        pourSource = source
+        session?.setPourSource(source)
+        interfacePrefs.edit { putInt(POUR_SOURCE, source.ordinal) }
+    }
 
     /** Brush cursor: the brush's outline where the pen paints or hovers. */
     var brushCursorOn by mutableStateOf(interfacePrefs.getBoolean(BRUSH_CURSOR, true))
@@ -300,16 +410,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun changeBrushCursor(on: Boolean) {
         brushCursorOn = on
         if (!on) cursorAt = null
-        interfacePrefs.edit().putBoolean(BRUSH_CURSOR, on).apply()
+        interfacePrefs.edit {putBoolean(BRUSH_CURSOR, on)}
     }
 
     /** Where the brush cursor is (window pixels), and its radius there; none while not shown. */
     var cursorAt by mutableStateOf<Offset?>(null)
-    var cursorRadius by mutableStateOf(0f)
+    var cursorRadius by mutableFloatStateOf(0f)
         private set
 
     /** The current brush's own outline, used when the cursor's style is per brush: 0 none, 1 contrast, 2 the colour. */
-    var cursorOutline by mutableStateOf(1)
+    var cursorOutline by mutableIntStateOf(1)
         private set
 
     /** The brush's own shape for the cursor: loops of x, y in brush diameters (none: the round tip's circle). */
@@ -329,12 +439,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeCursorShows(v: CursorShows) {
         cursorShows = v
-        interfacePrefs.edit().putInt(CURSOR_SHOWS, v.ordinal).apply()
+        interfacePrefs.edit {putInt(CURSOR_SHOWS, v.ordinal)}
     }
 
     fun changeCursorStyle(v: CursorStyle) {
         cursorStyle = v
-        interfacePrefs.edit().putInt(CURSOR_STYLE, v.ordinal).apply()
+        interfacePrefs.edit {putInt(CURSOR_STYLE, v.ordinal)}
     }
 
     /** The palettes show as cards (named tiles) rather than compact rows of swatches. */
@@ -343,7 +453,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changePaletteCards(on: Boolean) {
         paletteCards = on
-        interfacePrefs.edit().putBoolean(PALETTE_CARDS, on).apply()
+        interfacePrefs.edit {putBoolean(PALETTE_CARDS, on)}
     }
 
     /** The short colour panel shows the colour history under the picker, rather than the active palette. */
@@ -352,7 +462,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeColorHistoryShown(on: Boolean) {
         colorHistoryShown = on
-        interfacePrefs.edit().putBoolean(COLOR_HISTORY_SHOWN, on).apply()
+        interfacePrefs.edit {putBoolean(COLOR_HISTORY_SHOWN, on)}
     }
 
     /** Project canvas: the canvas, without the interface, on a second display when there is one. */
@@ -361,7 +471,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeProjectCanvas(on: Boolean) {
         projectCanvas = on
-        interfacePrefs.edit().putBoolean(PROJECT_CANVAS, on).apply()
+        interfacePrefs.edit {putBoolean(PROJECT_CANVAS, on)}
     }
 
     // the second display's window while it is shown, and its size
@@ -389,7 +499,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun changeBrushScaling(onScreen: Boolean) {
         brushOnScreen = onScreen
         session?.setBrushScaling(onScreen)
-        interfacePrefs.edit().putBoolean(BRUSH_ON_SCREEN, onScreen).apply()
+        interfacePrefs.edit {putBoolean(BRUSH_ON_SCREEN, onScreen)}
     }
 
     /**
@@ -425,7 +535,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         lightInterface = on
         io.github.artcraftandroid.procraft.ui.Pc.light = on
         session?.setLightInterface(on)
-        interfacePrefs.edit().putBoolean(LIGHT_INTERFACE, on).apply()
+        interfacePrefs.edit {putBoolean(LIGHT_INTERFACE, on)}
     }
 
     /** The plugins, their values kept with the interface settings, and what their page draws. */
@@ -440,7 +550,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Turns a plugin on or off: it goes on or off its hooks at once, and its values wait for it. */
     fun setPluginOn(plugin: io.github.artcraftandroid.procraft.core.PluginInfo, on: Boolean) {
         if (!plugins.setOn(plugin.id, on)) return
-        interfacePrefs.edit().putBoolean(plugin.onKey, on).apply()
+        interfacePrefs.edit {putBoolean(plugin.onKey, on)}
         pluginsChanged()
     }
 
@@ -513,25 +623,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             message = "This plugin couldn't be removed."
             return
         }
-        val edit = interfacePrefs.edit()
-        forget.forEach(edit::remove)
-        edit.apply()
+        interfacePrefs.edit {
+            forget.forEach(this::remove)
+        }
         pluginsChanged()
     }
 
     /** A plugin's switch flipped; a key no control has changes nothing. */
     fun setPluginSwitch(key: String, on: Boolean) {
         if (!plugins.setSwitch(key, on)) return
-        interfacePrefs.edit().putBoolean(key, on).apply()
+        interfacePrefs.edit {putBoolean(key, on)}
         pluginsChanged()
     }
 
     /** A plugin's slider let go at [value]; a key no control has changes nothing. A count stays kept as a whole number. */
     fun setPluginSlider(slider: io.github.artcraftandroid.procraft.core.PluginSlider, value: Float) {
         val landed = plugins.setSlider(slider.key, value) ?: return
-        val edit = interfacePrefs.edit()
-        if (io.github.artcraftandroid.procraft.core.pluginSliderWhole(slider)) edit.putInt(slider.key, landed.roundToInt()) else edit.putFloat(slider.key, landed)
-        edit.apply()
+        interfacePrefs.edit {
+            if (io.github.artcraftandroid.procraft.core.pluginSliderWhole(slider)) putInt(slider.key, landed.roundToInt()) else putFloat(slider.key, landed)
+        }
         pluginsChanged()
     }
 
@@ -561,30 +671,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeRapidUndoDelay(seconds: Float) {
         rapidUndoDelay = seconds.coerceIn(RAPID_UNDO_MIN_S, RAPID_UNDO_MAX_S)
-        interfacePrefs.edit().putFloat(RAPID_UNDO_DELAY, rapidUndoDelay).apply()
+        interfacePrefs.edit {putFloat(RAPID_UNDO_DELAY, rapidUndoDelay)}
     }
 
     /** How strongly what isn't selected is banded, 0..1. */
-    var selectionVisibility by mutableStateOf(interfacePrefs.getFloat(SELECTION_VISIBILITY, 0.25f))
+    var selectionVisibility by mutableFloatStateOf(interfacePrefs.getFloat(SELECTION_VISIBILITY, 0.25f))
         private set
 
     fun changeSelectionVisibility(v: Float) {
         selectionVisibility = v.coerceIn(0f, 1f)
         session?.setSelectionVisibility(selectionVisibility)
-        interfacePrefs.edit().putFloat(SELECTION_VISIBILITY, selectionVisibility).apply()
+        interfacePrefs.edit {putFloat(SELECTION_VISIBILITY, selectionVisibility)}
     }
 
     // pressure and smoothing, for every stroke
 
-    var inputStabilization by mutableStateOf(interfacePrefs.getFloat(INPUT_STABILIZATION, 0f))
+    var inputStabilization by mutableFloatStateOf(interfacePrefs.getFloat(INPUT_STABILIZATION, 0f))
         private set
     var inputTipAttached by mutableStateOf(interfacePrefs.getBoolean(INPUT_TIP_ATTACHED, true))
         private set
-    var inputMotionFiltering by mutableStateOf(interfacePrefs.getFloat(INPUT_MOTION, 0f))
+    var inputMotionFiltering by mutableFloatStateOf(interfacePrefs.getFloat(INPUT_MOTION, 0f))
         private set
-    var inputMotionExpression by mutableStateOf(interfacePrefs.getFloat(INPUT_EXPRESSION, 0f))
+    var inputMotionExpression by mutableFloatStateOf(interfacePrefs.getFloat(INPUT_EXPRESSION, 0f))
         private set
-    var inputPressureSmoothing by mutableStateOf(interfacePrefs.getFloat(INPUT_PRESSURE_SMOOTHING, 0f))
+    var inputPressureSmoothing by mutableFloatStateOf(interfacePrefs.getFloat(INPUT_PRESSURE_SMOOTHING, 0f))
         private set
     var inputCurve by mutableStateOf(
         interfacePrefs.getString(INPUT_CURVE, null)?.split(',')?.mapNotNull { it.toFloatOrNull() }?.chunked(2)?.filter { it.size == 2 }
@@ -606,12 +716,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         inputPressureSmoothing = smoothing
         inputCurve = curve
         inputTipAttached = tipAttached
-        interfacePrefs.edit()
-            .putFloat(INPUT_STABILIZATION, stabilization).putFloat(INPUT_MOTION, motion)
-            .putFloat(INPUT_EXPRESSION, expression).putFloat(INPUT_PRESSURE_SMOOTHING, smoothing)
-            .putString(INPUT_CURVE, curve.joinToString(",") { "${it.x},${it.y}" })
-            .putBoolean(INPUT_TIP_ATTACHED, tipAttached)
-            .apply()
+        interfacePrefs.edit {
+                putFloat(INPUT_STABILIZATION, stabilization).putFloat(INPUT_MOTION, motion)
+                .putFloat(INPUT_EXPRESSION, expression).putFloat(INPUT_PRESSURE_SMOOTHING, smoothing)
+                .putString(INPUT_CURVE, curve.joinToString(",") { "${it.x},${it.y}" })
+                .putBoolean(INPUT_TIP_ATTACHED, tipAttached)
+            }
         applyInput()
     }
 
@@ -623,16 +733,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeRightHanded(on: Boolean) {
         rightHanded = on
-        interfacePrefs.edit().putBoolean(RIGHT_HANDED, on).apply()
+        interfacePrefs.edit {putBoolean(RIGHT_HANDED, on)}
     }
 
     /** The actions panel's open tab, kept from one session to the next. */
-    private var actionsTabState by mutableStateOf(interfacePrefs.getInt(ACTIONS_TAB, 0))
+    private var actionsTabState by mutableIntStateOf(interfacePrefs.getInt(ACTIONS_TAB, 0))
     var actionsTab: Int
         get() = actionsTabState
         set(tab) {
             actionsTabState = tab
-            interfacePrefs.edit().putInt(ACTIONS_TAB, tab).apply()
+            interfacePrefs.edit {putInt(ACTIONS_TAB, tab)}
         }
 
     /** The eyedropper, while it is open. */
@@ -709,7 +819,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The feather popover's amount, 0..1. */
     var featherAmount by mutableFloatStateOf(0f)
         private set
-    var savedSelections by mutableStateOf(0)
+    var savedSelections by mutableIntStateOf(0)
         private set
     /** Pictures of the kept selections, by index. */
     val savedThumbnails = mutableStateMapOf<Int, ImageBitmap>()
@@ -739,6 +849,40 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var brightness50 by mutableFloatStateOf(0.5f)
         private set
+    var brightnessAdjust by mutableFloatStateOf(0.5f)
+        private set
+    var contrastAdjust by mutableFloatStateOf(0.5f)
+        private set
+    var bwAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f))
+        private set
+    var colorOffsetAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f))
+        private set
+    var exposureAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f))
+        private set
+    var unsharpMaskAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f))
+        private set
+    var fastLensBlurAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f))
+        private set
+    var cameraLensBlurAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f))
+        private set
+    var tritoneAdjust by mutableStateOf(floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f))
+        private set
+    var vibranceAdjust by mutableFloatStateOf(0.5f)
+        private set
+    
+    // Drop Shadow: [angle(0..1 -> 0..360°), distance(0..1 -> 0..300px), softness(0..1 -> 0..100px), opacity(0..1), r, g, b, shadowOnly(0f/1f)]
+    var dropShadowAdjust by mutableStateOf(floatArrayOf(0.375f, 0.08f, 0.16f, 0.75f, 0f, 0f, 0f, 0f))
+        private set
+    // Long Shadow: [angle(0..1 -> 0..360°), distance(0..1 -> 0..500px), opacity(0..1), r, g, b, shadowOnly(0f/1f)]
+    var longShadowAdjust by mutableStateOf(floatArrayOf(0.375f, 0.18f, 0.85f, 0f, 0f, 0f, 0f))
+        private set
+    var thresholdAdjust by mutableStateOf(floatArrayOf(0.5f, 0f, 0f, 0f, 0f, 1f, 1f, 1f))
+        private set
+    var repeaterAdjust by mutableStateOf(floatArrayOf(3f, 40f, 0f, 0f, 0f, 0f))
+        private set
+    var thresholdColorTarget by mutableIntStateOf(1)
+        private set
+
     /** The liquify brush: its way and sliders (0..1), and how much of it shows. */
     var liquifyKind by mutableStateOf(LiquifyKind.PUSH)
         private set
@@ -753,7 +897,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var liquifyAmount by mutableFloatStateOf(1f)
         private set
     /** Liquify's mode list or adjust slider is open. */
-    var liquifyPopup by mutableStateOf(0)
+    var liquifyPopup by mutableIntStateOf(0)
     var liquified by mutableStateOf(false)
         private set
 
@@ -776,18 +920,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The layer shows as it was before the adjustment. */
     var adjustPreview by mutableStateOf(false)
         private set
+
+    var partsSeparationLayerId by mutableStateOf<ULong?>(null)
+    var partsSeparationBusy by mutableStateOf(false)
+    var partsPreviewBitmap by mutableStateOf<android.graphics.Bitmap?>(null)
+    var partsPreviewRect by mutableStateOf<android.graphics.RectF?>(null)
+    var partsPreviewCount by mutableIntStateOf(0)
+    private var partsPreviewJob: kotlinx.coroutines.Job? = null
     /** Colour balance: the tone shown (shadows, midtones, highlights) and its nine sliders (0..1, 0.5 none). */
-    var balanceTone by mutableStateOf(1)
+    var balanceTone by mutableIntStateOf(1)
         private set
     var balance by mutableStateOf(List(9) { 0.5f })
         private set
     /** Curves: the channel shown (all, red, green, blue) and each channel's points (0..1). */
-    var curveChannel by mutableStateOf(0)
+    var curveChannel by mutableIntStateOf(0)
         private set
     var curves by mutableStateOf(List(4) { listOf(Offset(0f, 0f), Offset(1f, 1f)) })
         private set
     /** The gradient mapped by. */
-    var gradientIndex by mutableStateOf(0)
+    var gradientIndex by mutableIntStateOf(0)
         private set
     /** The gradient library, kept by the shared core (crates/core gradients.rs), each change written at once. */
     private val gradientLibrary = io.github.artcraftandroid.procraft.core.Gradients.open(File(app.filesDir, "gradients.json").path)
@@ -857,7 +1008,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** The palette shown under the history in the other colour modes. */
-    var defaultPalette by mutableStateOf(0)
+    var defaultPalette by mutableIntStateOf(0)
         private set
 
     init {
@@ -869,8 +1020,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val memory = android.app.ActivityManager.MemoryInfo()
         app.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
         if (memory.totalMem > 0) {
-            io.github.artcraftandroid.procraft.core.setLayerBudget((memory.totalMem / 2).toULong())
-            io.github.artcraftandroid.procraft.core.setResidentBudget((memory.totalMem / 4).toULong())
+            val avail = memory.availMem.coerceAtLeast(256L shl 20)
+            val layerBudget = minOf(memory.totalMem / 2, 2048L shl 20)
+            val residentBudget = minOf(memory.totalMem / 8, avail / 3, 512L shl 20).coerceAtLeast(128L shl 20)
+            io.github.artcraftandroid.procraft.core.setLayerBudget(layerBudget.toULong())
+            io.github.artcraftandroid.procraft.core.setResidentBudget(residentBudget.toULong())
         }
     }
 
@@ -925,6 +1079,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     var layers by mutableStateOf<List<LayerInfo>>(emptyList())
         private set
+    private var hiddenLayerIds by mutableStateOf<Set<ULong>>(emptySet())
+    private var maskedLayerIds by mutableStateOf<Set<ULong>>(emptySet())
     var background by mutableStateOf(BackgroundInfo(1f, 1f, 1f, true))
         private set
     var canUndo by mutableStateOf(false)
@@ -939,7 +1095,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var currentBrush by mutableStateOf<BrushInfo?>(null)
         private set
-    var shownSet by mutableStateOf(0)
+    var shownSet by mutableIntStateOf(0)
         private set
     /** The Recent set: the pinned brushes, then those last painted with, the latest first. */
     var recentBrushes by mutableStateOf<List<RecentBrush>>(emptyList())
@@ -989,12 +1145,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var padShown by mutableStateOf(false)
 
     /** The brush studio's open page, whichever brush it opens on, kept from one session to the next. */
-    private var studioTabState by mutableStateOf(interfacePrefs.getInt(STUDIO_TAB, 0))
+    private var studioTabState by mutableIntStateOf(interfacePrefs.getInt(STUDIO_TAB, 0))
     var studioTab: Int
         get() = studioTabState
         set(tab) {
             studioTabState = tab
-            interfacePrefs.edit().putInt(STUDIO_TAB, tab).apply()
+            interfacePrefs.edit {putInt(STUDIO_TAB, tab)}
         }
     var studioName by mutableStateOf("")
         private set
@@ -1007,11 +1163,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The studio's drawing pad, the colour it paints in (an index into [PAD_COLORS]), and its settings popover. */
     var pad: CanvasSession? = null
         private set
-    var padColor by mutableStateOf(PAD_WHITE)
+    var padColor by mutableIntStateOf(PAD_WHITE)
         private set
     var padMenuOpen by mutableStateOf(false)
     /** Where the pad's Drawing Pad button's middle is across the window (pixels): its menu opens under it. */
-    var padButtonCentre by mutableStateOf(0f)
+    var padButtonCentre by mutableFloatStateOf(0f)
     val blendModeList: List<BlendModeInfo> = blendModes()
     /** The modes a brush and its burnt edges blend by, as the studio lists them (the layers' and behind). */
     val brushBlendModeList: List<BlendModeInfo> = brushBlendModes()
@@ -1086,7 +1242,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun savePresets(list: List<CanvasPreset>) {
         canvasPresets = list
-        presetPrefs.edit().putString(PRESETS, CanvasPreset.toJson(list)).apply()
+        presetPrefs.edit {putString(PRESETS, CanvasPreset.toJson(list))}
     }
 
     /** Opens Custom Canvas on the preset at [index], or on a new one. */
@@ -1195,6 +1351,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var tapAssistance = interfacePrefs.getBoolean(TAP_ASSISTANCE, false)
         private set
 
+    var disableLiquidGlass by mutableStateOf(interfacePrefs.getBoolean(DISABLE_LIQUID_GLASS, false).also { io.github.artcraftandroid.procraft.ui.Pc.disableLiquidGlass = it })
+        private set
+
+    fun changeDisableLiquidGlass(on: Boolean) {
+        disableLiquidGlass = on
+        io.github.artcraftandroid.procraft.ui.Pc.disableLiquidGlass = on
+        if (on) {
+            session?.setGlass(emptyList(), emptyList())
+        }
+        interfacePrefs.edit { putBoolean(DISABLE_LIQUID_GLASS, on) }
+    }
+
     /** The companion's one-finger mode: a finger dragged on the canvas zooms it, or moves it. */
     enum class CompanionMode { NONE, ZOOM, MOVE }
 
@@ -1211,6 +1379,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         feedbackSounds = interfacePrefs.getBoolean(FEEDBACK_SOUNDS, false)
         singleTouchCompanion = interfacePrefs.getBoolean(SINGLE_TOUCH_COMPANION, false)
         tapAssistance = interfacePrefs.getBoolean(TAP_ASSISTANCE, false)
+        disableLiquidGlass = interfacePrefs.getBoolean(DISABLE_LIQUID_GLASS, false).also {
+            io.github.artcraftandroid.procraft.ui.Pc.disableLiquidGlass = it
+            if (it) session?.setGlass(emptyList(), emptyList())
+        }
         if (!singleTouchCompanion) companionMode = CompanionMode.NONE
         orientationMemory = interfacePrefs.getBoolean(ORIENTATION_MEMORY, true)
         fitInside = interfacePrefs.getBoolean(FIT_INSIDE, false)
@@ -1272,7 +1444,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The model's texture sets (by material), and the one painted on: its layers show. */
     var textureSets by mutableStateOf<List<String>>(emptyList())
         private set
-    var textureSet by mutableStateOf(0)
+    var textureSet by mutableIntStateOf(0)
         private set
 
     /** The texture set painted on shows flat, as a canvas, in place of the model (Show 2D texture). */
@@ -1292,7 +1464,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The environment the model is lit by (an asset in environments/), how bright, and whether it shows behind. */
     var modelEnvironment by mutableStateOf(DEFAULT_ENVIRONMENT)
         private set
-    var modelExposure by mutableStateOf(1f)
+    var modelExposure by mutableFloatStateOf(1f)
         private set
     var modelEnvironmentShown by mutableStateOf(true)
         private set
@@ -1484,7 +1656,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleSelectionXRay() {
         selectionXRay = !selectionXRay
         session?.setSelectionXRay(selectionXRay)
-        interfacePrefs.edit().putBoolean(SELECTION_X_RAY, selectionXRay).apply()
+        interfacePrefs.edit {putBoolean(SELECTION_X_RAY, selectionXRay)}
     }
 
     /** A layer the meshes of a texture set share, asked about before it goes. */
@@ -1506,7 +1678,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 val image = withContext(Dispatchers.Default) {
                     val t = s.submeshThumbnail(i.toUInt(), THUMB_SIDE.toUInt()) ?: return@withContext null
-                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                     bitmap.asImageBitmap()
                 }
@@ -1516,7 +1688,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The channel painted on the model's texture set: 0 its colour, 1 roughness, 2 metalness. */
-    var modelChannel by mutableStateOf(0)
+    var modelChannel by mutableIntStateOf(0)
         private set
 
     /** Each channel's own colour (hue, saturation, brightness), kept while another is painted. */
@@ -1607,7 +1779,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 val image = withContext(Dispatchers.Default) {
                     val t = s.channelLayerThumbnail(c.toUInt(), id, THUMB_SIDE.toUInt()) ?: return@withContext null
-                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                     bitmap.asImageBitmap()
                 }
@@ -1898,7 +2070,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                         // more pages than a canvas this size holds as layers: none drawn, as none will be taken
                         val most = io.github.artcraftandroid.procraft.core.layersFor(w.toUInt(), h.toUInt())
                         if (pdf.pageCount.toUInt() > most) return@use io.github.artcraftandroid.procraft.core.PagesOutcome.TooManyPages(most)
-                        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        val bitmap = createBitmap(w, h)
                         for (i in 0 until pdf.pageCount) {
                             pdf.openPage(i).use { p ->
                                 bitmap.eraseColor(android.graphics.Color.WHITE)
@@ -2046,6 +2218,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Where each artwork's thumbnail was last shown in the gallery (window pixels), by its folder's name. */
     val thumbAt = mutableMapOf<String, androidx.compose.ui.geometry.Rect>()
 
+    val galleryThumbnails = mutableMapOf<String, Pair<Long, ImageBitmap>>()
+
+    fun cachedGalleryThumbnail(a: Artwork): ImageBitmap? {
+        val cached = galleryThumbnails[a.dir.path]
+        return if (cached != null && cached.first == a.modified) cached.second else null
+    }
+
+    fun cacheGalleryThumbnail(a: Artwork, bitmap: ImageBitmap) {
+        galleryThumbnails[a.dir.path] = a.modified to bitmap
+    }
+
     /** The gallery's grid, kept so it is where it was when the gallery comes back. */
     val galleryGrid = androidx.compose.foundation.lazy.grid.LazyGridState()
 
@@ -2104,18 +2287,50 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun openArtwork(a: Artwork, then: (() -> Unit)? = null) {
         // one artwork open at a time: a second session on it would leave the screen on the first
         if (opening || session != null) return
-        opening = true
         val cell = thumbAt[a.dir.name]
+        opening = true
+        openingTitle = a.name
+        openingProgress = 0f
         viewModelScope.launch {
-            val s = withContext(Dispatchers.IO) { runCatching { CanvasSession.open(a.dir.path).also(::loadBrushes) } }
+            while (closingSaves.get() > 0) kotlinx.coroutines.delay(50)
+            
+            val progressJob = viewModelScope.launch {
+                while (opening) {
+                    kotlinx.coroutines.delay(32)
+                    val remaining = 0.94f - openingProgress
+                    if (remaining > 0) {
+                        openingProgress += remaining * 0.04f
+                    }
+                }
+            }
+
+            val s = withContext(Dispatchers.IO) {
+                runCatching {
+                    val session = CanvasSession.open(a.dir.path)
+                    kotlinx.coroutines.coroutineScope {
+                        val brushes = async { loadBrushes(session) }
+                        val preload = async { session.preloadCanvas() }
+                        brushes.await()
+                        preload.await()
+                    }
+                    session
+                }
+            }
+
+            progressJob.cancel()
+            openingProgress = 1f
             opening = false
-            s.onSuccess {
-                if (!orientationMemory) it.forgetSavedView()
-                val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
-                galleryZoom = cell?.let { c -> GalleryZoom(c, canvasRect(it, m), opening = true) }
-                start(it, a.dir, brushesLoaded = true)
+            openingTitle = null
+
+            s.onSuccess { session ->
+                if (!orientationMemory) session.forgetSavedView()
+                val m = session.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+                galleryZoom = cell?.let { c -> GalleryZoom(c, canvasRect(session, m), opening = true) }
+                start(session, a.dir, brushesLoaded = true)
                 then?.invoke()
-            }.onFailure { message = "This artwork can't be opened." }
+            }.onFailure {
+                message = "This artwork can't be opened."
+            }
         }
     }
 
@@ -2241,7 +2456,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val cell = dir?.let { thumbAt[it.name] }
         galleryZoom = cell?.let { c ->
             val picture = s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
-                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                 bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                 bitmap.asImageBitmap()
             }
@@ -2323,14 +2538,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         guide = s.guide()
     }
 
-    /** The canvas view's ear for a pen's side button that comes as a key (true: the second). */
-    var penKeyHeard: ((second: Boolean) -> Unit)? = null
+    /** The canvas view's ear for a pen's side button down that comes as a key (true: the second). */
+    var penKeyDownHeard: ((second: Boolean) -> Unit)? = null
+    /** The canvas view's ear for a pen's side button up that comes as a key. */
+    var penKeyUpHeard: ((second: Boolean) -> Unit)? = null
 
-    /** A pen's side button came as a key (see [penKeyButton]): true if a canvas took it. */
-    fun penKey(second: Boolean): Boolean {
+    /** A pen's side button came as a key (see [penKeyButton]). */
+    fun penKeyDown(second: Boolean): Boolean {
         if (screen != Screen.CANVAS || session == null) return false
-        val heard = penKeyHeard ?: return false
-        heard(second)
+        penKeyDownHeard?.invoke(second)
+        return true
+    }
+
+    fun penKeyUp(second: Boolean): Boolean {
+        if (screen != Screen.CANVAS || session == null) return false
+        penKeyUpHeard?.invoke(second)
         return true
     }
 
@@ -2471,14 +2693,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!brushLibraryFile.exists()) {
             val kept = brushPrefs.getString(BRUSH_LIBRARY, null)
             if (kept != null && s.loadBrushLibrary(kept) && s.saveBrushLibraryFile(brushLibraryFile.path)) {
-                brushPrefs.edit().remove(BRUSH_LIBRARY).apply()
+                brushPrefs.edit {remove(BRUSH_LIBRARY)}
             }
         }
         if (brushPrefs.contains(BRUSHES_SEEN) || brushPrefs.contains(BRUSH_CHOICES)) {
             val seen = brushPrefs.getString(BRUSHES_SEEN, null)
             val choices = brushPrefs.getString(BRUSH_CHOICES, null)
             if (io.github.artcraftandroid.procraft.core.adoptKeptBrushes(brushesDir.path, seen, choices)) {
-                brushPrefs.edit().remove(BRUSHES_SEEN).remove(BRUSH_CHOICES).apply()
+                brushPrefs.edit {remove(BRUSHES_SEEN).remove(BRUSH_CHOICES)}
             }
         }
         // the library as kept, with what shipped since joining it, and the brushes in use as left;
@@ -2492,6 +2714,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the canvas's colours are P3 or sRGB numbers: the colour panel and swatches follow
         refreshCanvasSpace(s)
         s.setSelectionVisibility(selectionVisibility)
+        s.setPourSource(pourSource)
+        s.setPourExpand(dropExpand)
         s.setBrushScaling(brushOnScreen)
         s.setLightInterface(lightInterface)
         s.setInterfaceSize(interfaceShown)
@@ -2554,7 +2778,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         tool = ToolKind.PAINT
         applyColor()
         readSliders()
-        refresh()
+        refresh(visualChanged = false)
         brushSets = s.brushLibrary()
         readSetChoices()
         currentBrush = s.currentBrush()
@@ -2579,8 +2803,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun select(tool: ToolKind) {
         feedback()
         endRecolor()
+        val oldSize = if (combineToolSize) size else null
         session?.setTool(tool)
         this.tool = tool
+        if (oldSize != null && oldSize > 0f) {
+            session?.setBrushSize(oldSize)
+        }
         readSliders()
         currentBrush = session?.currentBrush()
     }
@@ -2762,11 +2990,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** The menu kept as the active one. */
-    var quickMenuActive by mutableStateOf(interfacePrefs.getInt(QUICK_MENU_ACTIVE, 0).coerceIn(0, quickMenus.size - 1))
+    var quickMenuActive by mutableIntStateOf(interfacePrefs.getInt(QUICK_MENU_ACTIVE, 0).coerceIn(0, quickMenus.size - 1))
         private set
 
     /** The menu the ring shows this time: a menu just added shows without becoming the active one. */
-    var quickMenuShown by mutableStateOf(quickMenuActive)
+    var quickMenuShown by mutableIntStateOf(quickMenuActive)
         private set
 
     /** The buttons the ring shows. */
@@ -2839,10 +3067,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun keepQuickMenus() {
-        interfacePrefs.edit()
-            .putString(QUICK_MENUS, io.github.artcraftandroid.procraft.core.quickMenusSaved(quickMenus))
-            .putInt(QUICK_MENU_ACTIVE, quickMenuActive)
-            .apply()
+        interfacePrefs.edit {
+                putString(QUICK_MENUS, io.github.artcraftandroid.procraft.core.quickMenusSaved(quickMenus))
+                .putInt(QUICK_MENU_ACTIVE, quickMenuActive)
+            }
     }
 
     /**
@@ -3250,7 +3478,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** A video frame's straight RGBA pixels, at most [MAX_PICTURE] on a side. */
     private fun frameImage(frame: Bitmap): io.github.artcraftandroid.procraft.core.ThumbnailImage {
         val scale = minOf(1f, MAX_PICTURE / maxOf(frame.width, frame.height).toFloat())
-        val sized = if (scale < 1f) Bitmap.createScaledBitmap(frame, (frame.width * scale).roundToInt().coerceAtLeast(1), (frame.height * scale).roundToInt().coerceAtLeast(1), true) else frame
+        val sized = if (scale < 1f) frame.scale((frame.width * scale).roundToInt().coerceAtLeast(1), (frame.height * scale).roundToInt().coerceAtLeast(1)) else frame
         val argb = if (sized.config == Bitmap.Config.ARGB_8888) sized else sized.copy(Bitmap.Config.ARGB_8888, false)
         val buffer = ByteBuffer.allocate(argb.width * argb.height * 4)
         // frames are opaque, so premultiplied and straight are the same
@@ -3355,6 +3583,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toolPressed(tool: ToolKind) {
+        specialPenActive = false
+        shapeToolActive = false
         // leaving a mode for a tool keeps what it made, and only picks the tool
         if (!switchModes(ModeButton.Tool)) {
             select(tool)
@@ -3391,6 +3621,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         showNotice(
             when (target) {
                 ToolKind.PAINT -> "Painting"
+                ToolKind.BLUR -> "Blurring"
                 ToolKind.SMUDGE -> "Smudging"
                 ToolKind.ERASE -> "Erasing"
             } + " with the current brush",
@@ -3460,6 +3691,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         frameJob = viewModelScope.launch {
             do {
                 frameStale = false
+                kotlinx.coroutines.delay(1500L)
+                if (frameStale) continue
                 withContext(Dispatchers.Default) {
                     // frames as large as the video they make, private layers left out
                     val shot = s.timeLapseFrame(t.settings.side.toUInt()) ?: return@withContext
@@ -3543,7 +3776,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The rectangle being kept (canvas pixels: left, top, width, height), or null outside crop. */
     var cropRect by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
         private set
-    var cropAngle by mutableStateOf(0f)
+    var cropAngle by mutableFloatStateOf(0f)
         private set
     var cropResample by mutableStateOf(false)
         private set
@@ -3556,7 +3789,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var cropSnapping by mutableStateOf(false)
         private set
     /** The canvas's dots per inch, as the crop's settings have it. */
-    var cropDpi by mutableStateOf(132f)
+    var cropDpi by mutableFloatStateOf(132f)
         private set
 
     /** The crop as the core has it now. */
@@ -3677,9 +3910,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** How the window shows the canvas and a picture imported, each zoomed and moved by two fingers on its own. */
-    var referenceCanvasView by mutableStateOf(io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f))
+    var referenceCanvasView by mutableStateOf(io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f))
         private set
-    var referenceImageView by mutableStateOf(io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f))
+    var referenceImageView by mutableStateOf(io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f))
         private set
 
     /** Where the window is (window pixels), and the size of its picture. */
@@ -3768,8 +4001,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         referenceCanvas = null
         referenceCanvasWhole = false
         referenceImage = null
-        referenceCanvasView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
-        referenceImageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
+        referenceCanvasView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
+        referenceImageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
         referenceOffset = Offset.Unspecified
         referenceBarsHidden = false
         referenceSize = DpSize(REFERENCE_WIDTH_DP.dp, REFERENCE_HEIGHT_DP.dp)
@@ -3864,7 +4097,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 message = "This picture can't be opened."
             } else if (s != null && session === s) {
                 referenceImage = image.asImageBitmap()
-                referenceImageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
+                referenceImageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
                 keepReference()
                 // kept with the artwork as a PNG, whatever kind of file it came from
                 withContext(Dispatchers.IO) {
@@ -3882,15 +4115,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Two taps on the window's picture: it fits the window again, the bars out of the way. */
     fun fitReference() {
-        val fitted = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
+        val fitted = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
         if (referenceMode == ReferenceMode.IMAGE) referenceImageView = fitted else referenceCanvasView = fitted
-        referenceBarsHidden = true
         keepReference()
     }
 
     fun clearReference() {
         referenceImage = null
-        referenceImageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
+        referenceImageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
         session?.clearReferencePicture()
         keepReference()
     }
@@ -3899,7 +4131,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * Two fingers on the window's picture ([sizes]) moved from [from] to [to] (their middle, pixels
      * in the picture's area), [spread] times as far apart: the picture zooms and moves with them.
      */
-    fun pinchReference(sizes: io.github.artcraftandroid.procraft.core.ReferenceSizes, from: Offset, to: Offset, spread: Float) {
+    fun pinchReference(sizes: io.github.artcraftandroid.procraft.core.ReferenceSizes, from: Offset, to: Offset, spread: Float, turn: Float = 0f) {
         val image = referenceMode == ReferenceMode.IMAGE
         val view = if (image) referenceImageView else referenceCanvasView
         // the model turns under the finger, and doesn't move in the window
@@ -3908,7 +4140,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             refreshReference()
             return
         }
-        val next = io.github.artcraftandroid.procraft.core.referenceViewPinched(view, sizes, from.x, from.y, to.x, to.y, spread)
+        val next = io.github.artcraftandroid.procraft.core.referenceViewPinched(view, sizes, from.x, from.y, to.x, to.y, spread, turn)
         if (image) referenceImageView = next else referenceCanvasView = next
         keepReference()
     }
@@ -3921,7 +4153,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val bitmap = picture.asAndroidBitmap()
         val x = px.toInt().coerceIn(0, bitmap.width - 1)
         val y = py.toInt().coerceIn(0, bitmap.height - 1)
-        val rgb = bitmap.getPixel(x, y) and 0xFFFFFF
+        val rgb = bitmap[x, y] and 0xFFFFFF
         // as much of the picture as the loupe's window shows, around the point
         val n = (PICK_WINDOW_DP * density * per).roundToInt().coerceIn(1, minOf(bitmap.width, bitmap.height))
         val around = Bitmap.createBitmap(bitmap, (x - n / 2).coerceIn(0, bitmap.width - n), (y - n / 2).coerceIn(0, bitmap.height - n), n, n)
@@ -3939,11 +4171,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         referenceJob = viewModelScope.launch {
             do {
                 referenceStale = false
+                kotlinx.coroutines.delay(350L)
                 val made = withContext(Dispatchers.Default) {
                     val model = referenceMode == ReferenceMode.MODEL
                     val t = (if (model) s.referenceModelPicture(MODEL_REFERENCE_PIXELS.toUInt()) else s.canvasThumbnail(REFERENCE_PIXELS.toUInt()))
                         ?: return@withContext null
-                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                     bitmap.asImageBitmap() to (t.width == s.info().width)
                 }
@@ -3958,6 +4191,27 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- text ----
 
+    enum class TextColorTarget { FILL, STROKE }
+    var textColorTarget by mutableStateOf(TextColorTarget.FILL)
+
+    /** Membuka Color Panel untuk mengubah warna Fill atau Stroke tanpa menutup TextEditor. */
+    fun openTextColorPicker(target: TextColorTarget) {
+        val info = textInfo ?: return
+        textColorTarget = target
+        val (tr, tg, tb) = if (target == TextColorTarget.FILL) {
+            Triple(info.r, info.g, info.b)
+        } else {
+            Triple(info.strokeR, info.strokeG, info.strokeB)
+        }
+        val rgb = ((tr.coerceIn(0f, 1f) * 255f).roundToInt() shl 16) or
+            ((tg.coerceIn(0f, 1f) * 255f).roundToInt() shl 8) or
+            (tb.coerceIn(0f, 1f) * 255f).roundToInt()
+        setRgb(rgb)
+        if (panel != Panel.COLOR && floatingColorsAt == null) {
+            toggle(Panel.COLOR)
+        }
+    }
+
     /** The text being edited, as it stands; null when no text is being edited. */
     var textInfo by mutableStateOf<TextInfo?>(null)
         private set
@@ -3967,7 +4221,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** The style sheet (fonts, styles, design, attributes) is open over the keyboard. */
-    var textStyleOpen by mutableStateOf(false)
+    var textStyleOpen by mutableStateOf(true)
 
     /** The text as it was when the style sheet opened, for its Cancel. */
     private var textBeforeStyle: TextInfo? = null
@@ -3983,7 +4237,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The style sheet's Cancel: its changes go back (the text, where it is and its width stay), and the keyboard returns. */
     fun cancelTextStyle() {
         textBeforeStyle?.let { before -> changeText { before.copy(text = it.text, x = it.x, y = it.y, width = it.width) } }
-        textStyleOpen = false
+        textStyleOpen = true
     }
 
     private val systemClipboard get() = getApplication<Application>().getSystemService(android.content.ClipboardManager::class.java)
@@ -4048,6 +4302,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             align = TextAlignment.CENTER, underline = false, outline = false, vertical = false, allCaps = false,
             r = ((rgb shr 16) and 255) / 255f, g = ((rgb shr 8) and 255) / 255f, b = (rgb and 255) / 255f,
             x = 0f, y = 0f, width = 0f,
+            fillEnabled = true, fillWeightPt = 0f,
+            strokeEnabled = false, strokeWidthPt = 0f,
+            strokeR = 0f, strokeG = 0f, strokeB = 0f,
         )
         info = s.newTextPlaced(info, windowSize.x, windowSize.y, screenDensity)
         if (s.textBegin(null, info) == null) {
@@ -4079,10 +4336,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var textKeyboard by mutableStateOf(true)
 
     private fun startText(info: TextInfo, keyboard: Boolean = true) {
+        TextRenderer.resetCache()
         textKeyboard = keyboard
         textInfo = info
         textField = TextFieldValue(info.text, TextRange(0, info.text.length))
-        textStyleOpen = false
+        textStyleOpen = true
         renderText()
         refresh()
     }
@@ -4108,19 +4366,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (textInfo == null) return
         val generation = ++textGeneration
         val before = textJob
-        textJob = viewModelScope.launch {
+        textJob = viewModelScope.launch(Dispatchers.Main.immediate) {
             before?.join()
-            if (generation == textGeneration) withContext(Dispatchers.Default) { TextRenderer.drawInto(s) }
+            if (generation == textGeneration) {
+                val info = s.info()
+                TextRenderer.drawInto(s, info.width.toInt(), info.height.toInt())
+            }
         }
     }
 
     /** Ends editing text: [keep] makes it one undo step, otherwise it goes back. */
     fun endText(keep: Boolean) {
+        TextRenderer.resetCache()
         val s = session ?: return
         if (textInfo == null) return
         val job = textJob
         textInfo = null
-        textStyleOpen = false
+        textStyleOpen = true
         viewModelScope.launch {
             // the last drawing lands first
             job?.join()
@@ -4138,7 +4400,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The side of the text box whose dot is within [reach] pixels of window point [p], if any. */
-    fun textSideAt(p: Offset, reach: Float): TextSide? = session?.textSideAt(p.x, p.y, reach)
+    fun textSideAt(p: Offset, reach: Float): TextSide? {
+        val info = textInfo ?: return null
+        val box = TextRenderer.bounds(info)
+        val corners = listOf(Offset(box.left, box.top), Offset(box.right, box.top), Offset(box.right, box.bottom), Offset(box.left, box.bottom)).map(this::canvasToWindow)
+        val leftDot = corners[0] + (corners[3] - corners[0]) / 2f
+        val rightDot = corners[1] + (corners[2] - corners[1]) / 2f
+        
+        val dLeft = (p - leftDot).getDistance()
+        val dRight = (p - rightDot).getDistance()
+        
+        if (dLeft <= reach && dLeft <= dRight) return TextSide.LEFT
+        if (dRight <= reach) return TextSide.RIGHT
+        return null
+    }
 
     /** A drag of the text box's [side] begins at window point [from]: the side follows it, the other staying put. */
     fun beginTextSide(side: TextSide, from: Offset): Boolean = session?.textSideBegin(side, from.x, from.y) == true
@@ -4726,7 +5001,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val parts = withContext(Dispatchers.Default) {
                 listOf(false, true).map { second ->
                     s.studioPartPreview(second, 680u, 222u)?.let { t ->
-                        val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                        val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                         bitmap.asImageBitmap()
                     }
@@ -4835,7 +5110,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** [image] shrunk by halves to about [side] pixels across, each step averaging, so fine detail evens out. */
     private fun small(image: ImageBitmap, side: Int): ImageBitmap {
         var b = image.asAndroidBitmap()
-        while (b.width >= side * 2) b = Bitmap.createScaledBitmap(b, b.width / 2, b.height / 2, true)
+        while (b.width >= side * 2) b = b.scale(b.width / 2, b.height / 2)
         return b.asImageBitmap()
     }
 
@@ -4971,7 +5246,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         get() = pad3dState
         set(on) {
             pad3dState = on
-            interfacePrefs.edit().putBoolean(PAD_3D, on).apply()
+            interfacePrefs.edit {putBoolean(PAD_3D, on)}
         }
 
     /** The pad paints with the brush as it is now, and what is on it is drawn again that way. */
@@ -5040,7 +5315,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             kotlinx.coroutines.delay(STUDIO_PREVIEW_DELAY_MS)
             val image = withContext(Dispatchers.Default) {
                 val t = s.brushPreview(b.set, b.index, 1060u, 324u) ?: return@withContext null
-                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                 bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                 bitmap.asImageBitmap()
             }
@@ -5069,7 +5344,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 var cover = 0L
                 for (y in y0 until y1) for (x in x0 until x1) cover += t.rgba[(y * 530 + x) * 4 + 3].toInt() and 0xFF
                 val under = x1 > x0 && cover > 2L * (x1 - x0) * (y1 - y0)
-                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                 bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                 bitmap.asImageBitmap() to under
             }
@@ -5364,7 +5639,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** How the model's turntable goes, and its size: 720p, 1080p, 4K or Square (kept while the app runs). */
     var turntable by mutableStateOf(io.github.artcraftandroid.procraft.core.Turntable(swing = false, seconds = 2f, zoom = 0.5f, ease = 1f, environment = true))
-    var turntableSize by mutableStateOf(0)
+    var turntableSize by mutableIntStateOf(0)
 
     /** The turntable's picture size for [turntableSize]: video's 16:9 sizes across, or a square. */
     fun turntablePixels(): Pair<Int, Int> = TURNTABLE_SIZES.getOrElse(turntableSize) { TURNTABLE_SIZES[0] }
@@ -5377,7 +5652,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val count = (t.seconds * fps).roundToInt().coerceAtLeast(1)
             (0 until count).mapNotNull { i ->
                 val p = s.modelTurntablePicture(i.toUInt(), count.toUInt(), t, side.toUInt(), side.toUInt(), false) ?: return@mapNotNull null
-                Bitmap.createBitmap(p.width.toInt(), p.height.toInt(), Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(ByteBuffer.wrap(p.rgba)) }
+                createBitmap(p.width.toInt(), p.height.toInt()).apply { copyPixelsFromBuffer(ByteBuffer.wrap(p.rgba)) }
             }
         }
     }
@@ -5508,7 +5783,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                         val mime = if (format == Animated.HEVC) android.media.MediaFormat.MIMETYPE_VIDEO_HEVC else android.media.MediaFormat.MIMETYPE_VIDEO_AVC
                         val (cw, ch) = canvasSize()
                         val (w, h) = VideoWriter.fit(cw, ch, if (webReady) WEB_READY_SIDE else MAX_VIDEO_SIDE, mime) ?: return@withContext null
-                        val frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        val frame = createBitmap(w, h)
                         val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                         val ok = try {
                             val order = s.animationSequence()
@@ -5673,6 +5948,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val c = colorRgb()
         val (r, g, b) = Triple(((c shr 16) and 0xFF) / 255f, ((c shr 8) and 0xFF) / 255f, (c and 0xFF) / 255f)
         session?.setColor(r, g, b)
+        if (textInfo != null) {
+            if (textColorTarget == TextColorTarget.FILL) {
+                changeText { it.copy(r = r, g = g, b = b, fillEnabled = true) }
+            } else {
+                changeText { it.copy(strokeR = r, strokeG = g, strokeB = b, strokeEnabled = true, outline = true) }
+            }
+        }
+        when (adjustment) {
+            Adjustment.DROP_SHADOW -> setDropShadow(r = r, g = g, b = b)
+            Adjustment.LONG_SHADOW -> setLongShadow(r = r, g = g, b = b)
+            Adjustment.THRESHOLD -> {
+                if (thresholdColorTarget == 1) setThreshold(c1r = r, c1g = g, c1b = b)
+                else setThreshold(c2r = r, c2g = g, c2b = b)
+            }
+            else -> Unit
+        }
         if (colorNames) nameColorSoon()
         // recoloring, the area under the reticle takes the new colour
         val s = session
@@ -5732,6 +6023,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         transform = transforming,
         selection = selecting,
         adjustment = adjustment != null,
+        specialPen = specialPenActive,
+        shapeTool = shapeToolActive,
     )
 
     /** [button] pressed: the modes it leaves behind end first (keeping what they made), as the core says; true if it goes on to do what it does. */
@@ -5745,6 +6038,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (end.transform) endTransform(true)
         if (end.selection) closeSelecting()
         if (end.adjustment) endAdjustment(true)
+        if (end.specialPen) specialPenActive = false
+        if (end.shapeTool) shapeToolActive = false
         return change.goesOn
     }
 
@@ -5773,7 +6068,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // undoing while editing text otherwise undoes the whole edit
         if (textInfo != null) {
             textInfo = null
-            textStyleOpen = false
+            textStyleOpen = true
         }
         if (transforming) {
             transformBox = session?.transformApply(TransformAction.UNDO) ?: transformBox
@@ -5825,7 +6120,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // text being edited is kept first
         val editing = textInfo != null
         textInfo = null
-        textStyleOpen = false
+        textStyleOpen = true
         val could = canRedo
         // a text edit redone is edited again
         val text = if (!editing) session?.textRedoLayer() else null
@@ -5854,6 +6149,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         hue50 = a.hsb.getOrElse(0) { 0.5f }
         saturation50 = a.hsb.getOrElse(1) { 0.5f }
         brightness50 = a.hsb.getOrElse(2) { 0.5f }
+        brightnessAdjust = a.brightnessContrast.getOrElse(0) { 0.5f }
+        contrastAdjust = a.brightnessContrast.getOrElse(1) { 0.5f }
+        bwAdjust = a.blackAndWhite.let { if (it.size >= 6) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f) }
+        colorOffsetAdjust = a.colorOffset.let { if (it.size >= 3) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f) }
+        exposureAdjust = a.exposure.let { if (it.size >= 3) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f) }
+        unsharpMaskAdjust = a.unsharpMask.let { if (it.size >= 3) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f) }
+        fastLensBlurAdjust = a.fastLensBlur.let { if (it.size >= 7) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f) }
+        cameraLensBlurAdjust = a.cameraLensBlur.let { if (it.size >= 4) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f) }
+        tritoneAdjust = a.tritone.let { if (it.size >= 9) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f) }
+        vibranceAdjust = a.vibrance
         balanceTone = a.balanceTone.toInt()
         balance = a.balance
         curveChannel = a.curveChannel.toInt()
@@ -5880,6 +6185,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         liquifyMomentum = a.liquify.getOrElse(3) { 0.8f }
         liquifyAmount = a.liquifyAmount
         liquified = a.liquified
+        dropShadowAdjust = a.dropShadow.let { if (it.size >= 8) it.toFloatArray() else floatArrayOf(0.375f, 0.08f, 0.16f, 0.75f, 0f, 0f, 0f, 0f) }
+        longShadowAdjust = a.longShadow.let { if (it.size >= 7) it.toFloatArray() else floatArrayOf(0.375f, 0.18f, 0.85f, 0f, 0f, 0f, 0f) }
+        thresholdAdjust = a.threshold.let { if (it.size >= 8) it.toFloatArray() else floatArrayOf(0.5f, 0f, 0f, 0f, 0f, 1f, 1f, 1f) }
         clonePuck = a.clonePuck?.let { windowToCanvas(Offset(it[0], it[1])) }
         perspectiveKind = a.perspectiveKind
         perspectivePuck = a.perspectivePuck?.takeIf { it.size == 4 }?.let { p ->
@@ -5956,6 +6264,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Ends the adjustment: [commit] keeps it as one undo step, otherwise the layer goes back. */
     fun endAdjustment(commit: Boolean) {
+        repeaterNumeric = null
         if (adjustment == null) return
         // a gradient being edited is kept as it is
         if (gradientEditing != null) endGradientEdit()
@@ -5964,6 +6273,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         session?.adjustmentEnd(commit)
         if (commit) showNotice("Adjustment applied")
         adjustModesOpen = false
+        if (panel == Panel.COLOR) {
+            panel = Panel.NONE
+        }
         readAdjust()
         adjustment = null
         clonePuck = null
@@ -6182,13 +6494,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Keeps what the adjustment did as one undo step and starts it again from there. */
     fun applyAdjustment() {
-        if (adjustment == null) return
-        adjustMenuAt = null
-        session?.adjustmentApply()
-        showNotice("Adjustment applied")
-        readAdjust()
-        refresh()
-        if (panel == Panel.LAYERS) refreshThumbnails()
+        endAdjustment(true)
     }
 
     /** Takes back the adjustment's changes, or with none, the last one kept. */
@@ -6246,6 +6552,260 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         readAdjust()
     }
 
+    fun setBrightnessContrast(brightness: Float, contrast: Float) {
+        session?.adjustmentBrightnessContrast(brightness, contrast)
+        readAdjust()
+    }
+    fun setBlackAndWhite(reds: Float, yellows: Float, greens: Float, cyans: Float, blues: Float, magentas: Float) {
+        session?.adjustmentBlackAndWhite(reds, yellows, greens, cyans, blues, magentas)
+        readAdjust()
+    }
+
+    fun setColorOffset(r: Float, g: Float, b: Float) {
+        session?.adjustmentColorOffset(r, g, b)
+        readAdjust()
+    }
+
+    fun setExposure(exposure: Float, offset: Float, gamma: Float) {
+        session?.adjustmentExposure(exposure, offset, gamma)
+        readAdjust()
+    }
+
+    fun setDropShadow(
+        angle: Float = dropShadowAdjust[0],
+        distance: Float = dropShadowAdjust[1],
+        softness: Float = dropShadowAdjust[2],
+        opacity: Float = dropShadowAdjust[3],
+        r: Float = dropShadowAdjust[4],
+        g: Float = dropShadowAdjust[5],
+        b: Float = dropShadowAdjust[6],
+        shadowOnly: Boolean = dropShadowAdjust[7] > 0.5f,
+    ) {
+        val next = floatArrayOf(
+            angle.coerceIn(0f, 1f),
+            distance.coerceIn(0f, 1f),
+            softness.coerceIn(0f, 1f),
+            opacity.coerceIn(0f, 1f),
+            r.coerceIn(0f, 1f),
+            g.coerceIn(0f, 1f),
+            b.coerceIn(0f, 1f),
+            if (shadowOnly) 1f else 0f,
+        )
+        dropShadowAdjust = next
+        session?.adjustmentDropShadow(
+            next[0], next[1], next[2], next[3],
+            next[4], next[5], next[6], shadowOnly,
+        )
+        readAdjust()
+    }
+
+    fun setLongShadow(
+        angle: Float = longShadowAdjust[0],
+        distance: Float = longShadowAdjust[1],
+        opacity: Float = longShadowAdjust[2],
+        r: Float = longShadowAdjust[3],
+        g: Float = longShadowAdjust[4],
+        b: Float = longShadowAdjust[5],
+        shadowOnly: Boolean = longShadowAdjust[6] > 0.5f,
+    ) {
+        val next = floatArrayOf(
+            angle.coerceIn(0f, 1f),
+            distance.coerceIn(0f, 1f),
+            opacity.coerceIn(0f, 1f),
+            r.coerceIn(0f, 1f),
+            g.coerceIn(0f, 1f),
+            b.coerceIn(0f, 1f),
+            if (shadowOnly) 1f else 0f,
+        )
+        longShadowAdjust = next
+        session?.adjustmentLongShadow(
+            next[0], next[1], next[2],
+            next[3], next[4], next[5], shadowOnly,
+        )
+        readAdjust()
+    }
+
+    fun setThreshold(
+        threshold: Float = thresholdAdjust[0],
+        blendWithOriginal: Float = thresholdAdjust[1],
+        c1r: Float = thresholdAdjust[2],
+        c1g: Float = thresholdAdjust[3],
+        c1b: Float = thresholdAdjust[4],
+        c2r: Float = thresholdAdjust[5],
+        c2g: Float = thresholdAdjust[6],
+        c2b: Float = thresholdAdjust[7],
+    ) {
+        val next = floatArrayOf(
+            threshold.coerceIn(0f, 1f),
+            blendWithOriginal.coerceIn(0f, 1f),
+            c1r.coerceIn(0f, 1f),
+            c1g.coerceIn(0f, 1f),
+            c1b.coerceIn(0f, 1f),
+            c2r.coerceIn(0f, 1f),
+            c2g.coerceIn(0f, 1f),
+            c2b.coerceIn(0f, 1f),
+        )
+        thresholdAdjust = next
+        session?.adjustmentThreshold(next[0], next[1], next[2], next[3], next[4], next[5], next[6], next[7])
+        readAdjust()
+    }
+
+    fun openThresholdColorPicker(target: Int) {
+        if (adjustment != Adjustment.THRESHOLD) return
+        val wasOpen = (panel == Panel.COLOR || floatingColorsAt != null) && thresholdColorTarget == target
+        thresholdColorTarget = target
+        val (sr, sg, sb) = if (target == 1) {
+            Triple(thresholdAdjust[2], thresholdAdjust[3], thresholdAdjust[4])
+        } else {
+            Triple(thresholdAdjust[5], thresholdAdjust[6], thresholdAdjust[7])
+        }
+        val rgb = ((sr.coerceIn(0f, 1f) * 255f).roundToInt() shl 16) or
+            ((sg.coerceIn(0f, 1f) * 255f).roundToInt() shl 8) or
+            (sb.coerceIn(0f, 1f) * 255f).roundToInt()
+        setRgb(rgb)
+
+        if (wasOpen) {
+            floatingColorsAt = null
+            panel = Panel.NONE
+        } else {
+            floatingColorsAt = null
+            panel = Panel.COLOR
+        }
+    }
+
+    /** Membuka Colors Panel bawaan Procraft untuk memilih warna Drop Shadow / Long Shadow secara real-time. */
+    fun openShadowColorPicker() {
+        val (sr, sg, sb) = when (adjustment) {
+            Adjustment.DROP_SHADOW -> Triple(dropShadowAdjust[4], dropShadowAdjust[5], dropShadowAdjust[6])
+            Adjustment.LONG_SHADOW -> Triple(longShadowAdjust[3], longShadowAdjust[4], longShadowAdjust[5])
+            else -> return
+        }
+        val rgb = ((sr.coerceIn(0f, 1f) * 255f).roundToInt() shl 16) or
+            ((sg.coerceIn(0f, 1f) * 255f).roundToInt() shl 8) or
+            (sb.coerceIn(0f, 1f) * 255f).roundToInt()
+        setRgb(rgb)
+
+        // Toggle Panel.COLOR secara langsung tanpa memanggil switchModes() agar adjustment tidak tertutup
+        if (floatingColorsAt != null) {
+            floatingColorsAt = null
+            panel = Panel.NONE
+        } else {
+            panel = if (panel == Panel.COLOR) Panel.NONE else Panel.COLOR
+        }
+    }
+
+    fun setUnsharpMask(radius: Float, amount: Float, threshold: Float) {
+        session?.adjustmentUnsharpMask(radius, amount, threshold)
+        readAdjust()
+    }
+
+    fun setFastLensBlur(radius: Float, blades: Float, roundness: Float, rotation: Float, threshold: Float, gain: Float, ring: Float) {
+        session?.adjustmentFastLensBlur(radius, blades, roundness, rotation, threshold, gain, ring)
+        readAdjust()
+    }
+    fun setCameraLensBlur(radius: Float, blades: Float, roundness: Float, gain: Float) {
+        session?.adjustmentCameraLensBlur(radius, blades, roundness, gain)
+        readAdjust()
+    }
+    fun setTritone(shadows: FloatArray, midtones: FloatArray, highlights: FloatArray) {
+        session?.adjustmentTritone(shadows.toList(), midtones.toList(), highlights.toList())
+        readAdjust()
+    }
+    fun setVibrance(amount: Float) {
+        session?.adjustmentVibrance(amount)
+        readAdjust()
+    }
+
+
+
+    fun updatePartsPreview(sensitivity: Float, inpaintRadius: Int) {
+        val targetId = partsSeparationLayerId ?: return
+        val s = session ?: return
+        partsPreviewJob?.cancel()
+        partsPreviewJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            val preview = s.previewLayerParts(targetId, sensitivity, inpaintRadius.toUInt())
+            if (preview != null && isActive) {
+                val rgba = preview.rgba
+                val width = preview.imageWidth.toInt()
+                val height = preview.imageHeight.toInt()
+                val bitmap = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+                val buffer = java.nio.ByteBuffer.wrap(rgba)
+                bitmap.copyPixelsFromBuffer(buffer)
+                
+                val rect = android.graphics.RectF(
+                    preview.x.toFloat(),
+                    preview.y.toFloat(),
+                    (preview.x + preview.width.toInt()).toFloat(),
+                    (preview.y + preview.height.toInt()).toFloat()
+                )
+                
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    partsPreviewBitmap = bitmap
+                    partsPreviewRect = rect
+                    partsPreviewCount = preview.partCount.toInt()
+                }
+            } else if (preview == null && isActive) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    partsPreviewBitmap = null
+                    partsPreviewRect = null
+                    partsPreviewCount = 0
+                }
+            }
+        }
+    }
+
+    fun openPartsSeparation(layerId: ULong) {
+        closePanels()
+        partsSeparationLayerId = layerId
+        updatePartsPreview(0.25f, 16)
+    }
+
+    fun closePartsSeparation() {
+        if (!partsSeparationBusy) {
+            partsSeparationLayerId = null
+            partsPreviewJob?.cancel()
+            partsPreviewBitmap = null
+            partsPreviewRect = null
+            partsPreviewCount = 0
+            session?.clearPartsPreviewCache()
+        }
+    }
+
+    fun runPartsSeparation(sensitivity: Float, inpaintRadius: Int) {
+        if (partsSeparationBusy) return
+        val targetId = partsSeparationLayerId ?: return
+        partsSeparationBusy = true
+        val s = session ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            try {
+                val count = s.separateLayerParts(targetId, sensitivity, inpaintRadius.toUInt())
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (count > 0u) {
+                        partsSeparationLayerId = null
+                        partsPreviewJob?.cancel()
+                        partsPreviewBitmap = null
+                        partsPreviewRect = null
+                        partsPreviewCount = 0
+                        session?.clearPartsPreviewCache()
+                        refresh()
+                        showNotice("Separated into $count layers")
+                    } else {
+                        showNotice("Could not separate layer")
+                    }
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    showNotice("Parts separation failed")
+                }
+            } finally {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    partsSeparationBusy = false
+                }
+            }
+        }
+    }
+
     /** The Adjustments button: ends Layer Opacity, Recolor or the open adjustment, else opens its menu. */
     fun adjustmentsPressed() {
         if (switchModes(ModeButton.Adjustments)) toggle(Panel.ADJUSTMENTS)
@@ -6277,7 +6837,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseSelectionKind(kind: SelectionKind) {
         closeFreehand()
         selectionKind = kind
-        transformPrefs.edit().putString(SELECTION_KIND, kind.name).apply()
+        transformPrefs.edit {putString(SELECTION_KIND, kind.name)}
         showSelectionLook()
     }
 
@@ -6341,7 +6901,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         colourDue = null
         thresholdDrag = null
         selectionThreshold = threshold
-        transformPrefs.edit().putFloat(SELECTION_THRESHOLD, threshold).apply()
+        transformPrefs.edit {putFloat(SELECTION_THRESHOLD, threshold)}
     }
 
     /** Closes the freehand path into a selection (a path of fewer than three points is dropped). */
@@ -6378,6 +6938,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The threshold the colour fills with (0..1), kept from one drop to the next. */
     var dropThreshold by mutableFloatStateOf(transformPrefs.getFloat(DROP_THRESHOLD, 0.5f))
+        private set
+    var dropExpand by mutableFloatStateOf(transformPrefs.getFloat(DROP_EXPAND, 0f).coerceIn(0f, 10f))
         private set
 
     /** Whether the threshold is being slid: its row shows under the band. */
@@ -6458,11 +7020,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (dropPoured) dropDot = null
     }
 
+    private fun refreshAfterPour(s: CanvasSession) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val info = s.info()
+            withContext(Dispatchers.Main) {
+                canUndo = info.canUndo
+                canRedo = info.canRedo
+                refreshReference()
+                recordFrame()
+            }
+        }
+    }
+
     /** The dragged colour let go at [at] (null: somewhere it doesn't fill, like the top bar). */
     fun dropDragEnd(at: Offset?) {
         val step = colourDrag?.now()
         colourDrag = null
-        // come to rest, it fills where it rests (already, if its threshold was slid)
         val rested = step?.takeIf { it.resting }?.let { Offset(it.dotX * density, it.dotY * density) }
         if (dropPoured) {
             dropPoured = false
@@ -6475,15 +7048,32 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        val at = if (at != null) rested ?: at else null
+        val dropAt = if (at != null) rested ?: at else null
         dropDot = null
-        if (at != null && dropAvoid?.contains(at) != true && pourBegin(at)) {
-            pourEnd(keep = true)
-            // the band offers to go on filling for a moment
+        if (dropAt != null && dropAvoid?.contains(dropAt) != true) {
             dropBand = DropBand.DROPPED
             dropBandTimer = viewModelScope.launch {
                 kotlinx.coroutines.delay(DROP_BAND_MS)
                 if (dropBand == DropBand.DROPPED) dropBand = DropBand.NONE
+            }
+            val s = session ?: return
+            if (!currentTakesChanges(paint = true)) return
+            if (currentIsText()) {
+                askRasterize = true
+                return
+            }
+            val c = dropSwatch ?: colorRgb()
+            val t = dropThreshold
+            val r = ((c shr 16) and 0xFF) / 255f
+            val g = ((c shr 8) and 0xFF) / 255f
+            val b = (c and 0xFF) / 255f
+            pourThread.execute {
+                if (s.pourBegin(dropAt.x, dropAt.y, r, g, b, t)) {
+                    s.pourEnd(true, null)
+                    refreshAfterPour(s)
+                } else {
+                    viewModelScope.launch(Dispatchers.Main) { dropBand = DropBand.NONE }
+                }
             }
         } else {
             dropBand = DropBand.NONE
@@ -6520,7 +7110,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         val c = dropSwatch ?: colorRgb()
         val t = dropThreshold
-        return pourNow { s.pourBegin(p.x, p.y, ((c shr 16) and 0xFF) / 255f, ((c shr 8) and 0xFF) / 255f, (c and 0xFF) / 255f, t) }
+        val r = ((c shr 16) and 0xFF) / 255f
+        val g = ((c shr 8) and 0xFF) / 255f
+        val b = (c and 0xFF) / 255f
+        // Used by synchronous pourBegin in color drag rest (returns false asynchronously but that's fine if Continuous Fill calls it as Unit)
+        // Wait, Continuous filling doesn't care about the return value!
+        pourThread.execute { 
+            s.pourBegin(p.x, p.y, r, g, b, t) 
+        }
+        return true
+    }
+
+    fun bucketEraseBegin(p: Offset): Boolean {
+        val s = session ?: return false
+        if (!currentTakesChanges(paint = true)) return false
+        if (currentIsText()) {
+            askRasterize = true
+            return false
+        }
+        val t = dropThreshold
+        pourThread.execute {
+            s.pourBeginErase(p.x, p.y, t)
+        }
+        return true
     }
 
     /** Continue filling: the colour and threshold the canvas's (shared) touches fill with; none when not filling. */
@@ -6532,9 +7144,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The touches' fill was let go of (kept, or taken back by a second finger): a slid threshold is kept for the next. */
     fun filled() {
-        if (dropSliding) transformPrefs.edit().putFloat(DROP_THRESHOLD, dropThreshold).apply()
+        if (dropSliding) transformPrefs.edit {putFloat(DROP_THRESHOLD, dropThreshold)}
         dropSliding = false
-        refresh()
+        session?.let { refreshAfterPour(it) }
     }
 
     /** The fill under way redone with [threshold], which is kept for the next. */
@@ -6543,7 +7155,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val t = threshold.coerceIn(0f, 1f)
         dropThreshold = t
         dropSliding = true
-        pourLater("threshold") { s.pourThreshold(t) }
+        pourLater("threshold") { 
+            s.pourThreshold(t) 
+        }
+    }
+
+    fun changeDropThreshold(threshold: Float) {
+        val t = threshold.coerceIn(0f, 1f)
+        dropThreshold = t
+        transformPrefs.edit { putFloat(DROP_THRESHOLD, t) }
+        session?.pourThreshold(t)
+    }
+
+    fun changeDropExpand(pixels: Float) {
+        val p = pixels.coerceIn(0f, 10f)
+        dropExpand = p
+        transformPrefs.edit { putFloat(DROP_EXPAND, p) }
+        session?.setPourExpand(p)
     }
 
     /** A fill a plugin is finishing, on a thread of its own: nothing is touched until it is done. */
@@ -6572,10 +7200,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The fill under way ends: [keep] makes it an undo step, else it is taken back. */
     fun pourEnd(keep: Boolean) {
         val s = session ?: return
-        pourNow { s.pourEnd(keep, null) }
-        if (dropSliding) transformPrefs.edit().putFloat(DROP_THRESHOLD, dropThreshold).apply()
+        pourThread.execute { 
+            s.pourEnd(keep, null) 
+            refreshAfterPour(s)
+        }
+        if (dropSliding) transformPrefs.edit {putFloat(DROP_THRESHOLD, dropThreshold)}
         dropSliding = false
-        refresh()
     }
 
     /** A fill's work (and feathering's), in order, off the main thread (a slid threshold redoes the whole fill). */
@@ -6667,7 +7297,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (s != null) pourNow { s.recolorEnd() }
         recoloring = false
         recolorPoint = null
-        transformPrefs.edit().putFloat(RECOLOR_THRESHOLD, recolorThreshold).apply()
+        transformPrefs.edit {putFloat(RECOLOR_THRESHOLD, recolorThreshold)}
         refresh()
     }
 
@@ -6710,7 +7340,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         savedThumbnails.clear()
         for (i in 0 until savedSelections) {
             val t = s.savedSelectionThumbnail(i.toUInt(), 128u, 92u) ?: continue
-            val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+            val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
             savedThumbnails[i] = bitmap.asImageBitmap()
         }
@@ -6823,18 +7453,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseTransformKind(kind: TransformKind) {
         transformKind = kind
         session?.transformSetKind(kind)?.let { transformBox = it }
-        transformPrefs.edit().putString(TRANSFORM_KIND, kind.name).apply()
+        transformPrefs.edit {putString(TRANSFORM_KIND, kind.name)}
     }
 
     fun chooseInterpolation(i: Interpolation) {
         interpolation = i
         session?.transformSetInterpolation(i)
-        transformPrefs.edit().putString(INTERPOLATION, i.name).apply()
+        transformPrefs.edit {putString(INTERPOLATION, i.name)}
     }
 
     fun toggleAdvancedMesh() {
         advancedMesh = !advancedMesh
-        transformPrefs.edit().putBoolean(ADVANCED_MESH, advancedMesh).apply()
+        transformPrefs.edit {putBoolean(ADVANCED_MESH, advancedMesh)}
         showNotice("Advanced mesh " + if (advancedMesh) "on" else "off")
     }
 
@@ -6843,12 +7473,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         else if (g.magnetics != guides.magnetics) showNotice("Magnetics " + if (g.magnetics) "on" else "off")
         guides = g
         session?.transformSetGuides(g)
-        transformPrefs.edit()
-            .putBoolean(MAGNETICS, g.magnetics)
-            .putBoolean(SNAPPING, g.snapping)
-            .putFloat(SNAP_DISTANCE, g.distance)
-            .putFloat(SNAP_VELOCITY, g.velocity)
-            .apply()
+        transformPrefs.edit {
+                putBoolean(MAGNETICS, g.magnetics)
+                .putBoolean(SNAPPING, g.snapping)
+                .putFloat(SNAP_DISTANCE, g.distance)
+                .putFloat(SNAP_VELOCITY, g.velocity)
+            }
     }
 
     private inline fun <reified E : Enum<E>> enumPref(key: String, default: E): E =
@@ -7017,7 +7647,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             for (id in ids) {
                 val image = withContext(Dispatchers.Default) {
                     val t = s.frameThumbnail(id, FRAME_THUMB_SIDE.toUInt()) ?: return@withContext null
-                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                     bitmap.asImageBitmap()
                 }
@@ -7096,7 +7726,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun frameHold(): Int = currentFrame?.let { animationFrames.getOrNull(it) }?.let { session?.frameHold(it)?.toInt() } ?: 0
 
-    var holdVersion by mutableStateOf(0)
+    var holdVersion by mutableIntStateOf(0)
         private set
 
     fun changeFrameHold(frames: Int) {
@@ -7154,24 +7784,145 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- layers ----
 
-    fun addLayer() = layerChange { if (it.addLayer() == 0uL) message = noRoom() }
+    private val EMPTY_LAYER_THUMB = ImageBitmap(1, 1)
 
-    // no layer's pixels change, so the thumbnails stay (an artwork's hundreds would load again)
-    fun selectLayer(id: ULong) = layerChange(thumbs = false) { it.selectLayer(id) }
+    fun addLayer() = addEmptyLayer(adjustment = false)
+
+    fun addAdjustmentLayer() = addEmptyLayer(adjustment = true)
+
+    private fun addEmptyLayer(adjustment: Boolean) {
+        val s = session ?: return
+        viewModelScope.launch {
+            layerMutex.withLock {
+                data class AddResult(
+                    val newId: ULong,
+                    val nextLayers: List<LayerInfo>,
+                    val nextGuide: GuideInfo?,
+                    val canUndo: Boolean,
+                    val canRedo: Boolean,
+                    val hasSelection: Boolean,
+                )
+                val res = withContext(Dispatchers.Default) {
+                    val newId = if (adjustment) s.addAdjustmentLayer() else s.addLayer()
+                    if (newId == 0uL) return@withContext null
+                    val nextLayers = s.layers()
+                    val info = s.info()
+                    AddResult(
+                        newId = newId,
+                        nextLayers = nextLayers,
+                        nextGuide = if (guide != null) s.guide() else null,
+                        canUndo = info.canUndo,
+                        canRedo = info.canRedo,
+                        hasSelection = s.hasSelection(),
+                    )
+                }
+                if (res == null) {
+                    message = noRoom()
+                    return@withLock
+                }
+                updateLayersState(res.nextLayers)
+                thumbnails[res.newId] = EMPTY_LAYER_THUMB
+                followMaskColour()
+                if (res.nextGuide != null) guide = res.nextGuide
+                canUndo = res.canUndo
+                canRedo = res.canRedo
+                hasSelection = res.hasSelection
+                if (animation != null) refreshAnimation()
+            }
+        }
+    }
+
+    fun selectLayer(id: ULong) {
+        warmLayerJob?.cancel()
+        layers = layers.map { it.copy(current = it.id == id, picked = false) }
+        followMaskColour()
+        val s = session ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            layerMutex.withLock {
+                s.selectLayer(id)
+                val info = s.info()
+                withContext(Dispatchers.Main) {
+                    canUndo = info.canUndo
+                    canRedo = info.canRedo
+                }
+            }
+        }
+    }
 
     /**
      * [l]'s box tapped: it shows or hides, saying so in the notice band as measured ("Hide layer"), or, with a
      * layer shown alone, every layer shows again (the core decides and words it).
      */
     fun toggleVisible(l: LayerInfo) {
-        var said: String? = null
-        layerChange { said = it.tapVisibility(l.id) }
-        said?.let { showNotice(it) }
+        val anySolo = layers.any { it.soloedOut }
+        if (anySolo) {
+            layers = layers.map { it.copy(soloedOut = false) }
+        } else {
+            layers = layers.map { if (it.id == l.id) it.copy(visible = !it.visible) else it }
+        }
+        val s = session ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            layerMutex.withLock {
+                val said = s.tapVisibility(l.id)
+                val info = s.info()
+                withContext(Dispatchers.Main) {
+                    canUndo = info.canUndo
+                    canRedo = info.canRedo
+                    said?.let { showNotice(it) }
+                    refreshReference()
+                    recordFrame()
+                }
+            }
+        }
     }
 
-    fun setLayerOpacity(l: LayerInfo, value: Float, done: Boolean) = layerChange(thumbs = false) { it.setLayerOpacity(l.id, value, done) }
+    private var pendingOpacity: Triple<ULong, Float, Boolean>? = null
+    private var opacityJob: Job? = null
 
-    fun setBlend(l: LayerInfo, blend: UInt) = layerChange(thumbs = false) { it.setLayerBlend(l.id, blend) }
+    fun setLayerOpacity(l: LayerInfo, value: Float, done: Boolean) {
+        layers = layers.map { if (it.id == l.id) it.copy(opacity = value) else it }
+        pendingOpacity = Triple(l.id, value, done)
+        if (opacityJob?.isActive == true && !done) return
+        val s = session ?: return
+        opacityJob = viewModelScope.launch(Dispatchers.Default) {
+            while (true) {
+                val next = pendingOpacity ?: break
+                pendingOpacity = null
+                val (id, opacityVal, isDone) = next
+                if (isDone) {
+                    layerMutex.withLock {
+                        s.setLayerOpacity(id, opacityVal, true)
+                        val info = s.info()
+                        withContext(Dispatchers.Main) {
+                            canUndo = info.canUndo
+                            canRedo = info.canRedo
+                            refreshReference()
+                            recordFrame()
+                        }
+                    }
+                } else {
+                    s.setLayerOpacity(id, opacityVal, false)
+                }
+            }
+        }
+    }
+
+    fun setBlend(l: LayerInfo, blend: UInt) {
+        layers = layers.map { if (it.id == l.id) it.copy(blend = blend) else it }
+        val s = session ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            layerMutex.withLock {
+                s.setLayerBlend(l.id, blend)
+                val info = s.info()
+                withContext(Dispatchers.Main) {
+                    canUndo = info.canUndo
+                    canRedo = info.canRedo
+                    refreshReference()
+                    recordFrame()
+                }
+            }
+        }
+    }
 
     fun toggleAlphaLock(l: LayerInfo) = layerChange(thumbs = false) { it.setLayerAlphaLock(l.id, !l.alphaLock) }
 
@@ -7190,12 +7941,60 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Whether a closed group hides [l]'s row. */
-    fun hidden(l: LayerInfo) = layers.any { it.kind == LayerType.GROUP && it.collapsed && isInside(l, it.id) }
+    fun hidden(l: LayerInfo) = l.id in hiddenLayerIds
 
     /** Layer [l]'s options menu, as the core lists it. */
-    fun layerOptions(l: LayerInfo): List<io.github.artcraftandroid.procraft.core.LayerOptionRow> = session?.layerOptions(l.id).orEmpty()
+    fun layerOptions(l: LayerInfo): List<io.github.artcraftandroid.procraft.core.LayerOptionRow> {
+        val rows = session?.layerOptions(l.id)?.toMutableList() ?: return emptyList()
+        if (l.kind == LayerType.GROUP && rows.none { it.option == io.github.artcraftandroid.procraft.core.LayerOption.REFERENCE }) {
+            rows.add(io.github.artcraftandroid.procraft.core.LayerOptionRow(io.github.artcraftandroid.procraft.core.LayerOption.REFERENCE, "Reference", true, l.reference))
+        }
+        return rows
+    }
 
-    fun hasMask(l: LayerInfo) = layers.any { it.kind == LayerType.MASK && it.parent == l.id }
+    fun hasMask(l: LayerInfo) = l.id in maskedLayerIds
+
+    private fun updateLayersState(next: List<LayerInfo>) {
+        val nextIds = next.map { it.id }.toSet()
+        val toRemove = thumbnails.keys.filter { it !in nextIds }
+        for (id in toRemove) {
+            thumbnails.remove(id)
+            thumbnailVersions.remove(id)
+        }
+        
+        layers = next
+        val byId = HashMap<ULong, LayerInfo>(next.size * 2)
+        val masked = HashSet<ULong>()
+        var hasCollapsedGroup = false
+        for (l in next) {
+            byId[l.id] = l
+            if (l.kind == LayerType.MASK) {
+                l.parent?.let { masked.add(it) }
+            } else if (l.kind == LayerType.GROUP && l.collapsed) {
+                hasCollapsedGroup = true
+            }
+        }
+        maskedLayerIds = masked
+        if (!hasCollapsedGroup) {
+            hiddenLayerIds = emptySet()
+            return
+        }
+        val hidden = HashSet<ULong>()
+        for (l in next) {
+            var p = if (l.kind == LayerType.MASK) byId[l.parent]?.parent else l.parent
+            var steps = 0
+            while (p != null && steps < 32) {
+                val grp = byId[p] ?: break
+                if (grp.kind == LayerType.GROUP && grp.collapsed) {
+                    hidden.add(l.id)
+                    break
+                }
+                p = grp.parent
+                steps++
+            }
+        }
+        hiddenLayerIds = hidden
+    }
 
     /** The rows a drag of [l] takes along, it among them (the shared core decides). */
     fun movingWith(l: LayerInfo): Set<ULong> = session?.movingWith(l.id)?.toSet() ?: setOf(l.id)
@@ -7214,7 +8013,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun flattenGroup(l: LayerInfo) = layerChange { it.flattenGroup(l.id) }
 
-    fun toggleCollapsed(l: LayerInfo) = layerChange(thumbs = false) { it.setGroupCollapsed(l.id, !l.collapsed) }
+    fun toggleCollapsed(l: LayerInfo) = layerChange(thumbs = false, visualChanged = false) { it.setGroupCollapsed(l.id, !l.collapsed) }
 
     fun selectLayerContents(l: LayerInfo) {
         session?.selectLayerContents(l.id)
@@ -7253,7 +8052,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             lockedDeleteTold = true
             return
         }
-        layerChange { it.deleteLayer(l.id) }
+        val mayChangeVisual = l.visible && (l.kind == io.github.artcraftandroid.procraft.core.LayerType.GROUP || thumbnails[l.id] !== EMPTY_LAYER_THUMB)
+        layerChange(thumbs = false, visualChanged = mayChangeVisual) { it.deleteLayer(l.id) }
     }
 
     fun mergeDown(l: LayerInfo) = layerChange { it.mergeDown(l.id) }
@@ -7264,9 +8064,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     val anyPicked: Boolean get() = layers.any { it.picked }
 
     /** Picks layer [l] to act on with the current one, or unpicks it. */
-    fun pickLayer(l: LayerInfo) = layerChange(thumbs = false) { it.pickLayer(l.id) }
+    fun pickLayer(l: LayerInfo) = layerChange(thumbs = false, visualChanged = false) { it.pickLayer(l.id) }
 
-    fun pickAllLayers() = layerChange(thumbs = false) { it.pickAllLayers() }
+    fun pickAllLayers() = layerChange(thumbs = false, visualChanged = false) { it.pickAllLayers() }
 
     fun groupPicked() = layerChange { it.groupPicked() }
 
@@ -7277,7 +8077,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun duplicatePicked() = layerChange { if (!it.duplicatePicked()) message = noRoom() }
 
-    fun deletePicked() = layerChange { it.deletePicked() }
+    fun deletePicked() {
+        val chosen = layers.filter { it.picked || it.current }
+        val mayChangeVisual = chosen.any { l -> l.visible && (l.kind == io.github.artcraftandroid.procraft.core.LayerType.GROUP || thumbnails[l.id] !== EMPTY_LAYER_THUMB) }
+        layerChange(thumbs = false, visualChanged = mayChangeVisual) { it.deletePicked() }
+    }
 
     /** Whether the chosen layers include a locked one (Delete then removes nothing). */
     fun chosenLocked(): Boolean = session?.chosenLocked() == true
@@ -7349,25 +8153,139 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         setBackgroundRgb(backgroundRgb(), done = true)
     }
 
-    private fun layerChange(thumbs: Boolean = true, f: (CanvasSession) -> Any?) {
+    private data class LayerUiSnapshot(
+        val layers: List<LayerInfo>,
+        val background: io.github.artcraftandroid.procraft.core.BackgroundInfo,
+        val guide: io.github.artcraftandroid.procraft.core.GuideInfo?,
+        val canUndo: Boolean,
+        val canRedo: Boolean,
+        val hasSelection: Boolean,
+        val pourFinishing: Boolean,
+        val animationSettings: io.github.artcraftandroid.procraft.core.AnimationSettings?,
+        val animationFrames: List<ULong>,
+        val animationSequence: List<UInt>,
+        val currentFrame: UInt?,
+        val quickshapeInfo: io.github.artcraftandroid.procraft.core.QuickShapeInfo?,
+        val profile: String,
+        val isCmyk: Boolean
+    )
+
+    private fun layerChange(thumbs: Boolean = true, visualChanged: Boolean = true, f: (CanvasSession) -> Any?) {
         val s = session ?: return
-        f(s)
-        refresh()
-        if (thumbs && panel == Panel.LAYERS) refreshThumbnails()
+        viewModelScope.launch {
+            layerMutex.withLock {
+                val snap = withContext(Dispatchers.Default) {
+                    f(s)
+                    val layers = s.layers()
+                    val background = s.background()
+                    val guide = s.guide()
+                    val info = s.info()
+                    val hasSelection = s.hasSelection()
+                    val pourFinishing = s.pourFinishing()
+                    val animationSettings = s.animationSettings()
+                    val animationFrames = if (animationSettings != null) s.animationFrames() else emptyList()
+                    val animationSequence = if (animationSettings != null) s.animationSequence() else emptyList()
+                    val currentFrame = if (animationSettings != null) s.currentFrame() else null
+                    val quickshapeInfo = s.quickshapeInfo()
+                    val profile = s.profile()
+                    val isCmyk = s.isCmyk()
+                    LayerUiSnapshot(
+                        layers, background, guide, info.canUndo, info.canRedo, hasSelection,
+                        pourFinishing, animationSettings, animationFrames, animationSequence,
+                        currentFrame, quickshapeInfo, profile, isCmyk
+                    )
+                }
+                
+                if (fillFinishing || !snap.pourFinishing) {
+                    // pass
+                } else {
+                    fillFinishing = true
+                    viewModelScope.launch {
+                        val since = android.os.SystemClock.uptimeMillis()
+                        var said = false
+                        while (true) {
+                            val done = withContext(Dispatchers.Default) { s.pourFinishing() }
+                            if (!done) break
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - since > 500 && !said) {
+                                message = "Filling..."
+                                said = true
+                            }
+                            kotlinx.coroutines.delay(100)
+                        }
+                        fillFinishing = false
+                        if (said && message == "Filling...") message = null
+                        if (true) refresh() else background = s.background()
+                    }
+                }
+                
+                if (visualChanged) {
+                    refreshReference()
+                    recordFrame()
+                }
+                
+                if (quickShape != null && snap.quickshapeInfo == null) {
+                    quickShape = null
+                    quickShapeEditing = false
+                }
+                updateLayersState(snap.layers)
+                followMaskColour()
+                if (guide != null) guide = snap.guide
+                background = snap.background
+                
+                val name = snap.profile
+                val space = io.github.artcraftandroid.procraft.ui.CanvasSpace
+                val p3 = io.github.artcraftandroid.procraft.gallery.CanvasPreset.P3
+                when {
+                    snap.isCmyk -> {
+                        space.set(true) { s.proofColor(it.toUInt()).toInt() }
+                        inks = io.github.artcraftandroid.procraft.ui.Inks(
+                            { rgb -> s.cmykOf(rgb.toUInt()).toFloatArray().takeIf { it.size == 4 } ?: FloatArray(4) },
+                            { v -> s.rgbOfCmyk(v.toList()).toInt() },
+                        )
+                    }
+                    io.github.artcraftandroid.procraft.core.profileIsBuiltIn(name) -> space.set(name == p3)
+                    else -> space.set(true) { io.github.artcraftandroid.procraft.core.convertColor(it.toUInt(), name, p3).toInt() }
+                }
+                
+                canUndo = snap.canUndo
+                canRedo = snap.canRedo
+                hasSelection = snap.hasSelection
+                
+                val settings = snap.animationSettings
+                animation = settings
+                if (settings == null) {
+                    animationFrames = emptyList()
+                    frameSlots = emptyList()
+                    currentFrame = null
+                    animationSettingsOpen = false
+                    frameOptionsOpen = false
+                } else {
+                    animationFrames = snap.animationFrames
+                    frameSlots = snap.animationSequence.map { it.toInt() }
+                    currentFrame = snap.currentFrame?.toInt()
+                    refreshFrameThumbnails()
+                }
+
+                if (thumbs && panel == Panel.LAYERS) refreshThumbnails()
+            }
+        }
     }
 
     /** Re-reads the layers and undo state from the session. */
-    fun refresh() {
+    fun refresh(visualChanged: Boolean = true) {
         val s = session ?: return
         watchFill(s)
-        refreshReference()
-        recordFrame()
+        if (visualChanged) {
+            refreshReference()
+            recordFrame()
+        }
         // undo and redo keep a snapped shape as drawn first
         if (quickShape != null && s.quickshapeInfo() == null) {
             quickShape = null
             quickShapeEditing = false
         }
-        layers = s.layers()
+        updateLayersState(s.layers())
         followMaskColour()
         // drawing assist is the current layer's
         if (guide != null) guide = s.guide()
@@ -7386,13 +8304,60 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have none). */
+    private var refreshThumbnailsJob: kotlinx.coroutines.Job? = null
+
     private fun refreshThumbnails() {
         val s = session ?: return
-        viewModelScope.launch {
+        refreshThumbnailsJob?.cancel()
+        refreshThumbnailsJob = viewModelScope.launch {
             val versions = withContext(Dispatchers.Default) { runCatching { s.layerVersions() }.getOrNull() } ?: return@launch
             if (session !== s) return@launch
-            for (v in versions) {
-                if (v.id !in thumbnails || thumbnailVersions[v.id] != v.version) loadThumbnail(v.id, v.version)
+            
+            val currentId = layers.firstOrNull { it.current }?.id
+            val topLayers = layers.take(12).map { it.id }.toSet()
+            val sortedVersions = versions.sortedWith(compareByDescending<io.github.artcraftandroid.procraft.core.LayerVersion> { it.id == currentId }
+                .thenByDescending { it.id in topLayers })
+                
+            val batchImages = mutableListOf<Pair<ULong, androidx.compose.ui.graphics.ImageBitmap>>()
+            val batchVersions = mutableListOf<Pair<ULong, ULong>>()
+            
+            withContext(Dispatchers.Default) {
+                for (v in sortedVersions) {
+                    if (refreshThumbnailsJob?.isCancelled == true) break
+                    if (v.id !in thumbnails || thumbnailVersions[v.id] != v.version) {
+                        val t = s.layerThumbnail(v.id, THUMB_SIDE.toUInt()) ?: continue
+                        val image = if (t.width == 1u && t.height == 1u && t.rgba.all { it == 0.toByte() }) {
+                            EMPTY_LAYER_THUMB
+                        } else {
+                            val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
+                            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                            bitmap.asImageBitmap()
+                        }
+                        batchImages.add(v.id to image)
+                        batchVersions.add(v.id to v.version)
+                        
+                        if (batchImages.size >= 8) {
+                            val currentBatchImages = batchImages.toList()
+                            val currentBatchVersions = batchVersions.toList()
+                            batchImages.clear()
+                            batchVersions.clear()
+                            withContext(Dispatchers.Main) {
+                                if (session === s) {
+                                    for ((id, img) in currentBatchImages) thumbnails[id] = img
+                                    for ((id, ver) in currentBatchVersions) thumbnailVersions[id] = ver
+                                }
+                            }
+                        }
+                    }
+                }
+                if (batchImages.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        if (session === s) {
+                            for ((id, img) in batchImages) thumbnails[id] = img
+                            for ((id, ver) in batchVersions) thumbnailVersions[id] = ver
+                        }
+                    }
+                }
             }
         }
     }
@@ -7403,7 +8368,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val image = withContext(Dispatchers.Default) {
                 val t = s.layerThumbnail(id, THUMB_SIDE.toUInt()) ?: return@withContext null
-                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(createBitmap(t.width.toInt(), t.height.toInt()))
                 bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                 bitmap.asImageBitmap()
             }
@@ -7424,6 +8389,81 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         readNotches()
     }
 
+    fun specialPenPressed() {
+        if (!switchModes(ModeButton.SpecialPen)) {
+            specialPenActive = true
+            return
+        }
+        if (!specialPenActive) {
+            specialPenActive = true
+            panel = Panel.SPECIAL_PEN
+        } else {
+            panel = if (panel == Panel.SPECIAL_PEN) Panel.NONE else Panel.SPECIAL_PEN
+        }
+    }
+
+    fun selectSpecialPenMode(mode: SpecialPenMode) {
+        specialPenMode = mode
+        specialPenActive = true
+        panel = Panel.NONE
+    }
+
+    fun specialPenTouch(): SpecialPenTouch? {
+        if (!specialPenActive) return null
+        val c = colorRgb()
+        val r = ((c shr 16) and 0xFF) / 255f
+        val g = ((c shr 8) and 0xFF) / 255f
+        val b = (c and 0xFF) / 255f
+        return SpecialPenTouch(specialPenMode, r, g, b, dropThreshold)
+    }
+
+    fun specialLassoChanged() {
+        val s = session ?: return
+        specialPenPath = s.specialLassoPath()
+    }
+
+    fun specialLassoEnded() {
+        specialPenPath = emptyList()
+        refresh()
+    }
+
+    fun shapeToolPressed() {
+        if (!switchModes(ModeButton.ShapeTool)) {
+            shapeToolActive = false
+            if (panel == Panel.SHAPE_TOOL) panel = Panel.NONE
+            return
+        }
+        shapeToolActive = true
+        panel = if (panel == Panel.SHAPE_TOOL) Panel.NONE else Panel.SHAPE_TOOL
+    }
+
+    fun selectShapeTool(kind: ShapeToolKind) {
+        shapeToolKind = kind
+        shapeToolActive = true
+        panel = Panel.NONE
+    }
+
+    fun changeShapeToolSides(sides: Int) {
+        shapeToolSides = sides.coerceIn(3, 24)
+    }
+
+    fun changeShapeToolCornerRadius(radius: Float) {
+        shapeToolCornerRadius = radius.coerceIn(0f, 1f)
+    }
+
+    fun changeShapeToolInnerRatio(ratio: Float) {
+        shapeToolInnerRatio = ratio.coerceIn(0.15f, 0.9f)
+    }
+
+    fun shapeToolTouch(): ShapeToolConfig? {
+        if (!shapeToolActive) return null
+        return ShapeToolConfig(shapeToolKind, shapeToolSides.toUInt(), shapeToolCornerRadius, shapeToolInnerRatio)
+    }
+
+    fun shapeToolEnded() {
+        refresh()
+    }
+
     override fun onCleared() {
         saveNow()
         session?.stopAutosave()
@@ -7432,6 +8472,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        const val POUR_SOURCE = "pour_source"
         /** A finished export's check is drawn and shown this long before its card goes (ms, as measured). */
         const val EXPORT_DONE_MS = 450L
 
@@ -7524,6 +8565,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val FEEDBACK_SOUNDS = "feedback_sounds"
         const val SINGLE_TOUCH_COMPANION = "single_touch_companion"
         const val TAP_ASSISTANCE = "tap_assistance"
+        const val DISABLE_LIQUID_GLASS = "disable_liquid_glass"
 
         /**
          * The layered package's file extensions, and their names in the Share lists: ours, and the
@@ -7632,6 +8674,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private const val SELECTION_KIND = "selectionKind"
         private const val SELECTION_THRESHOLD = "selectionThreshold"
         private const val DROP_THRESHOLD = "dropThreshold"
+    private const val DROP_EXPAND = "dropExpand"
 
         /** How long a widget's tap waits for the window to be measured before opening anyway. */
         private const val WINDOW_WAIT_MS = 3000L
@@ -7658,5 +8701,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             return android.graphics.Color.HSVToColor(hsv) and 0xFFFFFF
         }
     }
-}
 
+    fun setRepeater(
+        copies: Float = repeaterAdjust[0],
+        posX: Float = repeaterAdjust[1],
+        posY: Float = repeaterAdjust[2],
+        rotX: Float = repeaterAdjust[3],
+        rotY: Float = repeaterAdjust[4],
+        rotZ: Float = repeaterAdjust[5]
+    ) {
+        val next = floatArrayOf(copies.coerceIn(1f, 64f), posX, posY, rotX, rotY, rotZ)
+        repeaterAdjust = next
+        session?.adjustmentRepeater(next[0], next[1], next[2], next[3], next[4], next[5])
+        readAdjust()
+    }
+}

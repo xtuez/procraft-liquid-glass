@@ -192,10 +192,11 @@ fn cs_carry(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // how far the blur reaches and its sigma, in cells `cell` canvas pixels wide
 fn blur_reach(cell: f32) -> vec2<f32> {
-    let a = clamp(st.blur, 0.0, 1.0);
-    let reach = clamp(ceil(32.0 * a), 1.0, 32.0);
-    let sigma = a / 3.0 * ceil(64.0 * a);
-    return vec2<f32>(min(ceil(reach / max(cell, 1e-3)), f32(st.grid)), sigma / max(cell, 1e-3));
+let a = clamp(st.blur, 0.0, 1.0);
+let sigma_px = 0.75 + a * a * 15.0;
+let reach_px = clamp(ceil(sigma_px * 3.0), 1.0, 48.0);
+let inv_cell = 1.0 / max(cell, 1e-3);
+return vec2(min(ceil(reach_px * inv_cell), f32(st.grid)), sigma_px * inv_cell);
 }
 
 fn gauss(j: i32, sigma: f32) -> f32 {
@@ -270,7 +271,10 @@ fn stamp_half() -> vec2<f32> {
 }
 
 fn mask(t: vec2<f32>) -> f32 {
-    if (st.shape < 0) {
+    if (st.hardness > 1.5) {
+        let d = max(abs(t.x), abs(t.y)) * st.radius;
+        return step(d, st.radius);
+    } else if (st.shape < 0) {
         let d = length(t) * st.radius;
         let rim = clamp(st.radius - d + 0.5, 0.0, 1.0);
         let soft = 1.0 - smoothstep(min(st.hardness, 0.999) * st.radius, st.radius + 0.5, d);

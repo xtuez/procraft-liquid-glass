@@ -1,6 +1,7 @@
 package io.github.artcraftandroid.procraft.canvas
 
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
@@ -48,9 +49,9 @@ class GestureSettings(private val prefs: SharedPreferences) {
 
     /** Turns a switch on or off; on, its trigger goes off everywhere else. */
     fun set(p: GesturePurpose, key: String, value: Boolean) {
-        val edit = prefs.edit()
-        for ((name, on) in core.set(p, key, value)) edit.putBoolean(name, on)
-        edit.apply()
+        prefs.edit {
+            for ((name, on) in core.set(p, key, value)) putBoolean(name, on)
+        }
         changes++
     }
 
@@ -61,7 +62,7 @@ class GestureSettings(private val prefs: SharedPreferences) {
     fun delay(p: GesturePurpose): Float = changes.let { core.delay(p) }
 
     fun setDelay(p: GesturePurpose, seconds: Float) {
-        prefs.edit().putFloat("${p.name}.delay", core.setDelay(p, seconds)).apply()
+        prefs.edit {putFloat("${p.name}.delay", core.setDelay(p, seconds))}
         changes++
     }
 
@@ -69,9 +70,9 @@ class GestureSettings(private val prefs: SharedPreferences) {
     fun resetAll() {
         core.resetAll()
         val all = core.kept()
-        val edit = prefs.edit()
-        for (name in all.switches.keys + all.delays.keys) edit.remove(name)
-        edit.apply()
+        prefs.edit {
+            for (name in all.switches.keys + all.delays.keys) remove(name)
+        }
         changes++
     }
 

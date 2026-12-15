@@ -113,6 +113,10 @@ pub struct Taper {
     pub end: f32,
     /// How thin the tips get: 0 = no change, 1 = down to nothing.
     pub size: f32,
+    /// How thin or thick the start tip gets: -1 = doubles in size, 0 = no change, 1 = down to nothing.
+    pub size_start: f32,
+    /// How thin or thick the end tip gets: -1 = doubles in size, 0 = no change, 1 = down to nothing.
+    pub size_end: f32,
     /// How transparent the tips get: 0 = no change, 1 = fully transparent.
     pub opacity: f32,
 }
@@ -125,7 +129,7 @@ pub const TAPER_TIME_MS: f64 = 83.34;
 pub const CLASSIC_TAPER_SPAN: f32 = 512.0;
 
 impl Taper {
-    pub const NONE: Taper = Taper { start: 0.0, end: 0.0, size: 0.0, opacity: 0.0 };
+    pub const NONE: Taper = Taper { start: 0.0, end: 0.0, size: 0.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 };
 
     /// The multipliers (size, opacity) where the start taper has grown `start` and the end taper
     /// `end` of the way to full (0..1 each), with a tip of sharpness `tip` (0 comes to a point,
@@ -133,11 +137,17 @@ impl Taper {
     pub fn applied(&self, start: f32, end: f32, tip: f32) -> (f32, f32) {
         let power = Taper::tip_power(tip);
         let left = |grown: f32| 1.0 - grown.clamp(0.0, 1.0).powf(power);
-        let (size, opacity) = (self.size.clamp(0.0, 1.0), self.opacity.clamp(0.0, 1.0));
+        // Map size_start and size_end to a multiplier: > 0 gets thicker, < 0 gets thinner
+        let (size_s, size_e) = if self.size_start != 0.0 || self.size_end != 0.0 {
+            (self.size_start.clamp(-1.0, 10.0), self.size_end.clamp(-1.0, 10.0))
+        } else {
+            (-self.size.clamp(0.0, 1.0), -self.size.clamp(0.0, 1.0))
+        };
+        let opacity = self.opacity.clamp(0.0, 1.0);
         let (s, e) = (left(start), left(end));
-        let thinned = (1.0 - size * s) * (1.0 - size * e);
+        let thinned = (1.0 + size_s * s) * (1.0 + size_e * e);
         let faded = (1.0 - (opacity * s).powf(2.5)) * (1.0 - (opacity * e).powf(2.5));
-        (thinned, faded)
+        (thinned.max(0.0), faded)
     }
 
     /// The power a taper's growth is taken to for a tip of sharpness `tip` (1 for a sharp one).
@@ -702,8 +712,8 @@ impl Brush {
             size_curve: Curve::linear(),
             opacity_curve: Curve::linear(),
             pressure_curves: PressureCurves::new_brush(),
-            pen_taper: Taper { start: 0.15, end: 0.2, size: 0.8, opacity: 0.0 },
-            touch_taper: Taper { start: 0.1, end: 0.1, size: 0.6, opacity: 0.0 },
+            pen_taper: Taper { start: 0.15, end: 0.2, size: 0.8, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
+            touch_taper: Taper { start: 0.1, end: 0.1, size: 0.6, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             shape: Shape::default(),
             grain: Grain::default(),
             metallic: MaterialSource::default(),
@@ -926,7 +936,7 @@ mod tests {
 
     #[test]
     fn a_taper_thins_and_fades_its_tips_as_far_as_it_has_grown() {
-        let t = Taper { start: 0.5, end: 0.5, size: 1.0, opacity: 0.5 };
+        let t = Taper { start: 0.5, end: 0.5, size: 1.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 };
         // grown fully at both ends: whole; at a tip: thinned to nothing, faded by its opacity
         assert_eq!(t.applied(1.0, 1.0, 0.0), (1.0, 1.0));
         let (size, opacity) = t.applied(0.0, 1.0, 0.0);

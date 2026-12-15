@@ -35,7 +35,7 @@ pub enum GuideUnit {
 }
 
 /// The sizes a grid can have, canvas pixels.
-const SIZE_MIN: f32 = 4.0;
+const SIZE_MIN: f32 = 0.0;
 const SIZE_MAX: f32 = 1000.0;
 
 /// The guide as the editor and the overlay show it. Points are window pixels, x and y in turn;
@@ -150,6 +150,10 @@ impl State {
     /// the stroke heads in once it has gone [`ASSIST_SETTLE`] window pixels, kept to its end,
     /// so a wavering hand doesn't switch it (before then, held where it began).
     pub(crate) fn assisted(&mut self, mut samples: Vec<Sample>) -> Vec<Sample> {
+        let snap = self.brush(self.tool).setting("snap_to_grid") > 0.5;
+        let mut do_assist_along = true;
+        let mut is_assisted = false;
+
         if let Some(start) = self.assist_from {
             let forced = self.force_assist.then(|| {
                 let mut g = self.doc.guide.clone();
@@ -158,24 +162,56 @@ impl State {
             });
             let layer_guide = self.doc.stroke_guide();
             let guide = forced.as_ref().unwrap_or(&layer_guide);
-            let settle = ASSIST_SETTLE / self.view.map_or(1.0, |v| v.zoom()).max(1e-6);
-            for s in &mut samples {
-                let heading = match self.assist_angle {
-                    Some(a) => a,
-                    None => {
-                        let Some(a) = guide.assist_direction(start, s.pos) else { continue };
-                        if s.pos.distance(start) < settle {
-                            // too near the start to tell the direction yet: held there
-                            s.pos = start;
-                            continue;
+            is_assisted = guide.assisted;
+
+            // If snap_to_grid is active and we are assisting with a Grid guide,
+            // skip the strict directional assist so we can draw diagonals snapped to cells.
+            if snap && guide.kind == procraft_engine::guide::GuideKind::Grid {
+                do_assist_along = false;
+            }
+
+            if do_assist_along {
+                let settle = ASSIST_SETTLE / self.view.map_or(1.0, |v| v.zoom()).max(1e-6);
+                for s in &mut samples {
+                    let heading = match self.assist_angle {
+                        Some(a) => a,
+                        None => {
+                            let Some(a) = guide.assist_direction(start, s.pos) else { continue };
+                            if s.pos.distance(start) < settle {
+                                // too near the start to tell the direction yet: held there
+                                s.pos = start;
+                                continue;
+                            }
+                            self.assist_angle = Some(a);
+                            a
                         }
-                        self.assist_angle = Some(a);
-                        a
-                    }
-                };
-                s.pos = procraft_engine::guide::assist_along(start, s.pos, heading);
+                    };
+                    s.pos = procraft_engine::guide::assist_along(start, s.pos, heading);
+                }
             }
         }
+
+        if snap && is_assisted {
+            let guide = &self.doc.guide;
+            if guide.on && guide.kind == procraft_engine::guide::GuideKind::Grid {
+                let size = guide.look().size;
+                let c = Vec2::new(guide.centre[0], guide.centre[1]);
+                let angle = guide.angle;
+                let cos = angle.cos();
+                let sin = angle.sin();
+                for s in &mut samples {
+                    let d = s.pos - c;
+                    let rot_x = d.x * cos + d.y * sin;
+                    let rot_y = -d.x * sin + d.y * cos;
+                    let snap_x = (rot_x / size).round() * size;
+                    let snap_y = (rot_y / size).round() * size;
+                    let out_x = snap_x * cos - snap_y * sin;
+                    let out_y = snap_x * sin + snap_y * cos;
+                    s.pos = c + Vec2::new(out_x, out_y);
+                }
+            }
+        }
+
         samples
     }
 

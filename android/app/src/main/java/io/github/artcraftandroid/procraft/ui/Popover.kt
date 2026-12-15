@@ -18,6 +18,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
@@ -70,7 +71,7 @@ class Backdrops(private val send: (List<Float>, List<Float>) -> Unit) {
  * rounded box ([corner]) is blurred. Works from popups too (it goes by screen position).
  */
 @Composable
-fun rememberFrost(corner: Dp): Modifier = rememberFrost(corner, BarGlass())
+fun Modifier.rememberFrost(corner: Dp): Modifier = this.then(rememberFrost(corner, BarGlass()))
 
 /**
  * How a bar's glass differs from a panel's: it shows as much as [shown], [moved] (window pixels) as
@@ -79,9 +80,10 @@ fun rememberFrost(corner: Dp): Modifier = rememberFrost(corner, BarGlass())
  */
 data class BarGlass(val shown: Float = 1f, val moved: Offset = Offset.Zero, val pastLeft: Dp = 0.dp, val pastRight: Dp = 0.dp, val window: Boolean = false)
 
-/** [rememberFrost] for a bar, as [glass] says. */
+/** [Modifier.rememberFrost] for a bar, as [glass] says. */
 @Composable
-fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
+fun rememberFrost(corner: Dp, glass: BarGlass = BarGlass()): Modifier {
+    if (Pc.disableLiquidGlass) return Modifier
     val backdrops = LocalBackdrops.current ?: return Modifier
     val key = remember { Any() }
     val density = LocalDensity.current
@@ -111,23 +113,17 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
 }
 
 
-/** The side of a popover its arrow sticks out of, pointing at its button; or none. */
-enum class ArrowSide { TOP, BOTTOM, LEFT, RIGHT, NONE }
-
 /**
- * A panel hanging from the top bar, with an arrow pointing up at its button: [arrowX] is the tip's
- * distance from the panel's left edge (from its top, for an arrow on the [side]). [popoverPlace]
+ * A panel hanging from the top bar. [popoverPlace]
  * finds where it goes. Without a [fill] of its own it is frosted over the canvas: translucent,
- * with what is behind it blurred. [width] is the body's: a side arrow adds to it.
+ * with what is behind it blurred. [width] is the body's.
  */
 @Composable
 fun Popover(
     width: Dp,
-    arrowX: Dp,
     modifier: Modifier = Modifier,
     fill: Color? = null,
     corner: Dp = Pc.PopoverCorner,
-    side: ArrowSide = ArrowSide.TOP,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val backdrops = LocalBackdrops.current.takeIf { fill == null && Pc.PopoverFrost.alpha < 1f }
@@ -150,58 +146,15 @@ fun Popover(
         Modifier.onGloballyPositioned { c ->
             val at = c.positionInWindow()
             val k = look.scale
-            val (arrowH, radius) = with(density) { Pc.ArrowHeight.toPx() to corner.toPx() }
-            val (l, t, r) = Triple(if (side == ArrowSide.LEFT) arrowH else 0f, if (side == ArrowSide.TOP) arrowH else 0f, if (side == ArrowSide.RIGHT) arrowH else 0f)
-            val b = if (side == ArrowSide.BOTTOM) arrowH else 0f
-            body = floatArrayOf(at.x + l * k, at.y + t * k, at.x + (c.size.width - r) * k, at.y + (c.size.height - b) * k, radius * k)
+            val radius = with(density) { corner.toPx() }
+            body = floatArrayOf(at.x, at.y, at.x + c.size.width * k, at.y + c.size.height * k, radius * k)
         }
     }
-    val sideways = side == ArrowSide.LEFT || side == ArrowSide.RIGHT
     Box(
-        modifier.width(if (sideways) width + Pc.ArrowHeight else width).then(frost).drawBehind {
-            val arrowH = Pc.ArrowHeight.toPx()
-            val at = arrowX.toPx()
-            val half = arrowH
-            val tip = 2.dp.toPx()
+        modifier.width(width).then(frost).drawWithContent {
             val radius = CornerRadius(corner.toPx())
             val outline = Path().apply {
-                when (side) {
-                    ArrowSide.TOP -> {
-                        addRoundRect(RoundRect(0f, arrowH, size.width, size.height, radius))
-                        moveTo(at - half - tip, arrowH + 0.5f)
-                        lineTo(at - tip, tip)
-                        quadraticTo(at, 0f, at + tip, tip)
-                        lineTo(at + half + tip, arrowH + 0.5f)
-                        close()
-                    }
-                    ArrowSide.BOTTOM -> {
-                        val h = size.height
-                        addRoundRect(RoundRect(0f, 0f, size.width, h - arrowH, radius))
-                        moveTo(at - half - tip, h - arrowH - 0.5f)
-                        lineTo(at - tip, h - tip)
-                        quadraticTo(at, h, at + tip, h - tip)
-                        lineTo(at + half + tip, h - arrowH - 0.5f)
-                        close()
-                    }
-                    ArrowSide.LEFT -> {
-                        addRoundRect(RoundRect(arrowH, 0f, size.width, size.height, radius))
-                        moveTo(arrowH + 0.5f, at - half - tip)
-                        lineTo(tip, at - tip)
-                        quadraticTo(0f, at, tip, at + tip)
-                        lineTo(arrowH + 0.5f, at + half + tip)
-                        close()
-                    }
-                    ArrowSide.RIGHT -> {
-                        val w = size.width
-                        addRoundRect(RoundRect(0f, 0f, w - arrowH, size.height, radius))
-                        moveTo(w - arrowH - 0.5f, at - half - tip)
-                        lineTo(w - tip, at - tip)
-                        quadraticTo(w, at, w - tip, at + tip)
-                        lineTo(w - arrowH - 0.5f, at + half + tip)
-                        close()
-                    }
-                    ArrowSide.NONE -> addRoundRect(RoundRect(0f, 0f, size.width, size.height, radius))
-                }
+                addRoundRect(RoundRect(0f, 0f, size.width, size.height, radius))
             }
             drawIntoCanvas { canvas ->
                 val shadow = Paint().apply {
@@ -215,16 +168,18 @@ fun Popover(
                 canvas.restore()
             }
             drawPath(outline, paint)
+            drawContent()
+            // Inner rim highlight for liquid glass popovers
+            if (!Pc.disableLiquidGlass && paint.alpha < 1f) {
+                drawPath(
+                    path = outline,
+                    color = Color.White.copy(alpha = 0.15f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx())
+                )
+            }
         },
     ) {
-        val inset = when (side) {
-            ArrowSide.TOP -> Modifier.padding(top = Pc.ArrowHeight)
-            ArrowSide.BOTTOM -> Modifier.padding(bottom = Pc.ArrowHeight)
-            ArrowSide.LEFT -> Modifier.padding(start = Pc.ArrowHeight)
-            ArrowSide.RIGHT -> Modifier.padding(end = Pc.ArrowHeight)
-            ArrowSide.NONE -> Modifier
-        }
-        Column(inset.clip(RoundedCornerShape(corner)), content = content)
+        Column(Modifier.clip(RoundedCornerShape(corner)), content = content)
     }
 }
 

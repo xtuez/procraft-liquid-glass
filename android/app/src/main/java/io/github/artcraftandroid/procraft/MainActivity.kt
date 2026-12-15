@@ -43,9 +43,10 @@ class MainActivity : ComponentActivity() {
         // text's fonts given to the core, off the main thread
         io.github.artcraftandroid.procraft.canvas.TextRenderer.prepare(assets, java.io.File(filesDir, "fonts"))
         window.isNavigationBarContrastEnforced = false
-        // wide colour, so a Display P3 canvas's colours show as they are around it too
         if (resources.configuration.isScreenWideColorGamut) window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
-        hideSystemBars()
+        // we want the status bar to always be visible, we configure that here
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        showSystemBars()
         // which graphics backend the app is trying, kept before the model makes the GPU device: a
         // driver that crashes the app then sends the next start to the next backend
         io.github.artcraftandroid.procraft.core.setGpuRecordFolder(filesDir.path)
@@ -109,7 +110,11 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) vm.session?.trimMemory()
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+                vm.session?.trimMemory()
+            }
+        }
     }
 
     /** Project canvas: while it is on, the canvas shows on the first second display there is. */
@@ -158,15 +163,40 @@ class MainActivity : ComponentActivity() {
 
     /** A hardware keyboard's shortcuts on the canvas (keys no text field took). */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        // swipe gesture on Xiaomi Focus Pen Pro
+        if (event.device?.name?.contains("pen", ignoreCase = true) == true || event.device?.name?.contains("stylus", ignoreCase = true) == true) {
+            if (keyCode == android.view.KeyEvent.KEYCODE_PAGE_UP || keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP) {
+                vm.changeSize((vm.size + 0.02f).coerceIn(0f, 1f))
+                return true
+            }
+            if (keyCode == android.view.KeyEvent.KEYCODE_PAGE_DOWN || keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) {
+                vm.changeSize((vm.size - 0.02f).coerceIn(0f, 1f))
+                return true
+            }
+        }
+        
         // a pen's side button that comes as a key
         val penButton = event.device?.let { penKeyButton(keyCode, it.sources or event.source, it.keyboardType, it.name) }
-        if (penButton != null && (event.repeatCount > 0 || vm.penKey(penButton))) return true
+        if (penButton != null) {
+            if (event.repeatCount == 0) vm.penKeyDown(penButton)
+            return true
+        }
         if (isAltKey(keyCode) && event.repeatCount == 0 && !event.isCtrlPressed && vm.modifyKey(true)) return true
         if (event.repeatCount == 0 && vm.keyShortcut(keyCode, event.isCtrlPressed || event.isMetaPressed, event.isShiftPressed, event.isAltPressed)) return true
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (event.device?.name?.contains("pen", ignoreCase = true) == true || event.device?.name?.contains("stylus", ignoreCase = true) == true) {
+            if (keyCode == android.view.KeyEvent.KEYCODE_PAGE_UP || keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP || keyCode == android.view.KeyEvent.KEYCODE_PAGE_DOWN || keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) {
+                return true
+            }
+        }
+        val penButton = event.device?.let { penKeyButton(keyCode, it.sources or event.source, it.keyboardType, it.name) }
+        if (penButton != null) {
+            vm.penKeyUp(penButton)
+            return true
+        }
         if (isAltKey(keyCode) && vm.modifyHeld && vm.modifyKey(false)) return true
         return super.onKeyUp(keyCode, event)
     }
@@ -213,13 +243,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+        if (hasFocus) showSystemBars()
     }
 
     /** The canvas uses the whole screen; a swipe from the edge shows the bars for a moment. */
-    private fun hideSystemBars() {
+    private fun showSystemBars() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        controller.show(WindowInsetsCompat.Type.systemBars())
     }
 }

@@ -148,7 +148,7 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
 /** The settings popover: the size (aspect locked or not), DPI, resampling, snapping, the turn. */
 @Composable
 private fun CropSettings(vm: CanvasViewModel, modifier: Modifier) {
-    Popover(348.dp, 174.5.dp, modifier, fill = PopoverFill, corner = 24.dp) {
+    Popover(348.dp, modifier, fill = PopoverFill, corner = 24.dp) {
         Column(Modifier.padding(10.dp)) {
             Box(Modifier.height(40.dp), contentAlignment = Alignment.CenterStart) {
                 Text("Settings", color = SettingsInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp))

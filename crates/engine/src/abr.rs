@@ -339,7 +339,7 @@ struct Pattern {
 }
 
 /// The patterns: each its version, colour mode, size, name, id (an indexed one's palette after)
-/// and its channels, made grey: an RGB one's three by how bright each looks, an indexed one's
+/// and its channels, made grey: an RGB one's three by how bright each looks, skip_composite: false, an indexed one's
 /// through its palette. Up to [`MOST_PATTERN_BYTES`] of them.
 fn read_patterns(data: &[u8]) -> Vec<Pattern> {
     let mut r = Reader::new(data);

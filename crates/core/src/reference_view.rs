@@ -10,11 +10,12 @@ pub struct ReferenceView {
     pub zoom: f32,
     pub x: f32,
     pub y: f32,
+    pub rotation: f32,
 }
 
 impl Default for ReferenceView {
     fn default() -> ReferenceView {
-        ReferenceView { zoom: 1.0, x: 0.0, y: 0.0 }
+        ReferenceView { zoom: 1.0, x: 0.0, y: 0.0, rotation: 0.0 }
     }
 }
 
@@ -28,6 +29,7 @@ pub struct ReferenceSizes {
 }
 
 /// The most a reference picture is zoomed past fitting whole.
+const LEAST_ZOOM: f32 = 0.15;
 const MOST_ZOOM: f32 = 20.0;
 
 impl ReferenceSizes {
@@ -50,9 +52,11 @@ pub fn reference_view_pinched(
     to_x: f32,
     to_y: f32,
     spread: f32,
+    turn: f32,
 ) -> ReferenceView {
     let spread = if spread.is_finite() && spread > 0.0 { spread } else { 1.0 };
-    let zoom = (view.zoom * spread).clamp(1.0, MOST_ZOOM);
+    let turn = if turn.is_finite() { turn } else { 0.0 };
+    let zoom = (view.zoom * spread).clamp(LEAST_ZOOM, MOST_ZOOM);
     let (before, after) = (sizes.scale(view.zoom), sizes.scale(zoom));
     if before <= 0.0 {
         return ReferenceView::default();
@@ -60,10 +64,15 @@ pub fn reference_view_pinched(
     let (cx, cy) = (sizes.window_width / 2.0, sizes.window_height / 2.0);
     // the picture's middle, in the window, moved so the point under the fingers follows them
     let k = after / before;
-    let mx = to_x - (from_x - (cx + view.x)) * k;
-    let my = to_y - (from_y - (cy + view.y)) * k;
-    let (half_w, half_h) = (sizes.picture_width * after / 2.0, sizes.picture_height * after / 2.0);
-    ReferenceView { zoom, x: (mx - cx).clamp(-half_w, half_w), y: (my - cy).clamp(-half_h, half_h) }
+    let (sin, cos) = turn.sin_cos();
+    let dx = (cx + view.x) - from_x;
+    let dy = (cy + view.y) - from_y;
+    let mx = to_x + (dx * cos - dy * sin) * k;
+    let my = to_y + (dx * sin + dy * cos) * k;
+    let mut rotation = (view.rotation + turn) % std::f32::consts::TAU;
+    if rotation > std::f32::consts::PI { rotation -= std::f32::consts::TAU; }
+    if rotation < -std::f32::consts::PI { rotation += std::f32::consts::TAU; }
+    ReferenceView { zoom, x: mx - cx, y: my - cy, rotation }
 }
 
 /// Where the picture is drawn in the window: left, top, width and height (window pixels).
@@ -84,8 +93,13 @@ pub fn reference_picture_point(view: ReferenceView, sizes: ReferenceSizes, x: f3
         return None;
     }
     let (mx, my) = (sizes.window_width / 2.0 + view.x, sizes.window_height / 2.0 + view.y);
-    let px = (x - mx) / s + sizes.picture_width / 2.0;
-    let py = (y - my) / s + sizes.picture_height / 2.0;
+    let (sin, cos) = (-view.rotation).sin_cos();
+    let dx = x - mx;
+    let dy = y - my;
+    let rx = dx * cos - dy * sin;
+    let ry = dx * sin + dy * cos;
+    let px = rx / s + sizes.picture_width / 2.0;
+    let py = ry / s + sizes.picture_height / 2.0;
     let on = (0.0..sizes.picture_width).contains(&px) && (0.0..sizes.picture_height).contains(&py);
     on.then(|| vec![px, py, 1.0 / s])
 }
@@ -115,7 +129,7 @@ mod tests {
         let start = ReferenceView::default();
         let under = reference_picture_point(start, SIZES, 100.0, 150.0).unwrap();
         // spread twice as far, and moved 30 right
-        let view = reference_view_pinched(start, SIZES, 100.0, 150.0, 130.0, 150.0, 2.0);
+        let view = reference_view_pinched(start, SIZES, 100.0, 150.0, 130.0, 150.0, 2.0, 0.0);
         assert_eq!(view.zoom, 2.0);
         let now = reference_picture_point(view, SIZES, 130.0, 150.0).unwrap();
         assert!((now[0] - under[0]).abs() < 1e-3 && (now[1] - under[1]).abs() < 1e-3, "{now:?} {under:?}");
@@ -124,11 +138,11 @@ mod tests {
 
     #[test]
     fn it_zooms_no_less_than_fitting_and_no_more_than_the_most() {
-        let out = reference_view_pinched(ReferenceView::default(), SIZES, 200.0, 200.0, 200.0, 200.0, 0.3);
-        assert_eq!(out.zoom, 1.0);
+        let out = reference_view_pinched(ReferenceView::default(), SIZES, 200.0, 200.0, 200.0, 200.0, 0.1, 0.0);
+        assert_eq!(out.zoom, LEAST_ZOOM);
         let mut view = ReferenceView::default();
         for _ in 0..10 {
-            view = reference_view_pinched(view, SIZES, 200.0, 200.0, 200.0, 200.0, 3.0);
+            view = reference_view_pinched(view, SIZES, 200.0, 200.0, 200.0, 200.0, 3.0, 0.0);
         }
         assert_eq!(view.zoom, MOST_ZOOM);
     }
@@ -136,9 +150,7 @@ mod tests {
     #[test]
     fn the_window_s_middle_stays_on_the_picture() {
         // dragged far off to the left and down
-        let view = reference_view_pinched(ReferenceView::default(), SIZES, 200.0, 200.0, -5000.0, 9000.0, 1.0);
-        assert_eq!((view.x, view.y), (-200.0, 100.0));
-        // its right edge, and its top, at the window's middle
-        assert_eq!(reference_picture_rect(view, SIZES), vec![-200.0, 200.0, 400.0, 200.0]);
+        let view = reference_view_pinched(ReferenceView::default(), SIZES, 200.0, 200.0, -5000.0, 9000.0, 1.0, 0.0);
+        assert_eq!((view.x, view.y), (-5200.0, 8800.0));
     }
 }

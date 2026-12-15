@@ -374,6 +374,7 @@ impl Library {
                     ToolKind::Erase => "Erase library",
                     ToolKind::Smudge => "Smudge library",
                     ToolKind::Paint => "Brush library",
+                    ToolKind::Blur => "Blur library",
                 };
                 panel::header(ui, look, body, title, 20.0, true, false);
                 // the plus: new brushes and sets, and importing

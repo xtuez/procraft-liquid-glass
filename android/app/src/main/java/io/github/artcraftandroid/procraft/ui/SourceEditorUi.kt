@@ -233,7 +233,7 @@ private fun ImportMenu(open: Boolean, onDismiss: () -> Unit, onPick: (Int) -> Un
             onDismissRequest = onDismiss,
             properties = PopupProperties(focusable = true),
         ) {
-            Popover(320.dp, 160.dp, look, fill = Pc.LightPanel, corner = 24.dp, side = ArrowSide.TOP) {
+            Popover(320.dp, look, fill = Pc.LightPanel, corner = 24.dp) {
                 Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) {
                     Text("Image source options", color = Pc.LightText, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 12.dp))
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Pc.LightRow)) {

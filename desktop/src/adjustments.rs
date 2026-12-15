@@ -49,7 +49,9 @@ fn icon(a: Adjustment) -> &'static Icon {
         Adjustment::ChromaticAberration => &icons::ADJUST_CHROMATIC,
         Adjustment::Liquify => &icons::ADJUST_LIQUIFY,
         Adjustment::Clone => &icons::ADJUST_CLONE,
+        Adjustment::DeepGlow => &icons::ADJUST_BLOOM,
         Adjustment::Plugin => &icons::ADJUSTMENTS,
+        _ => &icons::ADJUSTMENTS,
     }
 }
 

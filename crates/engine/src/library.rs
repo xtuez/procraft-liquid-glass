@@ -203,9 +203,11 @@ pub fn library() -> Vec<BrushSet> {
             ],
         },
         BrushSet {
-            name: "Pixel",
+            name: "Digital",
             brushes: vec![
                 pixel(),
+                digital_pen(),
+                dot(),
                 dither(),
                 hatching_pen(),
                 pixel_checker(),
@@ -364,7 +366,7 @@ fn graphite() -> Brush {
             pressure_size: 0.3,
             pressure_opacity: 0.9,
             pressure_curve: soft_curve(),
-            pen_taper: Taper { start: 0.05, end: 0.08, size: 0.4, opacity: 0.3 },
+            pen_taper: Taper { start: 0.05, end: 0.08, size: 0.4, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             touch_taper: Taper::NONE,
             shape: Shape { image: Some(shape::GRAINY_DISC), randomise: true, ..Shape::default() },
             grain: Grain {
@@ -374,7 +376,7 @@ fn graphite() -> Brush {
                 depth: 0.6,
                 source: None,
             },
-            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.55 },
+            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -445,8 +447,8 @@ fn brush_pen() -> Brush {
             max_size: 80.0,
             pressure_size: 0.95,
             pressure_curve: soft_curve(),
-            pen_taper: Taper { start: 0.3, end: 0.4, size: 0.95, opacity: 0.0 },
-            touch_taper: Taper { start: 0.2, end: 0.3, size: 0.9, opacity: 0.0 },
+            pen_taper: Taper { start: 0.3, end: 0.4, size: 0.95, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
+            touch_taper: Taper { start: 0.2, end: 0.3, size: 0.9, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -463,7 +465,7 @@ fn round_brush() -> Brush {
             flow: 0.35,
             pressure_size: 0.6,
             pressure_opacity: 0.5,
-            pen_taper: Taper { start: 0.1, end: 0.1, size: 0.5, opacity: 0.2 },
+            pen_taper: Taper { start: 0.1, end: 0.1, size: 0.5, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -564,8 +566,8 @@ fn charcoal_stick() -> Brush {
                 depth: 0.95,
                 source: None,
             },
-            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.3 },
-            pen_taper: Taper { start: 0.05, end: 0.05, size: 0.3, opacity: 0.2 },
+            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.0 },
+            pen_taper: Taper { start: 0.05, end: 0.05, size: 0.3, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             touch_taper: Taper::NONE,
             ..Brush::round_pen()
         },
@@ -662,7 +664,7 @@ fn lead_holder() -> Brush {
             pressure_opacity: 0.85,
             shape: Shape::default(),
             grain: paper(grain::PAPER, 100.0, 0.25),
-            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.4 },
+            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.0 },
             ..graphite()
         },
     )
@@ -691,7 +693,7 @@ fn sketch_pen() -> Brush {
             max_size: 14.0,
             pressure_size: 0.5,
             grain: paper(grain::PAPER, 160.0, 0.2),
-            pen_taper: Taper { start: 0.04, end: 0.08, size: 0.6, opacity: 0.0 },
+            pen_taper: Taper { start: 0.04, end: 0.08, size: 0.6, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -709,8 +711,8 @@ fn dip_pen() -> Brush {
             max_size: 40.0,
             pressure_size: 1.0,
             pressure_curve: soft_curve(),
-            pen_taper: Taper { start: 0.15, end: 0.3, size: 1.0, opacity: 0.0 },
-            touch_taper: Taper { start: 0.1, end: 0.2, size: 0.9, opacity: 0.0 },
+            pen_taper: Taper { start: 0.15, end: 0.3, size: 1.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
+            touch_taper: Taper { start: 0.1, end: 0.2, size: 0.9, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -746,7 +748,7 @@ fn dry_ink() -> Brush {
             max_size: 50.0,
             pressure_size: 0.7,
             grain: paper(grain::COARSE, 220.0, 0.55),
-            pen_taper: Taper { start: 0.1, end: 0.2, size: 0.8, opacity: 0.0 },
+            pen_taper: Taper { start: 0.1, end: 0.2, size: 0.8, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -943,8 +945,8 @@ fn chalk() -> Brush {
             pressure_opacity: 0.7,
             shape: Shape { image: Some(shape::PASTEL), randomise: true, ..Shape::default() },
             grain: paper(grain::CONCRETE, 220.0, 0.85),
-            tilt: Tilt { angle: LEANING, size: 0.5, opacity: 0.3 },
-            pen_taper: Taper { start: 0.03, end: 0.03, size: 0.3, opacity: 0.2 },
+            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.0 },
+            pen_taper: Taper { start: 0.03, end: 0.03, size: 0.3, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             touch_taper: Taper::NONE,
             ..Brush::round_pen()
         },
@@ -1043,7 +1045,7 @@ fn round_wash() -> Brush {
                 flow: 0.9,
                 pressure_size: 0.8,
                 shape: Shape::default(),
-                pen_taper: Taper { start: 0.0, end: 0.2, size: 0.8, opacity: 0.0 },
+                pen_taper: Taper { start: 0.0, end: 0.2, size: 0.8, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
                 ..wet_wash()
             },
         ),
@@ -1126,8 +1128,8 @@ fn script_brush() -> Brush {
             max_size: 70.0,
             pressure_size: 1.0,
             pressure_curve: firm_curve(),
-            pen_taper: Taper { start: 0.2, end: 0.45, size: 1.0, opacity: 0.0 },
-            touch_taper: Taper { start: 0.25, end: 0.35, size: 0.9, opacity: 0.0 },
+            pen_taper: Taper { start: 0.2, end: 0.45, size: 1.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
+            touch_taper: Taper { start: 0.25, end: 0.35, size: 0.9, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..brush_pen()
         },
     )
@@ -1158,7 +1160,7 @@ fn pointed_nib() -> Brush {
             max_size: 36.0,
             pressure_size: 1.0,
             pressure_curve: soft_curve(),
-            pen_taper: Taper { start: 0.05, end: 0.1, size: 1.0, opacity: 0.0 },
+            pen_taper: Taper { start: 0.05, end: 0.1, size: 1.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..dip_pen()
         },
     )
@@ -1432,8 +1434,8 @@ fn light_trail() -> Brush {
                 pressure_size: 0.6,
                 pressure_opacity: 0.3,
                 shape: Shape { image: Some(shape::SOFT_ROUND), ..Shape::default() },
-                pen_taper: Taper { start: 0.2, end: 0.4, size: 0.9, opacity: 0.6 },
-                touch_taper: Taper { start: 0.2, end: 0.4, size: 0.9, opacity: 0.6 },
+                pen_taper: Taper { start: 0.2, end: 0.4, size: 0.9, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
+                touch_taper: Taper { start: 0.2, end: 0.4, size: 0.9, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
                 ..Brush::round_pen()
             },
         ),
@@ -1561,7 +1563,7 @@ fn six_b_pencil() -> Brush {
             flow: 0.95,
             pressure_opacity: 0.7,
             grain: paper(grain::COARSE, 160.0, 0.75),
-            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.6 },
+            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.0 },
             ..graphite()
         },
     )
@@ -1575,7 +1577,7 @@ fn graphite_stick() -> Brush {
             flow: 0.7,
             shape: Shape { image: Some(shape::PASTEL), randomise: true, ..Shape::default() },
             grain: paper(grain::PAPER, 140.0, 0.8),
-            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.4 },
+            tilt: Tilt { angle: LEANING, size: 0.6, opacity: 0.0 },
             ..graphite()
         },
     )
@@ -1618,7 +1620,7 @@ fn ballpoint() -> Brush {
             pressure_size: 0.2,
             pressure_opacity: 0.6,
             grain: paper(grain::PAPER, 90.0, 0.15),
-            pen_taper: Taper { start: 0.02, end: 0.04, size: 0.3, opacity: 0.3 },
+            pen_taper: Taper { start: 0.02, end: 0.04, size: 0.3, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -1635,7 +1637,7 @@ fn studio_ink() -> Brush {
             max_size: 60.0,
             pressure_size: 0.9,
             pressure_curve: firm_curve(),
-            pen_taper: Taper { start: 0.2, end: 0.3, size: 1.0, opacity: 0.0 },
+            pen_taper: Taper { start: 0.2, end: 0.3, size: 1.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -1649,7 +1651,7 @@ fn gel_pen() -> Brush {
             hardness: 0.97,
             max_size: 12.0,
             pressure_size: 0.2,
-            pen_taper: Taper { start: 0.02, end: 0.03, size: 0.4, opacity: 0.0 },
+            pen_taper: Taper { start: 0.02, end: 0.03, size: 0.4, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..Brush::round_pen()
         },
     )
@@ -1747,7 +1749,7 @@ fn rigger() -> Brush {
             flow: 0.9,
             pressure_size: 0.9,
             grain: moving(grain::FIBRE, 80.0, 0.2),
-            pen_taper: Taper { start: 0.3, end: 0.5, size: 1.0, opacity: 0.0 },
+            pen_taper: Taper { start: 0.3, end: 0.5, size: 1.0, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..round_brush()
         },
     )
@@ -1848,7 +1850,7 @@ fn feather_airbrush() -> Brush {
         Brush {
             flow: 0.12,
             pressure_size: 0.6,
-            pen_taper: Taper { start: 0.2, end: 0.3, size: 0.9, opacity: 0.5 },
+            pen_taper: Taper { start: 0.2, end: 0.3, size: 0.9, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
             ..soft_airbrush()
         },
     )
@@ -2286,6 +2288,28 @@ fn pixel_line() -> Brush {
     named("Pixel Line", Brush { max_size: 4.0, streamline: 0.5, ..pixel() })
 }
 
+fn dot() -> Brush {
+    let mut b = named("Dot", pixel());
+    b.extra.insert("snap_to_grid".to_owned(), 1.0);
+    // pixel perfect mode, prevents diagonal gaps and artifacts
+    b.extra.insert("pixel_perfect".to_owned(), 1.0);
+    b
+}
+
+fn digital_pen() -> Brush {
+    named(
+        "Digital Pen",
+        Brush {
+            max_size: 100.0,
+            min_size: 1.0,
+            spacing: 0.05,
+            hardness: 1.0,
+            rendering: Rendering::Strongest,
+            ..Brush::round_pen()
+        },
+    )
+}
+
 // ---- Elements ----
 
 fn fire() -> Brush {
@@ -2427,7 +2451,7 @@ fn hair() -> Brush {
                 pressure_size: 0.5,
                 pressure_opacity: 0.4,
                 shape: along(shape::HAIR),
-                pen_taper: Taper { start: 0.2, end: 0.3, size: 0.6, opacity: 0.4 },
+                pen_taper: Taper { start: 0.2, end: 0.3, size: 0.6, size_start: 0.0, size_end: 0.0, opacity: 0.0 },
                 rendering: Rendering::Strongest,
                 ..Brush::round_pen()
             },

@@ -214,9 +214,6 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
                     Spacer(Modifier.height(24.dp))
                     Group {
                         SizeRow("DPI", if (field == Field.DPI && typed.isNotEmpty()) typed else "${dpi.roundToInt()}", "", field == Field.DPI) { commit(); field = Field.DPI }
-                        Line()
-                        val p = preset()
-                        SizeRow("Maximum Layers", "${vm.layersFor(p.width, p.height)}", "", false) {}
                     }
                 }
                 1 -> {
@@ -295,7 +292,7 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
         if (picking && section == 3) {
             Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { picking = false } })
             val pick = remember { HeldColor(background) { background = it } }
-            CompactColors(vm, pick, arrowX = 200.dp, modifier = Modifier.offset(x = maxWidth - 260.dp, y = 168.dp))
+            CompactColors(vm, pick, modifier = Modifier.offset(x = maxWidth - 260.dp, y = 168.dp))
         }
     }
 }

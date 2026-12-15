@@ -167,7 +167,10 @@ fn fs_stamp(i: StampOut) -> @location(0) vec4<f32> {
 fn stamp_paint(i: StampOut) -> vec4<f32> {
     let r = i.radius;
     var a = 0.0;
-    if (su.shape < 0) {
+    if (su.hardness > 1.5) {
+        let d = max(abs(i.q.x), abs(i.q.y)) * r;
+        a = step(d, r);
+    } else if (su.shape < 0) {
         let d = length(i.q) * r;
         // a one-pixel anti-aliased rim, and the brush's own falloff from hardness·r outwards
         let rim = clamp(r - d + 0.5, 0.0, 1.0);

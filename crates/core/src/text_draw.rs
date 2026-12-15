@@ -934,6 +934,13 @@ mod tests {
             x: 0.0,
             y: 0.0,
             width,
+            fill_enabled: false,
+            fill_weight_pt: 0.0,
+            stroke_enabled: false,
+            stroke_width_pt: 0.0,
+            stroke_r: 0.0,
+            stroke_g: 0.0,
+            stroke_b: 0.0,
         }
     }
 

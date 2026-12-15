@@ -11,8 +11,8 @@ const BARS: f32 = 64.0 + 45.0;
 const FIRST_SIZE: [f32; 2] = [350.0, 423.0];
 
 /// The least and the most the window is sized to by its handles (points, its bars included).
-const LEAST: [f32; 2] = [282.0, 230.0];
-const MOST: [f32; 2] = [650.0, 650.0];
+const LEAST: [f32; 2] = [180.0, 140.0];
+const MOST: [f32; 2] = [900.0, 900.0];
 
 /// The picture's size `size` (points, between the bars) as the window shows it in `room` (the
 /// screen, points; not a number: no screen yet): within its least and most, and no bigger than
@@ -68,6 +68,10 @@ pub struct ReferenceWindow {
     /// How the canvas and the image each sit in it: zoom, then how far moved.
     pub canvas_view: [f32; 3],
     pub image_view: [f32; 3],
+    #[serde(default)]
+    pub canvas_rotation: f32,
+    #[serde(default)]
+    pub image_rotation: f32,
     /// On a model, the canvas kind shows the model itself, turned on its own, not its texture.
     /// Kept as it came on an artwork that isn't a model, which shows the canvas.
     pub three_d: bool,
@@ -86,6 +90,8 @@ impl Default for ReferenceWindow {
             at: None,
             canvas_view: [1.0, 0.0, 0.0],
             image_view: [1.0, 0.0, 0.0],
+            canvas_rotation: 0.0,
+            image_rotation: 0.0,
             corner: 0,
             docked: false,
             three_d: false,
@@ -141,15 +147,15 @@ mod tests {
         let big = [f32::NAN; 2];
         // the first size, and one left at the old least or most
         assert_eq!(fitted_size(FIRST_SIZE, big), [350.0, 423.0]);
-        assert_eq!(fitted_size([150.0, 150.0], big), [282.0, 150.0]);
-        assert_eq!(fitted_size([300.0, 100.0], big), [300.0, 230.0 - BARS]);
-        assert_eq!(fitted_size([700.0, 700.0], big), [650.0, 650.0 - BARS]);
+        assert_eq!(fitted_size([150.0, 150.0], big), [180.0, 150.0]);
+        assert_eq!(fitted_size([300.0, 100.0], big), [300.0, 140.0 - BARS]);
+        assert_eq!(fitted_size([1000.0, 1000.0], big), [900.0, 900.0 - BARS]);
         // a split screen's half: no bigger than it; a screen smaller than the least: the least
         assert_eq!(fitted_size([600.0, 500.0], [530.0, 400.0]), [530.0, 400.0 - BARS]);
-        assert_eq!(fitted_size([350.0, 423.0], [200.0, 180.0]), [282.0, 230.0 - BARS]);
+        assert_eq!(fitted_size([350.0, 423.0], [200.0, 180.0]), [180.0, 140.0 - BARS]);
         assert_eq!(fitted_size([f32::NAN, 9.0], big), FIRST_SIZE);
         assert_eq!(fitted_size([300.0, 300.0], [f32::INFINITY, -f32::INFINITY]), [300.0, 300.0]);
-        assert_eq!(fitted_size([300.0, 300.0], [-5.0, 0.0]), [282.0, 230.0 - BARS]);
+        assert_eq!(fitted_size([300.0, 300.0], [-5.0, 0.0]), [180.0, 140.0 - BARS]);
     }
 
     #[test]

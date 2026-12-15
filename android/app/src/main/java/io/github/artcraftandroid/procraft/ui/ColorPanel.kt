@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.core.graphics.createBitmap
+
 import android.graphics.BlurMaskFilter
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -200,7 +202,7 @@ class HeldColor(rgb: Int, greyHue: Float = 0.5f, private val onChange: (Int) -> 
  * the pickers to fit.
  */
 @Composable
-fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modifier = Modifier, background: Boolean = false) {
+fun ColorPanel(vm: CanvasViewModel, screenHeight: Dp, modifier: Modifier = Modifier, background: Boolean = false) {
     val short = screenHeight < ShortScreen
     // short, the disc reaches up into the header's last 7
     val headerHeight = if (short && vm.colorMode == ColorMode.DISC) 57.dp else 64.dp
@@ -215,7 +217,7 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
     val undocking = !background && vm.colorsUndocking
     val look = LocalPanelLook.current
     ProvidePanelLook(if (undocking) PanelLook(0f, look.scale, look.pivot) else look) {
-    Popover(PanelWidth, arrowX, (if (background) modifier else modifier.onGloballyPositioned { vm.dropAvoid = it.boundsInRoot() }).heightIn(max = screenHeight - Pc.BarHeight - 25.dp).alpha(if (undocking) 0f else 1f)) {
+    Popover(PanelWidth, (if (background) modifier else modifier.onGloballyPositioned { vm.dropAvoid = it.boundsInRoot() }).heightIn(max = screenHeight - Pc.BarHeight - 25.dp).alpha(if (undocking) 0f else 1f)) {
         Box {
             if (background) {
                 PanelHeader("Background", start = 20.dp, end = 12.dp, height = headerHeight, chevron = false) {
@@ -265,6 +267,8 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
     }
     }
 }
+
+
 
 /** How far the grabber is dragged before the panel floats. */
 private val UndockDrag = 30.dp
@@ -321,12 +325,10 @@ fun FloatingColors(vm: CanvasViewModel, maxWidth: Dp, maxHeight: Dp) {
     val y = with(density) { at.y.toDp() }.coerceIn(0.dp, (maxHeight - height).coerceAtLeast(0.dp))
     Popover(
         FloatingWidth,
-        0.dp,
         Modifier.offset(x, y).height(height).pointerInput(Unit) {
             // the canvas under it takes no touch
             awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
         },
-        side = ArrowSide.NONE,
     ) {
         Box(Modifier.fillMaxWidth().height(height - 52.dp)) {
             Box(Modifier.align(Alignment.TopCenter).padding(top = 5.5.dp).size(40.dp, 4.dp).clip(CircleShape).background(Pc.Grabber))
@@ -453,9 +455,9 @@ private val CompactHexField = Color(0xFF343434)
  * per mode and the mode tabs as icons, 260 wide; no swatches, history or palette.
  */
 @Composable
-fun CompactColors(vm: CanvasViewModel, c: ColorPick, arrowX: Dp, modifier: Modifier = Modifier, side: ArrowSide = ArrowSide.TOP) {
+fun CompactColors(vm: CanvasViewModel, c: ColorPick, modifier: Modifier = Modifier) {
     var mode by remember { mutableStateOf(ColorMode.DISC) }
-    Popover(CompactWidth, arrowX, modifier, fill = CompactFill, side = side) {
+    Popover(CompactWidth, modifier, fill = CompactFill) {
         // a 16.5 cap, as measured over a gradient stop
         Text("Colors", color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 18.dp, top = 9.dp, bottom = 5.dp))
         CompactBody(vm, c, mode)
@@ -547,7 +549,7 @@ private fun discToSquare(u: Float, v: Float): Offset =
  */
 private class PickerPicture(side: Int) {
     val bitmap: android.graphics.Bitmap =
-        CanvasSpace.tag(android.graphics.Bitmap.createBitmap(side, side, android.graphics.Bitmap.Config.ARGB_8888))
+        CanvasSpace.tag(createBitmap(side, side))
     val image: ImageBitmap = bitmap.asImageBitmap()
     var version by mutableIntStateOf(0)
 
@@ -734,7 +736,7 @@ private fun HarmonyKindButton(vm: CanvasViewModel, start: Dp = 20.dp, top: Dp = 
         MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f, 0f)) { look ->
             // the menu opens to the left of the panel, its top level with the wheel
             PcPopup(textScale = MATCHED_POPUP_TEXT, offset = with(LocalDensity.current) { IntOffset(menuX.roundToPx(), 36.dp.roundToPx()) }, properties = PopupProperties(focusable = true), onDismissRequest = { open = false }) {
-                Column(look.width(195.dp).clip(RoundedCornerShape(24.dp)).background(Pc.MenuFill).padding(vertical = 9.dp)) {
+                Column(look.width(195.dp).clip(RoundedCornerShape(24.dp)).background(Pc.GlassMenuOverPanel).padding(vertical = 9.dp)) {
                     for (kind in HarmonyKind.entries) {
                         Row(
                             Modifier.fillMaxWidth().height(38.dp).clickable {

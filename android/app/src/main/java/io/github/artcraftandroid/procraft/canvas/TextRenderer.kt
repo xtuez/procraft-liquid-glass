@@ -3,6 +3,7 @@ package io.github.artcraftandroid.procraft.canvas
 import android.content.res.AssetManager
 import android.graphics.RectF
 import android.graphics.Typeface
+import kotlin.math.roundToInt
 import io.github.artcraftandroid.procraft.core.TextInfo
 import io.github.artcraftandroid.procraft.core.TextPicture
 import java.io.File
@@ -105,35 +106,370 @@ object TextRenderer {
         return Typeface.create(base, s.weight, s.italic)
     }
 
+    private var cachedKey: Any? = null
+    private var cachedBitmap: android.graphics.Bitmap? = null
+    private var lastDirtyRect: android.graphics.Rect? = null
+
+    fun resetCache() {
+        cachedKey = null
+        cachedBitmap = null
+        lastDirtyRect = null
+    }
+
+    private fun buildStaticLayout(info: TextInfo): Triple<android.text.StaticLayout, android.text.TextPaint, Int> {
+        val paint = android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = typeface(info.font, info.style)
+            textSize = info.size.coerceAtLeast(1f)
+            letterSpacing = info.tracking + info.kerning
+            isUnderlineText = info.underline
+            fontFeatureSettings = if (info.font == "sans-serif-smallcaps") "smcp" else null
+        }
+        val displayText = if (info.allCaps) info.text.uppercase() else info.text
+        
+        val layoutWidth = if (info.width > 0f) {
+            info.width.roundToInt().coerceAtLeast(1)
+        } else {
+            kotlin.math.ceil(android.text.StaticLayout.getDesiredWidth(displayText, paint)).toInt().coerceAtLeast(1)
+        }
+
+        val layout = if (android.os.Build.VERSION.SDK_INT >= 23) {
+            android.text.StaticLayout.Builder.obtain(displayText, 0, displayText.length, paint, layoutWidth)
+                .setAlignment(when (info.align) {
+                    io.github.artcraftandroid.procraft.core.TextAlignment.CENTER -> android.text.Layout.Alignment.ALIGN_CENTER
+                    io.github.artcraftandroid.procraft.core.TextAlignment.RIGHT -> android.text.Layout.Alignment.ALIGN_OPPOSITE
+                    else -> android.text.Layout.Alignment.ALIGN_NORMAL
+                })
+                .setIncludePad(true)
+                .setLineSpacing(info.leading * info.size.coerceAtLeast(1f), 1f)
+                .build()
+        } else {
+            @Suppress("DEPRECATION")
+            android.text.StaticLayout(displayText, paint, layoutWidth, when (info.align) {
+                io.github.artcraftandroid.procraft.core.TextAlignment.CENTER -> android.text.Layout.Alignment.ALIGN_CENTER
+                io.github.artcraftandroid.procraft.core.TextAlignment.RIGHT -> android.text.Layout.Alignment.ALIGN_OPPOSITE
+                else -> android.text.Layout.Alignment.ALIGN_NORMAL
+            }, 1f, info.leading * info.size.coerceAtLeast(1f), true)
+        }
+        
+        val fm = paint.fontMetrics
+        val descenderPad = kotlin.math.ceil(maxOf(fm.bottom - fm.descent, info.size * 0.18f)).toInt()
+        
+        return Triple(layout, paint, descenderPad)
+    }
+
     /** The text's box on the canvas, pixels. */
-    fun bounds(t: TextInfo): RectF {
+    fun bounds(info: TextInfo): RectF {
         fonts()
-        val b = io.github.artcraftandroid.procraft.core.textBox(t)
-        return RectF(b[0], b[1], b[0] + b[2], b[1] + b[3])
+        val (layout, paint, descenderPad) = buildStaticLayout(info)
+        val dpi = android.content.res.Resources.getSystem().displayMetrics.density * 160f
+        val pxPerPt = maxOf(dpi, 72f) / 72f
+        val extraPadPx = kotlin.math.ceil(
+            maxOf(info.fillWeightPt, 0f) * pxPerPt +
+            (if (info.strokeEnabled) info.strokeWidthPt * pxPerPt else 0f) + 6f
+        )
+        val topOffset = info.y - info.baseline * info.size
+        val w = layout.width.toFloat()
+        val h = layout.height.toFloat() + descenderPad
+        return RectF(
+            info.x - extraPadPx,
+            topOffset - extraPadPx,
+            info.x + w + extraPadPx,
+            topOffset + h + extraPadPx,
+        )
     }
 
     /** The text [s] is editing drawn into its layer (only where it was and now reaches); here, slow. */
-    fun drawInto(s: io.github.artcraftandroid.procraft.core.CanvasSession): Boolean {
+    fun drawInto(s: io.github.artcraftandroid.procraft.core.CanvasSession, canvasWidth: Int, canvasHeight: Int): Boolean {
         fonts()
-        return s.drawTextIntoLayer()
+        val id = s.editingText() ?: return false
+        val info = s.layerText(id) ?: return false
+
+        val dpi = android.content.res.Resources.getSystem().displayMetrics.density * 160f
+        val pxPerPt = maxOf(dpi, 72f) / 72f
+        val extraPadPx = kotlin.math.ceil(maxOf(info.fillWeightPt, 0f) * pxPerPt + (if (info.strokeEnabled) info.strokeWidthPt * pxPerPt else 0f) + 6f).toInt()
+
+        val key = listOf(info.text, info.font, info.style, info.size, info.kerning, info.tracking, info.leading, info.baseline, info.opacity, info.align, info.underline, info.outline, info.vertical, info.allCaps, info.r, info.g, info.b, info.width, info.fillEnabled, info.fillWeightPt, info.strokeEnabled, info.strokeWidthPt, info.strokeR, info.strokeG, info.strokeB)
+
+        val b = bounds(info)
+        val boxX = b.left.toInt()
+        val boxY = b.top.toInt()
+        val boxW = b.width().toInt().coerceAtLeast(1)
+        val boxH = b.height().toInt().coerceAtLeast(1)
+
+        if (key != cachedKey || cachedBitmap == null) {
+            val maskBitmap = android.graphics.Bitmap.createBitmap(boxW, boxH, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(maskBitmap)
+
+            val (layout, _, _) = buildStaticLayout(info)
+            canvas.translate(extraPadPx.toFloat(), extraPadPx.toFloat())
+            layout.draw(canvas)
+
+            cachedBitmap = applyFillAndStrokeEffect(maskBitmap, info, dpi)
+            cachedKey = key
+        }
+
+        val bitmapToDraw = cachedBitmap!!
+
+        val newRect = android.graphics.Rect(boxX, boxY, boxX + boxW, boxY + boxH)
+        val dirtyRect = if (lastDirtyRect != null) {
+            android.graphics.Rect(lastDirtyRect).apply { union(newRect) }
+        } else {
+            newRect
+        }
+
+        dirtyRect.intersect(0, 0, canvasWidth, canvasHeight)
+        if (dirtyRect.isEmpty) {
+            lastDirtyRect = newRect
+            return true
+        }
+
+        val copyW = dirtyRect.width()
+        val copyH = dirtyRect.height()
+        val bmpW = bitmapToDraw.width
+        val bmpH = bitmapToDraw.height
+        val bmpPixels = IntArray(bmpW * bmpH)
+        bitmapToDraw.getPixels(bmpPixels, 0, bmpW, 0, 0, bmpW, bmpH)
+
+        val fullRgba = ByteArray(copyW * copyH * 4)
+        for (y in 0 until copyH) {
+            val dstY = dirtyRect.top + y
+            val srcY = dstY - boxY
+            for (x in 0 until copyW) {
+                val dstX = dirtyRect.left + x
+                val srcX = dstX - boxX
+
+                val px = if (srcX in 0 until bmpW && srcY in 0 until bmpH) {
+                    bmpPixels[srcY * bmpW + srcX]
+                } else {
+                    0
+                }
+                val a = (px ushr 24) and 0xFF
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val bColor = px and 0xFF
+
+                val idx = (y * copyW + x) * 4
+                fullRgba[idx] = r.toByte()
+                fullRgba[idx + 1] = g.toByte()
+                fullRgba[idx + 2] = bColor.toByte()
+                fullRgba[idx + 3] = a.toByte()
+            }
+        }
+
+        val result = s.putTextRegion(dirtyRect.left, dirtyRect.top, copyW.toUInt(), copyH.toUInt(), fullRgba)
+        lastDirtyRect = newRect
+        return result
+    }
+
+    private fun applyFillAndStrokeEffect(
+        glyphMaskBitmap: android.graphics.Bitmap,
+        info: TextInfo,
+        dpi: Float,
+    ): android.graphics.Bitmap {
+        val w = glyphMaskBitmap.width
+        val h = glyphMaskBitmap.height
+        val outBitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val count = w * h
+        if (count == 0) return outBitmap
+
+        val pxPerPt = dpi.coerceAtLeast(72f) / 72f
+        val fillWeightPx = info.fillWeightPt.coerceIn(-12f, 24f) * pxPerPt
+        val strokeWidthPx = if (info.strokeEnabled) info.strokeWidthPt.coerceIn(0.5f, 64f) * pxPerPt else 0f
+
+        val rawPixels = IntArray(count)
+        glyphMaskBitmap.getPixels(rawPixels, 0, w, 0, 0, w, h)
+
+        val alpha = FloatArray(count) { i -> ((rawPixels[i] ushr 24) and 0xFF) / 255f }
+
+        if (!info.strokeEnabled && kotlin.math.abs(fillWeightPx) < 0.05f) {
+            if (!info.fillEnabled) return outBitmap
+            val aMult = info.opacity.coerceIn(0f, 1f)
+            val fr = info.r.coerceIn(0f, 1f)
+            val fg = info.g.coerceIn(0f, 1f)
+            val fb = info.b.coerceIn(0f, 1f)
+            for (i in 0 until count) {
+                val fa = alpha[i] * aMult
+                if (fa > 1e-4f) {
+                    val pa = (fa * 255f).roundToInt().coerceIn(0, 255)
+                    val pr = (fr * fa * 255f).roundToInt().coerceIn(0, 255)
+                    val pg = (fg * fa * 255f).roundToInt().coerceIn(0, 255)
+                    val pb = (fb * fa * 255f).roundToInt().coerceIn(0, 255)
+                    rawPixels[i] = (pa shl 24) or (pr shl 16) or (pg shl 8) or pb
+                } else {
+                    rawPixels[i] = 0
+                }
+            }
+            outBitmap.setPixels(rawPixels, 0, w, 0, 0, w, h)
+            return outBitmap
+        }
+
+        val distOutside = computeEuclideanDistance(alpha, w, h, inside = false)
+        val distInside = if (fillWeightPx < -0.05f) {
+            computeEuclideanDistance(alpha, w, h, inside = true)
+        } else {
+            null
+        }
+
+        val opacity = info.opacity.coerceIn(0f, 1f)
+        val fr = info.r.coerceIn(0f, 1f)
+        val fg = info.g.coerceIn(0f, 1f)
+        val fb = info.b.coerceIn(0f, 1f)
+
+        val sr = info.strokeR.coerceIn(0f, 1f)
+        val sg = info.strokeG.coerceIn(0f, 1f)
+        val sb = info.strokeB.coerceIn(0f, 1f)
+
+        val fillEdgeOffset = fillWeightPx
+
+        for (i in 0 until count) {
+            val baseFillCov = when {
+                fillWeightPx > 0.05f -> (fillWeightPx + 0.5f - distOutside[i]).coerceIn(0f, 1f)
+                fillWeightPx < -0.05f -> {
+                    val dIn = distInside!![i]
+                    (dIn - (-fillWeightPx) + 0.5f).coerceIn(0f, 1f)
+                }
+                else -> alpha[i]
+            }
+
+            val fillA = if (info.fillEnabled) baseFillCov * opacity else 0f
+
+            val strokeA = if (info.strokeEnabled && strokeWidthPx > 0f) {
+                val outerBoundary = (fillEdgeOffset + strokeWidthPx + 0.5f - distOutside[i]).coerceIn(0f, 1f)
+                val ringCov = (outerBoundary * (1f - baseFillCov)).coerceIn(0f, 1f)
+                ringCov * opacity
+            } else {
+                0f
+            }
+
+            val outA = fillA + strokeA * (1f - fillA)
+            if (outA > 1e-4f) {
+                val outR = fr * fillA + sr * strokeA * (1f - fillA)
+                val outG = fg * fillA + sg * strokeA * (1f - fillA)
+                val outB = fb * fillA + sb * strokeA * (1f - fillA)
+
+                val pa = (outA.coerceIn(0f, 1f) * 255f).roundToInt()
+                val pr = (outR.coerceIn(0f, 1f) * 255f).roundToInt()
+                val pg = (outG.coerceIn(0f, 1f) * 255f).roundToInt()
+                val pb = (outB.coerceIn(0f, 1f) * 255f).roundToInt()
+                rawPixels[i] = (pa shl 24) or (pr shl 16) or (pg shl 8) or pb
+            } else {
+                rawPixels[i] = 0
+            }
+        }
+
+        outBitmap.setPixels(rawPixels, 0, w, 0, 0, w, h)
+        return outBitmap
+    }
+
+    private fun computeEuclideanDistance(alpha: FloatArray, width: Int, height: Int, inside: Boolean): FloatArray {
+        val inf = 1e6f
+        val grid = FloatArray(width * height) { i ->
+            val a = if (inside) 1f - alpha[i] else alpha[i]
+            when {
+                a >= 0.5f -> 0f
+                a > 0.01f -> {
+                    val sub = 0.5f - a
+                    sub * sub
+                }
+                else -> inf
+            }
+        }
+
+        val maxDim = maxOf(width, height)
+        val f = FloatArray(maxDim)
+        val d = FloatArray(maxDim)
+        val v = IntArray(maxDim)
+        val z = FloatArray(maxDim + 1)
+
+        for (x in 0 until width) {
+            for (y in 0 until height) f[y] = grid[y * width + x]
+            edt1d(f, d, v, z, height)
+            for (y in 0 until height) grid[y * width + x] = d[y]
+        }
+
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) f[x] = grid[row + x]
+            edt1d(f, d, v, z, width)
+            for (x in 0 until width) grid[row + x] = kotlin.math.sqrt(d[x].coerceAtLeast(0f))
+        }
+
+        return grid
+    }
+
+    private fun edt1d(f: FloatArray, d: FloatArray, v: IntArray, z: FloatArray, n: Int) {
+        if (n == 0) return
+        var k = 0
+        v[0] = 0
+        z[0] = Float.NEGATIVE_INFINITY
+        z[1] = Float.POSITIVE_INFINITY
+
+        for (q in 1 until n) {
+            val fq = f[q]
+            val q2 = (q * q).toFloat()
+            var s = ((fq + q2) - (f[v[k]] + (v[k] * v[k]).toFloat())) / (2f * (q - v[k]).toFloat())
+            while (k > 0 && s <= z[k]) {
+                k--
+                s = ((fq + q2) - (f[v[k]] + (v[k] * v[k]).toFloat())) / (2f * (q - v[k]).toFloat())
+            }
+            k++
+            v[k] = q
+            z[k] = s
+            z[k + 1] = Float.POSITIVE_INFINITY
+        }
+
+        k = 0
+        for (q in 0 until n) {
+            while (z[k + 1] < q.toFloat()) k++
+            val dx = q.toFloat() - v[k].toFloat()
+            d[q] = (dx * dx + f[v[k]]).coerceAtLeast(0f)
+        }
     }
 
     /**
      * Where the caret before [index] (a place in the text as Android counts it, in UTF-16 units)
      * stands on the canvas: x, its top and bottom; null for vertical text.
      */
-    fun caret(t: TextInfo, index: Int): FloatArray? {
+    fun caret(info: TextInfo, index: Int): FloatArray? {
         fonts()
-        val at = io.github.artcraftandroid.procraft.core.textIndexFromUtf16(t.text, index.coerceAtLeast(0).toUInt())
-        return io.github.artcraftandroid.procraft.core.textCaret(t, at).toFloatArray().takeIf { it.size == 3 }
+        if (info.vertical) return null
+        val (layout, _, _) = buildStaticLayout(info)
+        val safeIdx = index.coerceIn(0, layout.text.length)
+        val line = layout.getLineForOffset(safeIdx)
+        val x = info.x + layout.getPrimaryHorizontal(safeIdx)
+        val topOffset = info.y - info.baseline * info.size
+        val top = topOffset + layout.getLineTop(line).toFloat()
+        val bottom = topOffset + layout.getLineBottom(line).toFloat()
+        return floatArrayOf(x, top, bottom)
     }
 
-    /** The letters from [start] to [end] (UTF-16 places) ringed in [ring] (ARGB), as a picture of the canvas. */
-    fun chosen(t: TextInfo, start: Int, end: Int, ring: Int): TextPicture? {
+    fun selectionRects(info: TextInfo, start: Int, end: Int): List<RectF> {
         fonts()
-        val from = io.github.artcraftandroid.procraft.core.textIndexFromUtf16(t.text, start.coerceAtLeast(0).toUInt())
-        val to = io.github.artcraftandroid.procraft.core.textIndexFromUtf16(t.text, end.coerceAtLeast(0).toUInt())
-        return io.github.artcraftandroid.procraft.core.drawChosenText(t, from, to, ring.toUInt())
+        if (info.vertical || start == end) return emptyList()
+        val (layout, _, _) = buildStaticLayout(info)
+        val len = layout.text.length
+        val s = minOf(start, end).coerceIn(0, len)
+        val e = maxOf(start, end).coerceIn(0, len)
+        if (s == e) return emptyList()
+        val topOffset = info.y - info.baseline * info.size
+        val firstLine = layout.getLineForOffset(s)
+        val lastLine = layout.getLineForOffset(e)
+        val rects = mutableListOf<RectF>()
+        for (line in firstLine..lastLine) {
+            val lineStart = layout.getLineStart(line)
+            val lineEnd = layout.getLineEnd(line)
+            val segStart = maxOf(s, lineStart)
+            val segEnd = minOf(e, lineEnd)
+            if (segStart >= segEnd && firstLine != lastLine) continue
+            val x1 = info.x + layout.getPrimaryHorizontal(segStart)
+            val x2 = info.x + layout.getPrimaryHorizontal(segEnd)
+            val left = minOf(x1, x2)
+            val right = maxOf(x1, x2).coerceAtLeast(left + 2f)
+            val top = topOffset + layout.getLineTop(line).toFloat()
+            val bottom = topOffset + layout.getLineBottom(line).toFloat()
+            rects.add(RectF(left, top, right, bottom))
+        }
+        return rects
     }
 
     const val INTER = "inter"

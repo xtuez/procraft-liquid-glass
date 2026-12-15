@@ -103,7 +103,7 @@ fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val layout = toolbarLayout(screenWidth, 8, SelectionButtonRoomy, SelectionButtonWidth)
     val centre = toolbarButtonCentre(screenWidth, layout, if (popup == SelectionPopup.FEATHER) 4 else 5, 8)
     val left = (centre - width / 2).coerceIn(0.dp, screenWidth - width)
-    MenuPopover(centre - left, left, toolbarButtonsTop(screenHeight), width) {
+    MenuPopover(left, toolbarButtonsTop(screenHeight), width) {
         when (popup) {
             SelectionPopup.FEATHER -> {
                 MenuTitle("Feather")

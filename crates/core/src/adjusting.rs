@@ -59,6 +59,16 @@ pub struct AdjustShown {
     pub preview: bool,
     /// Hue, saturation and brightness, each 0..1 (0.5 none).
     pub hsb: Vec<f32>,
+    /// Brightness and Contrast, each 0..1 (0.5 none).
+    pub brightness_contrast: Vec<f32>,
+    pub black_and_white: Vec<f32>,
+    pub color_offset: Vec<f32>,
+    pub exposure: Vec<f32>,
+    pub unsharp_mask: Vec<f32>,
+    pub fast_lens_blur: Vec<f32>,
+    pub camera_lens_blur: Vec<f32>,
+    pub tritone: Vec<f32>,
+    pub vibrance: f32,
     /// Colour balance: the tone shown (0 shadows, 1 midtones, 2 highlights) and its nine sliders,
     /// red, green and blue for each tone (0..1, 0.5 none).
     pub balance_tone: u32,
@@ -89,6 +99,10 @@ pub struct AdjustShown {
     pub liquify: Vec<f32>,
     pub liquify_amount: f32,
     pub liquified: bool,
+    pub drop_shadow: Vec<f32>,
+    pub long_shadow: Vec<f32>,
+    pub threshold: Vec<f32>,
+    pub repeater: Vec<f32>,
     /// Cloning: where the source is in the window (x, y; none when not cloning or off the view).
     pub clone_puck: Option<Vec<f32>>,
     /// Perspective blur: all round or towards its arrow, and (on the layer, not painted on) its
@@ -107,6 +121,15 @@ pub(crate) struct Adjusting {
     pencil: bool,
     preview: bool,
     hsb: [f32; 3],
+    brightness_contrast: [f32; 2],
+    black_and_white: [f32; 6],
+    color_offset: [f32; 3],
+    exposure: [f32; 3],
+    unsharp_mask: [f32; 3],
+    fast_lens_blur: [f32; 7],
+    camera_lens_blur: [f32; 4],
+    tritone: [f32; 9],
+    vibrance: f32,
     balance_tone: usize,
     balance: [f32; 9],
     curve_channel: usize,
@@ -132,6 +155,10 @@ pub(crate) struct Adjusting {
     liquify_distortions: [f32; LIQUIFY_KINDS],
     liquify_amount: f32,
     liquified: bool,
+    drop_shadow: [f32; 8],
+    long_shadow: [f32; 7],
+    threshold: [f32; 8],
+    repeater: [f32; 6],
     /// Changed since it opened (a slider, a choice, a liquify stroke): undo takes that back.
     touched: bool,
     /// Cloning: the source (canvas pixels), how far it is from the brush once a stroke fixed that,
@@ -170,6 +197,15 @@ impl Default for Adjusting {
             pencil: false,
             preview: false,
             hsb: [0.5; 3],
+            brightness_contrast: [0.5; 2],
+            black_and_white: [0.5; 6],
+            color_offset: [0.5; 3],
+            exposure: [0.5; 3],
+            unsharp_mask: [0.5; 3],
+            fast_lens_blur: [0.5; 7],
+            camera_lens_blur: [0.5; 4],
+            tritone: [0.5; 9],
+            vibrance: 0.5,
             balance_tone: 1,
             balance: [0.5; 9],
             curve_channel: 0,
@@ -193,6 +229,10 @@ impl Default for Adjusting {
             liquify_distortions: [0.0; LIQUIFY_KINDS],
             liquify_amount: 1.0,
             liquified: false,
+            drop_shadow: [0.375, 0.08, 0.16, 0.75, 0.0, 0.0, 0.0, 0.0],
+            long_shadow: [0.375, 0.18, 0.85, 0.0, 0.0, 0.0, 0.0],
+            threshold: [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            repeater: [3.0, 40.0, 0.0, 0.0, 0.0, 0.0],
             touched: false,
             puck: None,
             puck_offset: None,
@@ -292,9 +332,25 @@ impl Adjusting {
     fn changed(&self) -> bool {
         match self.open {
             Some(Adjustment::Hsb) => self.hsb.iter().any(|&v| v != 0.5),
+            Some(Adjustment::BrightnessContrast) => self.brightness_contrast.iter().any(|&v| v != 0.5),
+            Some(Adjustment::BlackAndWhite) => self.black_and_white.iter().any(|&v| v != 0.5),
+            Some(Adjustment::ColorOffset) => self.color_offset.iter().any(|&v| v != 0.5),
+            Some(Adjustment::Exposure) => self.exposure.iter().any(|&v| v != 0.5),
+            Some(Adjustment::UnsharpMask) => self.unsharp_mask.iter().any(|&v| v != 0.5),
+            Some(Adjustment::FastLensBlur) => self.fast_lens_blur.iter().any(|&v| v != 0.5),
+            Some(Adjustment::CameraLensBlur) => self.camera_lens_blur.iter().any(|&v| v != 0.5),
+            Some(Adjustment::Tritone) => self.tritone.iter().any(|&v| v != 0.5),
+            Some(Adjustment::Vibrance) => self.vibrance != 0.5,
             Some(Adjustment::ColorBalance) => self.balance.iter().any(|&v| v != 0.5),
             Some(Adjustment::Curves) => self.curves.iter().any(|c| *c != straight()),
-            Some(Adjustment::GradientMap | Adjustment::Plugin) => true,
+            Some(
+                Adjustment::GradientMap
+                | Adjustment::Plugin
+                | Adjustment::DropShadow
+                | Adjustment::LongShadow
+                | Adjustment::Repeater
+                | Adjustment::Threshold,
+            ) => true,
             Some(Adjustment::PerspectiveBlur) => self.amount > 0.0 || !self.perspective_before.is_empty(),
             _ => self.amount > 0.0,
         }
@@ -307,6 +363,15 @@ impl Adjusting {
             pencil: self.pencil,
             preview: self.preview,
             hsb: self.hsb.to_vec(),
+            brightness_contrast: self.brightness_contrast.to_vec(),
+            black_and_white: self.black_and_white.to_vec(),
+            color_offset: self.color_offset.to_vec(),
+            exposure: self.exposure.to_vec(),
+            unsharp_mask: self.unsharp_mask.to_vec(),
+            fast_lens_blur: self.fast_lens_blur.to_vec(),
+            camera_lens_blur: self.camera_lens_blur.to_vec(),
+            tritone: self.tritone.to_vec(),
+            vibrance: self.vibrance,
             balance_tone: self.balance_tone as u32,
             balance: self.balance.to_vec(),
             curve_channel: self.curve_channel as u32,
@@ -326,6 +391,10 @@ impl Adjusting {
             liquify: self.liquify.to_vec(),
             liquify_amount: self.liquify_amount,
             liquified: self.liquified,
+            drop_shadow: self.drop_shadow.to_vec(),
+            long_shadow: self.long_shadow.to_vec(),
+            threshold: self.threshold.to_vec(),
+            repeater: self.repeater.to_vec(),
             clone_puck: self.puck.zip(view).map(|(p, v)| {
                 let at = v.to_screen().apply(p);
                 vec![at.x, at.y]
@@ -354,6 +423,15 @@ enum Redraw {
     None,
     Swipe(SwipeAdjustment, f32),
     Hsb([f32; 3]),
+    BrightnessContrast([f32; 2]),
+    BlackAndWhite([f32; 6]),
+    ColorOffset([f32; 3]),
+    Exposure([f32; 3]),
+    UnsharpMask([f32; 3]),
+    FastLensBlur([f32; 7]),
+    CameraLensBlur([f32; 4]),
+    Tritone([f32; 9]),
+    Vibrance(f32),
     Balance([f32; 9]),
     Curves([Vec<f32>; 4]),
     Gradient(Vec<f32>, f32),
@@ -363,6 +441,10 @@ enum Redraw {
     Chroma(ChromaticKind, f32, (f32, f32), [f32; 2]),
     Glitch(GlitchKind, f32, Vec<f32>),
     Perspective(PerspectiveKind, f32, Option<[f32; 2]>, f32),
+    DropShadow([f32; 8]),
+    LongShadow([f32; 7]),
+    Repeater([f32; 6]),
+    Threshold([f32; 8]),
 }
 
 impl Adjusting {
@@ -371,6 +453,7 @@ impl Adjusting {
         let a = self.amount;
         match self.open {
             Some(Adjustment::GaussianBlur) => Redraw::Swipe(SwipeAdjustment::GaussianBlur, a),
+
             Some(Adjustment::Sharpen) => Redraw::Swipe(SwipeAdjustment::Sharpen, a),
             Some(Adjustment::PerspectiveBlur) => Redraw::Perspective(
                 self.perspective_kind,
@@ -379,6 +462,15 @@ impl Adjusting {
                 self.perspective.arrow,
             ),
             Some(Adjustment::Hsb) => Redraw::Hsb(self.hsb),
+            Some(Adjustment::BrightnessContrast) => Redraw::BrightnessContrast(self.brightness_contrast),
+            Some(Adjustment::BlackAndWhite) => Redraw::BlackAndWhite(self.black_and_white),
+            Some(Adjustment::ColorOffset) => Redraw::ColorOffset(self.color_offset),
+            Some(Adjustment::Exposure) => Redraw::Exposure(self.exposure),
+            Some(Adjustment::UnsharpMask) => Redraw::UnsharpMask(self.unsharp_mask),
+            Some(Adjustment::FastLensBlur) => Redraw::FastLensBlur(self.fast_lens_blur),
+            Some(Adjustment::CameraLensBlur) => Redraw::CameraLensBlur(self.camera_lens_blur),
+            Some(Adjustment::Tritone) => Redraw::Tritone(self.tritone),
+            Some(Adjustment::Vibrance) => Redraw::Vibrance(self.vibrance),
             Some(Adjustment::ColorBalance) => Redraw::Balance(self.balance),
             Some(Adjustment::Curves) => {
                 Redraw::Curves(self.curves.clone().map(|c| c.iter().flat_map(|&(x, y)| [x, y]).collect()))
@@ -405,6 +497,11 @@ impl Adjusting {
                 a,
                 self.glitch.get(self.glitch_kind as usize).cloned().unwrap_or_default(),
             ),
+            Some(Adjustment::DeepGlow) => Redraw::Swipe(SwipeAdjustment::DeepGlow, a),
+            Some(Adjustment::DropShadow) => Redraw::DropShadow(self.drop_shadow),
+            Some(Adjustment::LongShadow) => Redraw::LongShadow(self.long_shadow),
+            Some(Adjustment::Repeater) => Redraw::Repeater(self.repeater),
+            Some(Adjustment::Threshold) => Redraw::Threshold(self.threshold),
             _ => Redraw::None,
         }
     }
@@ -476,6 +573,17 @@ impl CanvasSession {
             Redraw::None => {}
             Redraw::Swipe(kind, amount) => self.adjust_swipe(kind, amount),
             Redraw::Hsb([h, s, b]) => self.adjust_hsb(h, s, b),
+            Redraw::BrightnessContrast([brightness, contrast]) => self.adjust_brightness_contrast(brightness, contrast),
+            Redraw::BlackAndWhite(v) => self.adjust_black_and_white(v[0], v[1], v[2], v[3], v[4], v[5]),
+            Redraw::ColorOffset([r, g, b]) => self.adjust_color_offset(r, g, b),
+            Redraw::Exposure([e, o, g]) => self.adjust_exposure(e, o, g),
+            Redraw::UnsharpMask(v) => self.adjust_unsharp_mask(v[0], v[1], v[2]),
+            Redraw::FastLensBlur(v) => self.adjust_fast_lens_blur(v[0], v[1], v[2], v[3], v[4], v[5], v[6]),
+            Redraw::CameraLensBlur(v) => self.adjust_camera_lens_blur(v[0], v[1], v[2], v[3]),
+            Redraw::Tritone(v) => {
+                self.adjust_tritone(vec![v[0], v[1], v[2]], vec![v[3], v[4], v[5]], vec![v[6], v[7], v[8]])
+            }
+            Redraw::Vibrance(v) => self.adjust_vibrance(v),
             Redraw::Balance(v) => {
                 let v: Vec<f32> = v.iter().map(|x| (x - 0.5) * 2.0).collect();
                 let tone = |k: usize| v.get(k * 3..k * 3 + 3).map(<[f32]>::to_vec).unwrap_or_default();
@@ -494,6 +602,10 @@ impl CanvasSession {
                 self.adjust_glitch(kind, amount, values, zoom);
             }
             Redraw::Perspective(kind, amount, origin, arrow) => self.adjust_perspective(kind, amount, origin, arrow),
+            Redraw::DropShadow(v) => self.adjust_drop_shadow(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] > 0.5),
+            Redraw::LongShadow(v) => self.adjust_long_shadow(v[0], v[1], v[2], v[3], v[4], v[5], v[6] > 0.5),
+            Redraw::Repeater(v) => self.adjust_repeater(v[0].round().clamp(1.0, 64.0) as u32, v[1], v[2], v[3], v[4], v[5]),
+            Redraw::Threshold(v) => self.adjust_threshold(v[0], v[1], vec![v[2], v[3], v[4]], vec![v[5], v[6], v[7]]),
         }
     }
 
@@ -545,6 +657,15 @@ impl CanvasSession {
             a.pencil = adjustment == Adjustment::Clone;
             a.preview = false;
             a.hsb = [0.5; 3];
+            a.brightness_contrast = [0.5; 2];
+            a.black_and_white = [0.5; 6];
+            a.color_offset = [0.5; 3];
+            a.exposure = [0.5; 3];
+            a.unsharp_mask = [0.5; 3];
+            a.fast_lens_blur = [0.5; 7];
+            a.camera_lens_blur = [0.5; 4];
+            a.tritone = [0.5; 9];
+            a.vibrance = 0.5;
             a.balance = [0.5; 9];
             a.curves = [straight(), straight(), straight(), straight()];
             a.chroma_offset = (0.0, 0.0);
@@ -559,8 +680,22 @@ impl CanvasSession {
             a.perspective = Perspective { origin: None, arrow: up };
             a.perspective_before.clear();
             a.perspective_after.clear();
+            a.threshold = [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            a.repeater = [3.0, 40.0, 0.0, 0.0, 0.0, 0.0];
             // a gradient map and a glitch show at once
-            if matches!(adjustment, Adjustment::GradientMap | Adjustment::Glitch) { a.redraw() } else { Redraw::None }
+            if matches!(
+                adjustment,
+                Adjustment::GradientMap
+                    | Adjustment::Glitch
+                    | Adjustment::DropShadow
+                    | Adjustment::LongShadow
+                    | Adjustment::Repeater
+                    | Adjustment::Threshold
+            ) {
+                a.redraw()
+            } else {
+                Redraw::None
+            }
         });
         self.redraw_adjustment(redraw);
         if adjustment == Adjustment::Clone {
@@ -612,6 +747,144 @@ impl CanvasSession {
 
     pub fn adjustment_hsb(&self, hue: f32, saturation: f32, brightness: f32) {
         self.change_adjustment(|a, _| a.hsb = [hue, saturation, brightness].map(|v| v.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjustment_black_and_white(
+        &self,
+        reds: f32,
+        yellows: f32,
+        greens: f32,
+        cyans: f32,
+        blues: f32,
+        magentas: f32,
+    ) {
+        self.change_adjustment(|a, _| {
+            a.black_and_white = [reds, yellows, greens, cyans, blues, magentas].map(|v| v.clamp(0.0, 1.0))
+        });
+    }
+
+    pub fn adjustment_color_offset(&self, r: f32, g: f32, b: f32) {
+        self.change_adjustment(|a, _| a.color_offset = [r, g, b].map(|v| v.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjustment_unsharp_mask(&self, radius: f32, amount: f32, threshold: f32) {
+        self.change_adjustment(|a, _| a.unsharp_mask = [radius, amount, threshold].map(|v| v.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjustment_fast_lens_blur(
+        &self,
+        radius: f32,
+        blades: f32,
+        roundness: f32,
+        rotation: f32,
+        threshold: f32,
+        gain: f32,
+        ring: f32,
+    ) {
+        self.change_adjustment(|a, _| {
+            a.fast_lens_blur = [radius, blades, roundness, rotation, threshold, gain, ring].map(|v| v.clamp(0.0, 1.0))
+        });
+    }
+    pub fn adjustment_camera_lens_blur(&self, radius: f32, blades: f32, roundness: f32, gain: f32) {
+        self.change_adjustment(|a, _| {
+            a.camera_lens_blur = [radius, blades, roundness, gain].map(|v| v.clamp(0.0, 1.0))
+        });
+    }
+    pub fn adjustment_tritone(&self, shadows: Vec<f32>, midtones: Vec<f32>, highlights: Vec<f32>) {
+        self.change_adjustment(|a, _| {
+            let mut arr = [0.0; 9];
+            if shadows.len() >= 3 && midtones.len() >= 3 && highlights.len() >= 3 {
+                arr[0..3].copy_from_slice(&shadows[0..3]);
+                arr[3..6].copy_from_slice(&midtones[0..3]);
+                arr[6..9].copy_from_slice(&highlights[0..3]);
+            }
+            for x in &mut arr {
+                *x = x.clamp(0.0, 1.0);
+            }
+            a.tritone = arr;
+        });
+    }
+    pub fn adjustment_vibrance(&self, amount: f32) {
+        self.change_adjustment(|a, _| a.vibrance = amount.clamp(0.0, 1.0));
+    }
+
+    pub fn adjustment_exposure(&self, exposure: f32, offset: f32, gamma: f32) {
+        self.change_adjustment(|a, _| a.exposure = [exposure, offset, gamma].map(|v| v.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjustment_drop_shadow(
+        &self,
+        angle: f32,
+        distance: f32,
+        softness: f32,
+        opacity: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        shadow_only: bool,
+    ) {
+        self.change_adjustment(|a, _| {
+            a.drop_shadow = [
+                angle.clamp(0.0, 1.0),
+                distance.clamp(0.0, 1.0),
+                softness.clamp(0.0, 1.0),
+                opacity.clamp(0.0, 1.0),
+                r.clamp(0.0, 1.0),
+                g.clamp(0.0, 1.0),
+                b.clamp(0.0, 1.0),
+                if shadow_only { 1.0 } else { 0.0 },
+            ]
+        });
+    }
+
+    pub fn adjustment_long_shadow(
+        &self,
+        angle: f32,
+        distance: f32,
+        opacity: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        shadow_only: bool,
+    ) {
+        self.change_adjustment(|a, _| {
+            a.long_shadow = [
+                angle.clamp(0.0, 1.0),
+                distance.clamp(0.0, 1.0),
+                opacity.clamp(0.0, 1.0),
+                r.clamp(0.0, 1.0),
+                g.clamp(0.0, 1.0),
+                b.clamp(0.0, 1.0),
+                if shadow_only { 1.0 } else { 0.0 },
+            ]
+        });
+    }
+
+    pub fn adjustment_repeater(&self, copies: f32, pos_x: f32, pos_y: f32, rot_x: f32, rot_y: f32, rot_z: f32) {
+        self.change_adjustment(|a, _| {
+            a.repeater = [copies.clamp(1.0, 64.0), pos_x, pos_y, rot_x, rot_y, rot_z];
+        });
+    }
+
+    pub fn adjustment_threshold(
+        &self,
+        threshold: f32,
+        blend_with_original: f32,
+        c1_r: f32,
+        c1_g: f32,
+        c1_b: f32,
+        c2_r: f32,
+        c2_g: f32,
+        c2_b: f32,
+    ) {
+        self.change_adjustment(|a, _| {
+            a.threshold =
+                [threshold, blend_with_original, c1_r, c1_g, c1_b, c2_r, c2_g, c2_b].map(|v| v.clamp(0.0, 1.0));
+        });
+    }
+
+    pub fn adjustment_brightness_contrast(&self, brightness: f32, contrast: f32) {
+        self.change_adjustment(|a, _| a.brightness_contrast = [brightness, contrast].map(|v| v.clamp(0.0, 1.0)));
     }
 
     /// Colour balance's tone shown: 0 shadows, 1 midtones, 2 highlights.
@@ -1035,3 +1308,4 @@ mod tests {
         assert!(matches!(a.redraw(), Redraw::Swipe(SwipeAdjustment::GaussianBlur, x) if x == 0.1));
     }
 }
+

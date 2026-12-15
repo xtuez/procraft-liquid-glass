@@ -331,6 +331,7 @@ impl Layers {
             LayerType::Mask => MASKED_ROW_HEIGHT,
             LayerType::Paint if masked(l) => MASKED_ROW_HEIGHT,
             LayerType::Paint => ROW_HEIGHT,
+            LayerType::Adjustment => ROW_HEIGHT,
         };
         // each row's blend editor, open or opening or closing, and how far
         let open_blend = self.blend.as_ref().map(|b| b.id);

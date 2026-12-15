@@ -177,7 +177,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, PsdError> {
     let flat = merged(&mut r, &format, channels);
 
     let doc = Document::new(width, height);
-    let mut built = build(&records, &format);
+    let mut built = build(records, &format);
     // nothing to bring: the flattened picture
     if built.layers.is_empty() {
         let rgba = flat.as_ref().map(|f| premultiplied(f)).ok_or(damaged("picture"))?;
@@ -190,7 +190,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, PsdError> {
         };
     }
     let Built { layers, pixels, top: current, background } = built;
-    let with_pixels = layers.iter().filter(|l| l.kind != LayerKind::Group).count();
+    let with_pixels = layers.iter().filter(|l| !matches!(l.kind.clone(), LayerKind::Group)).count();
     if with_pixels > doc.layer_cap() {
         return Err(PsdError::TooManyLayers(doc.layer_cap()));
     }
@@ -216,7 +216,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, PsdError> {
     let mut pixels = pixels;
     pixels.retain(|(id, _)| document.layer(*id).is_some());
     for l in document.layers() {
-        if l.kind != LayerKind::Group && !pixels.iter().any(|(id, _)| *id == l.id) {
+        if !matches!(l.kind.clone(), LayerKind::Group) && !pixels.iter().any(|(id, _)| *id == l.id) {
             pixels.push((l.id, vec![0; width as usize * height as usize * 4]));
         }
     }
@@ -451,7 +451,8 @@ fn layer_info(bytes: &[u8], f: &Format) -> Result<Vec<Record>, PsdError> {
         let compression = d.u16()?;
         plane(&mut d, compression, w, h, f, usize::try_from(id).is_ok_and(|c| c < f.colour.channels()))
     };
-    let planes = crate::par::side_by_side(&found, unpack);
+    let est_channel_bytes = (f.width as usize * f.height as usize) * f.sample.max(1) as usize;
+    let planes = crate::par::side_by_side_within(&found, est_channel_bytes, unpack);
     for (&(i, id, ..), plane) in found.iter().zip(planes) {
         let plane = plane.flatten().ok_or(damaged("channel"))?;
         if let Some(record) = records.get_mut(i) {
@@ -714,6 +715,7 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
         text: None,
         private: false,
         assisted: false,
+        adjustment_data: None,
     }
 }
 
@@ -735,7 +737,7 @@ enum Made {
     Pixels(Vec<u8>),
 }
 
-fn build(records: &[Record], f: &Format) -> Built {
+fn build(records: Vec<Record>, f: &Format) -> Built {
     let (w, h) = (f.width as usize, f.height as usize);
     let mut layers = Vec::new();
     let mut pixels = Vec::new();
@@ -751,19 +753,27 @@ fn build(records: &[Record], f: &Format) -> Built {
     // each record's pixels worked out side by side (on the canvas, or the bottom layer's one
     // colour), then the records gone through in order
     let numbers: Vec<usize> = (0..records.len()).collect();
+    let records_mtx: Vec<std::sync::Mutex<Record>> = records.into_iter().map(std::sync::Mutex::new).collect();
     let made_of = |&i: &usize| -> Made {
-        let Some(r) = records.get(i).filter(|r| !matches!(r.section, Some(1..=3))) else { return Made::Nothing };
-        match picture(r, f) {
+        let mut r = records_mtx[i].lock().unwrap();
+        if matches!(r.section, Some(1..=3)) {
+            return Made::Nothing;
+        }
+        let m = match picture(&r, f) {
             None => Made::Nothing,
             Some(p) => match p.uniform() {
                 Some(colour) if i == 0 => Made::Uniform(colour),
                 _ => Made::Pixels(p.on_canvas(w, h)),
             },
-        }
+        };
+        r.channels.retain(|(c, _)| *c == -2);
+        r.channels.shrink_to_fit();
+        m
     };
     // each holds its picture apart while it is placed on the canvas
     let mut made: Vec<Option<Made>> = crate::par::side_by_side_within(&numbers, w * h * 4, made_of);
-    for (i, r) in records.iter().enumerate() {
+    let mut records: Vec<Record> = records_mtx.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    for (i, r) in records.iter_mut().enumerate() {
         // a layer without a name is numbered by where it is, counting from 2 at the bottom
         let name = if r.name.is_empty() { format!("Layer {}", i + 2) } else { r.name.clone() };
         match r.section {
@@ -786,7 +796,21 @@ fn build(records: &[Record], f: &Format) -> Built {
             }
             _ => {}
         }
-        let on_canvas = match made.get_mut(i).and_then(Option::take).unwrap_or_else(|| made_of(&i)) {
+        let on_canvas = match made.get_mut(i).and_then(Option::take).unwrap_or_else(|| {
+            if matches!(r.section, Some(1..=3)) {
+                return Made::Nothing;
+            }
+            let m = match picture(r, f) {
+                None => Made::Nothing,
+                Some(p) => match p.uniform() {
+                    Some(colour) if i == 0 => Made::Uniform(colour),
+                    _ => Made::Pixels(p.on_canvas(w, h)),
+                },
+            };
+            r.channels.retain(|(c, _)| *c == -2);
+            r.channels.shrink_to_fit();
+            m
+        }) {
             // the bottom layer all of one colour: the background
             Made::Uniform(colour) => {
                 background = Some(colour);
@@ -848,10 +872,17 @@ impl Picture {
     /// Premultiplied, on a transparent canvas `w` x `h`.
     fn on_canvas(&self, w: usize, h: usize) -> Vec<u8> {
         let mut out = vec![0u8; w * h * 4];
-        for (y, row) in self.rgba.chunks(self.width.max(1) * 4).enumerate() {
+        let row_len = self.width.max(1) * 4;
+        for (y, row) in self.rgba.chunks(row_len).enumerate() {
             let at = ((self.top + y) * w + self.left) * 4;
             if let Some(dst) = out.get_mut(at..at + row.len()) {
-                dst.copy_from_slice(&premultiplied(row));
+                for (d, s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    let a = u16::from(s[3]);
+                    d[0] = ((u16::from(s[0]) * a + 127) / 255) as u8;
+                    d[1] = ((u16::from(s[1]) * a + 127) / 255) as u8;
+                    d[2] = ((u16::from(s[2]) * a + 127) / 255) as u8;
+                    d[3] = s[3];
+                }
             }
         }
         out
@@ -1060,7 +1091,7 @@ mod tests {
         let doc = &got.document;
         assert_eq!((doc.width(), doc.height()), (w, h));
         assert!((doc.dpi - 300.0).abs() < 0.01);
-        let names: Vec<(&str, LayerKind)> = doc.layers().iter().map(|l| (l.name.as_str(), l.kind)).collect();
+        let names: Vec<(&str, LayerKind)> = doc.layers().iter().map(|l| (l.name.as_str(), l.kind.clone())).collect();
         assert_eq!(
             names,
             [
@@ -1338,7 +1369,7 @@ mod tests {
         records[3].channels.push((-2, vec![255; 4]));
         let got = read(&raw_psd(w, h, &records, [0; 4])).unwrap();
         let doc = &got.document;
-        let names: Vec<(&str, LayerKind)> = doc.layers().iter().map(|l| (l.name.as_str(), l.kind)).collect();
+        let names: Vec<(&str, LayerKind)> = doc.layers().iter().map(|l| (l.name.as_str(), l.kind.clone())).collect();
         assert_eq!(
             names,
             [
@@ -1445,10 +1476,10 @@ mod tests {
                     let doc = &got.document;
                     layers += doc.layers().len();
                     texts += doc.layers().iter().filter(|l| l.text.is_some()).count();
-                    masks += doc.layers().iter().filter(|l| l.kind == LayerKind::Mask).count();
+                    masks += doc.layers().iter().filter(|l| l.kind.clone() == LayerKind::Mask).count();
                     backgrounds += usize::from(doc.background_visible);
                     let size = doc.width() as usize * doc.height() as usize * 4;
-                    let painted = doc.layers().iter().filter(|l| l.kind != LayerKind::Group).count();
+                    let painted = doc.layers().iter().filter(|l| !matches!(l.kind.clone(), LayerKind::Group)).count();
                     if got.pixels.len() != painted || got.pixels.iter().any(|(_, p)| p.len() != size) {
                         failures.push(format!("{}: pixels don't match the layers", path.display()));
                     }
@@ -1466,7 +1497,7 @@ mod tests {
                             });
                             out += &format!(
                                 "   {:?} {:?} {:?} vis={} op={:.2} lock={} alpha={}{}\n",
-                                l.kind,
+                                l.kind.clone(),
                                 l.name,
                                 l.blend,
                                 l.visible,

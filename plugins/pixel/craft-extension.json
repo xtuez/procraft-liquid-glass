@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "id": "org.artcraft.pixel",
+  "name": "Pixel",
+  "version": "1.0.1",
+  "holds": ["filter"],
+  "publisher": { "name": "Artcraft Pixel" },
+  "description": "Snap brush strokes to a square grid and turn strokes into solid pixel art.",
+  "compat": { "procraft": { "interface": 1 } },
+  "permissions": [],
+  "controls": [
+    {
+      "key": "grid_amount",
+      "type": "slider",
+      "label": "Grid amount",
+      "least": 4,
+      "most": 256,
+      "step": 1,
+      "starts": 32,
+      "live": true
+    },
+    {
+      "key": "grid_opacity",
+      "type": "slider",
+      "label": "Grid opacity",
+      "least": 0,
+      "most": 1,
+      "step": 0.01,
+      "starts": 0.35,
+      "shown_times": 100,
+      "unit": "%",
+      "live": true
+    },
+    {
+      "key": "grid_thickness",
+      "type": "slider",
+      "label": "Grid thickness",
+      "least": 1,
+      "most": 8,
+      "step": 0.5,
+      "starts": 1,
+      "unit": " px",
+      "live": true
+    }
+  ]
+}

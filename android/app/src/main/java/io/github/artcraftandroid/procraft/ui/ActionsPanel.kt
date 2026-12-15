@@ -122,7 +122,7 @@ private val ModelTabs = Tabs.map { if (it.label == "Video") Tab("3D", PcIcons.Ta
 
 /** The actions panel: six tabs of grouped rows (adding, the canvas, sharing, video, preferences, help). */
 @Composable
-fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier) {
+fun ActionsPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -239,7 +239,11 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                 // only with the guide on
                 Act("Edit Drawing Guide", onClick = if (vm.guide?.on == true) ({ vm.openGuideEditor() }) else null),
             ),
-            listOf(Toggle("Reference", vm.referenceOn) { vm.changeReferenceOn(it) }),
+            listOf(
+                Toggle("Reference", vm.referenceOn) { vm.changeReferenceOn(it) },
+                Toggle("Combine tool size", vm.combineToolSize) { vm.changeCombineToolSize(it) },
+                Toggle("Show slider percentages", vm.showSliderPercentages) { vm.changeShowSliderPercentages(it) }
+            ),
             listOf(Act("Flip horizontal") { vm.flipCanvas(horizontal = true) }, Act("Flip vertical") { vm.flipCanvas(horizontal = false) }),
             listOf(Act("Canvas information") { vm.canvasInfoOpen = true }),
         )
@@ -283,6 +287,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         4 -> listOf(
             listOf(
                 Toggle("Light interface", vm.lightInterface) { vm.changeLightInterface(it) },
+                Toggle("Disable Liquid Glass", vm.disableLiquidGlass) { vm.changeDisableLiquidGlass(it) },
                 Toggle("Right-hand interface", vm.rightHanded) { vm.changeRightHanded(it) },
                 Act("Brush scaling", value = if (vm.brushOnScreen) "Screen" else "Canvas") { scalingMenu = true },
                 Toggle("Project canvas", vm.projectCanvas) { vm.changeProjectCanvas(it) },
@@ -323,7 +328,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
             ),
         )
     }
-    Popover(ActionsWidth, arrowX, modifier) {
+    Popover(ActionsWidth, modifier) {
         androidx.compose.animation.AnimatedContent(
             page,
             transitionSpec = { Motion.panelPage(forward = targetState != ActionsPage.TABS) },
@@ -344,7 +349,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                 }
                 Text(
                     "Actions",
-                    color = Pc.PanelTitle,
+                    color = if (Pc.light) Color.Black else Pc.PanelTitle,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(start = 24.dp, top = 22.dp).height(34.dp),
@@ -365,7 +370,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                             )
                             Text(
                                 tab.label,
-                                color = if (lit) Pc.Text else Pc.TabIdle,
+                                color = if (lit) Pc.Accent else Pc.TabIdle,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 41.dp),
@@ -384,7 +389,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                         val heading = all.firstOrNull() as? Heading
                         if (heading != null) {
                             Box(Modifier.fillMaxWidth().height(45.dp)) {
-                                Text(heading.label, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 13.dp, top = 7.dp))
+                                Text(heading.label, color = if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 13.dp, top = 7.dp))
                             }
                         }
                         val rows = if (heading != null) all.drop(1) else all
@@ -402,6 +407,65 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                                     onDismiss = { scalingMenu = false },
                                 )
                             }
+                        }
+                    }
+                    if (shownTab == 1 && !vm.modelOpen) {
+                        Spacer(Modifier.height(20.dp))
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(Pc.ActionsGroup)
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Color Drop / Fill",
+                                color = Pc.ActionsRow,
+                                fontSize = 16.sp,
+                                maxLines = 1,
+                            )
+                            val pourModes = listOf(
+                                Pair(io.github.artcraftandroid.procraft.core.PourSource.CANVAS, "Canvas"),
+                                Pair(io.github.artcraftandroid.procraft.core.PourSource.CURRENT_LAYER, "Current Layer"),
+                                Pair(io.github.artcraftandroid.procraft.core.PourSource.REFERENCE_LAYER, "Reference Layer"),
+                            )
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(34.dp)
+                                    .clip(CircleShape)
+                                    .background(if (Pc.light) Color(0x14000000) else Color(0x26000000))
+                                    .padding(2.dp),
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(2.dp),
+                            ) {
+                                for (pair in pourModes) {
+                                    val mode = pair.first
+                                    val label = pair.second
+                                    val selected = vm.pourSource == mode
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(CircleShape)
+                                            .background(if (selected) Pc.Accent else Color.Transparent)
+                                            .clickable { vm.changePourSource(mode) }
+                                            .padding(horizontal = 4.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (selected) Color.White else Pc.ActionsRow,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            SlideRow(Slide("Threshold", "${(vm.dropThreshold * 100).roundToInt()}%", vm.dropThreshold) { vm.changeDropThreshold(it) })
+                            SlideRow(Slide("Expand", "${vm.dropExpand.roundToInt()} px", vm.dropExpand / 10f) { vm.changeDropExpand(it * 10f) })
                         }
                     }
                 }
@@ -509,7 +573,7 @@ private fun modelGroups(
  * 254 wide, its top 7 above the row.
  */
 @Composable
-private fun ChoiceMenu(look: Modifier, choices: List<String>, chosen: Int, offsetY: Dp, onPick: (Int) -> Unit, onDismiss: () -> Unit) {
+private fun ChoiceMenu(modifier: Modifier, choices: List<String>, chosen: Int, offsetY: Dp, onPick: (Int) -> Unit, onDismiss: () -> Unit) {
     val density = androidx.compose.ui.platform.LocalDensity.current
     PcPopup(
         textScale = MATCHED_POPUP_TEXT,
@@ -520,7 +584,7 @@ private fun ChoiceMenu(look: Modifier, choices: List<String>, chosen: Int, offse
         properties = androidx.compose.ui.window.PopupProperties(focusable = true),
     ) {
         val shape = RoundedCornerShape(26.dp)
-        Column(look.width(254.dp).clip(shape).background(Pc.MenuFill).border(1.dp, ChoiceMenuRim, shape).padding(vertical = 8.dp)) {
+        Column(Modifier.width(254.dp).clip(shape).background(Pc.MenuFill).border(1.dp, ChoiceMenuRim, shape).padding(vertical = 8.dp)) {
             choices.forEachIndexed { i, label ->
                 Row(
                     Modifier.fillMaxWidth().height(40.dp).clickable { onPick(i) }.padding(start = 20.dp, end = 19.dp),
@@ -545,9 +609,9 @@ private fun CursorPage(vm: CanvasViewModel, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
-            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = if (Pc.light) Color.Black else Pc.PanelTitle, modifier = Modifier.size(22.dp))
         }
-        Text("Advanced cursor", color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text("Advanced cursor", color = if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
     Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
         Text("Brush cursor visibility", color = CursorHeading, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 6.dp, bottom = 8.dp))
@@ -571,9 +635,9 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
     }
     Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
-            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = if (Pc.light) Color.Black else Pc.PanelTitle, modifier = Modifier.size(22.dp))
         }
-        Text("Plugins", color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+        Text("Plugins", color = if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
         Box(Modifier.height(34.dp).clickable { importer.launch(arrayOf("*/*")) }.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
             Text("Import", color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
         }
@@ -597,7 +661,7 @@ private fun PluginCard(plugin: PluginInfo, vm: CanvasViewModel) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(plugin.name, color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(plugin.name, color = if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 if (plugin.experimental) {
                     Text(
                         "experimental",
@@ -686,7 +750,7 @@ private fun ChoiceGroup(choices: List<String>, chosen: Int, onPick: (Int) -> Uni
                 Modifier.fillMaxWidth().height(42.dp).background(if (i == chosen) Pc.Accent else Color.Transparent).clickable { onPick(i) }.padding(start = 16.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                Text(label, color = if (i == chosen) Color.White else Pc.PanelTitle, fontSize = 17.sp, maxLines = 1)
+                Text(label, color = if (i == chosen) Color.White else if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 17.sp, maxLines = 1)
             }
         }
     }
@@ -712,9 +776,9 @@ private fun PressurePage(vm: CanvasViewModel, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
-            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = if (Pc.light) Color.Black else Pc.PanelTitle, modifier = Modifier.size(22.dp))
         }
-        Text("Pressure & Smoothing", color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text("Pressure & Smoothing", color = if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
     Column(Modifier.heightIn(max = 760.dp).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 13.dp)) {
         Group(
@@ -859,7 +923,7 @@ private fun ActionRowContent(row: ActionRow) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         when (row) {
-            is Heading -> Text(row.label, color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            is Heading -> Text(row.label, color = if (Pc.light) Color.Black else Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             is Act -> {
                 Text(row.label, color = ink, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
                 row.value?.let { Text(it, color = androidx.compose.ui.graphics.lerp(Pc.TabIdle, Color.White, lit), fontSize = 15.sp, modifier = Modifier.padding(end = 8.dp)) }

@@ -409,7 +409,7 @@ fun TransformPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val layout = toolbarLayout(screenWidth, 7, TransformButtonRoomy, ButtonWidth)
     val buttonCentre = toolbarButtonCentre(screenWidth, layout, if (popup == TransformPopup.SNAPPING) 0 else 5, 7)
     val left = (buttonCentre - MenuWidth / 2).coerceIn(0.dp, screenWidth - MenuWidth)
-    MenuPopover(buttonCentre - left, left, bottom = toolbarButtonsTop(screenHeight)) {
+    MenuPopover(left, bottom = toolbarButtonsTop(screenHeight)) {
         when (popup) {
             TransformPopup.INTERPOLATION -> InterpolationMenu(vm)
             TransformPopup.SNAPPING -> SnappingMenu(vm)
@@ -420,24 +420,15 @@ fun TransformPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
 
 /** A popover [left] from the screen's left whose arrow points down at its button, the tip at [bottom] from the top. */
 @Composable
-internal fun MenuPopover(arrowX: Dp, left: Dp, bottom: Dp, width: Dp = MenuWidth, content: @Composable ColumnScope.() -> Unit) {
+internal fun MenuPopover(left: Dp, bottom: Dp, width: Dp = MenuWidth, content: @Composable ColumnScope.() -> Unit) {
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
                 .layoutAbove(left, bottom)
                 .width(width)
                 .drawBehind {
-                    val arrowH = MenuArrow.toPx()
-                    val tipX = arrowX.toPx()
-                    val bodyBottom = size.height - arrowH
-                    val tip = 2.dp.toPx()
                     val outline = Path().apply {
-                        addRoundRect(RoundRect(0f, 0f, size.width, bodyBottom, CornerRadius(MenuCorner.toPx())))
-                        moveTo(tipX - arrowH - tip, bodyBottom - 0.5f)
-                        lineTo(tipX - tip, size.height - tip)
-                        quadraticTo(tipX, size.height, tipX + tip, size.height - tip)
-                        lineTo(tipX + arrowH + tip, bodyBottom - 0.5f)
-                        close()
+                        addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(MenuCorner.toPx())))
                     }
                     drawIntoCanvas { canvas ->
                         val shadow = Paint().apply {
@@ -449,7 +440,7 @@ internal fun MenuPopover(arrowX: Dp, left: Dp, bottom: Dp, width: Dp = MenuWidth
                     drawPath(outline, MenuFill)
                 }
                 .tap {}
-                .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 10.dp + MenuArrow),
+                .padding(10.dp),
             content = content,
         )
     }

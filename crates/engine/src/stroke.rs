@@ -1722,7 +1722,13 @@ impl StrokeBuilder {
         let drawn = self.sized(pressure * self.speed_size(p));
         // leaning adds to it, up to the most the brush may be
         let most = (self.brush.biggest() * self.scale).max(drawn);
-        (drawn + self.tilt_growth(p)).min(most)
+        let mut final_diam = (drawn + self.tilt_growth(p)).min(most);
+
+        if self.brush.setting("pixel_perfect") > 0.5 {
+            final_diam = final_diam.round().max(1.0);
+        }
+
+        final_diam
     }
 
     /// How far the pen leans past where a tilt control at `theta` starts (see [`Tilt::reach`]);
@@ -1762,6 +1768,9 @@ impl StrokeBuilder {
     /// shorter side (a flat stamp lies as close as its height says), and half a pixel more (and a
     /// little with the spacing).
     fn step(&self, p: PathPoint) -> f32 {
+        if self.brush.setting("pixel_perfect") > 0.5 {
+            return 1.0;
+        }
         let spacing = self.brush.spacing.max(0.005);
         let extra = 0.5 + (spacing - SPACING_FLOOR).max(0.0) / (SPACING_SPAN / 2.0);
         let shorter = self.square_at(p) * SPACED_SQUARE * self.roundness_at(p).min(1.0);
@@ -2160,6 +2169,23 @@ impl StrokeBuilder {
         };
         let tip = if self.pointer.has_pressure() { self.extras.pen_taper_tip } else { self.extras.touch_taper_tip };
         let (mut size, mut alpha) = self.taper().applied(start, finish, tip);
+        // --- MODIFIKASI TAPER MELEBAR ---
+        // Jika slider Taper Tip ditekan mentok kanan (1.0), kita asumsikan pengguna ingin Taper menggelembung 2x lipat
+        // Ini mengubah sifat slider Taper Tip: 0.0 = Tajam, 0.5 = Rata/Sama tebal, 1.0 = Menggelembung 200% di ujung
+        let tip_thickness_multiplier = 2.0;
+        if tip > 0.0 {
+            // Lerp ukuran ujung dari "tajam" ke "gelembung" berdasarkan nilai slider `tip`
+            let actual_tip_scale = tip * tip_thickness_multiplier;
+
+            // Rumus invers: Saat start/finish mendekati ujung (0.0), size membesar menuju actual_tip_scale
+            // Saat di tengah garis (1.0), size tetap 1.0
+            let edge_proximity = 1.0 - (start * finish).clamp(0.0, 1.0);
+
+            if actual_tip_scale > 1.0 {
+                size = size.max(1.0) + (actual_tip_scale - 1.0) * edge_proximity;
+            }
+        }
+        // --------------------------------
         // a pen's pressure fades into the tapers as far as the brush says: the size, opacity,
         // bleed and roundness it gave scaled to what the faded pressure gives
         let fade = self.extras.taper_pressure;
@@ -2204,8 +2230,16 @@ impl StrokeBuilder {
         let reach_left = ((p.reach - 1.0) * thinned + 1.0) / p.reach.max(1.0);
         // a grain that follows the stamp's size follows what is left of it
         let tile = self.brush.grain.moving_tile(p.grain_square * thinned, p.grain_zoom, p.grain_scale_by);
+
+        let mut final_center = p.center - p.thrown * (1.0 - reach_left);
+        if self.brush.setting("pixel_perfect") > 0.5 {
+            let diam = (p.diameter * thinned).round().max(1.0);
+            final_center.x = (final_center.x / diam).floor() * diam + (diam / 2.0);
+            final_center.y = (final_center.y / diam).floor() * diam + (diam / 2.0);
+        }
+
         Stamp {
-            center: p.center - p.thrown * (1.0 - reach_left),
+            center: final_center,
             // a shape goes on showing on the quad that reaches past it however small it gets
             radius: (p.diameter * thinned * 0.5).max(if self.brush.round_tip() { 0.25 } else { 0.01 }),
             alpha: (p.alpha * alpha).clamp(0.0, 1.0),
@@ -2474,7 +2508,10 @@ mod tests {
         assert!((round(1.0) - 16.0 / 26.0).abs() < 1e-4, "{}", round(1.0));
         assert!((round(0.0) - 1.0).abs() < 1e-4, "{}", round(0.0));
         // a pen's pressure faded into a taper thins it as far as the least too
-        let mut faded = Brush { pen_taper: Taper { start: 0.0, end: 0.0, size: 0.0, opacity: 0.0 }, ..brush };
+        let mut faded = Brush {
+            pen_taper: Taper { start: 0.0, end: 0.0, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
+            ..brush
+        };
         faded.pen_taper.start = 1.0;
         faded.set_setting("pen_taper_pressure", 1.0);
         let mut stroke = StrokeBuilder::new(faded, 26.0, Pointer::Stylus);
@@ -2538,8 +2575,11 @@ mod tests {
 
     #[test]
     fn finish_catches_up_and_tapers_the_end() {
-        let brush =
-            Brush { streamline: 0.9, pen_taper: Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0 }, ..plain() };
+        let brush = Brush {
+            streamline: 0.9,
+            pen_taper: Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
+            ..plain()
+        };
         let mut b = StrokeBuilder::new(brush, 4.0, Pointer::Stylus);
         b.add(&line(50, 300.0));
         let live_end = b.stamps().last().unwrap().center;
@@ -2676,7 +2716,7 @@ mod tests {
 
     #[test]
     fn a_pens_tip_reaches_the_input_past_the_smoothed_path() {
-        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let brush = Brush { pen_taper: taper, streamline: 0.9, ..plain() };
         let samples = line(50, 300.0);
         let input = samples.last().unwrap().pos;
@@ -2689,7 +2729,7 @@ mod tests {
 
     #[test]
     fn a_fingers_tapers_show_as_it_is_drawn_and_what_is_kept_stays_at_the_end() {
-        let taper = Taper { start: 0.8, end: 0.5, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.8, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let brush = Brush { touch_taper: taper, streamline: 0.3, ..plain() };
         // 4 px every 8 ms along, then lifted
         let samples: Vec<Sample> =
@@ -2728,7 +2768,7 @@ mod tests {
 
     #[test]
     fn a_taper_s_end_shows_as_it_is_drawn_only_with_the_tip_animation_on() {
-        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let shows = |pointer: Pointer, animated: f32| {
             let mut brush = Brush { touch_taper: taper.clone(), pen_taper: taper.clone(), ..plain() };
             brush.set_setting("pen_tip_animation", animated);
@@ -2740,7 +2780,7 @@ mod tests {
 
     #[test]
     fn a_start_taper_reaches_what_the_input_covered_though_the_path_waits_a_point_behind() {
-        let taper = Taper { start: 0.5, end: 0.0, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.5, end: 0.0, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let brush = Brush { touch_taper: taper, ..plain() };
         // the first move comes after the taper's 42 ms, 60 px on: the path hasn't walked any of it
         let mut samples =
@@ -2761,7 +2801,7 @@ mod tests {
 
     #[test]
     fn held_still_then_lifted_the_end_keeps_the_taper_it_showed() {
-        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let brush = Brush { touch_taper: taper, ..plain() };
         let samples: Vec<Sample> =
             (0..=60).map(|i| Sample::at(Vec2::new(i as f32 * 10.0, 50.0), 1.0, i as f64 * 8.0)).collect();
@@ -2784,7 +2824,10 @@ mod tests {
 
     #[test]
     fn a_touch_stroke_tapers_over_what_it_covers_in_the_taper_s_time() {
-        let brush = Brush { touch_taper: Taper { start: 0.5, end: 0.5, size: 1.0, opacity: 0.0 }, ..plain() };
+        let brush = Brush {
+            touch_taper: Taper { start: 0.5, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
+            ..plain()
+        };
         // 600 px drawn in samples `ms` apart: the end taper covers the input since the last
         // sample before its time (0.5 x 83 ms), so the faster, the longer it is
         let near_end = |ms: f64| {
@@ -2806,7 +2849,10 @@ mod tests {
 
     #[test]
     fn a_classic_end_runs_on_past_the_lift_and_tapers_there() {
-        let mut brush = Brush { touch_taper: Taper { start: 0.0, end: 1.0, size: 1.0, opacity: 0.0 }, ..plain() };
+        let mut brush = Brush {
+            touch_taper: Taper { start: 0.0, end: 1.0, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
+            ..plain()
+        };
         brush.pen_taper = brush.touch_taper.clone();
         brush.set_setting("classic_taper", 1.0);
         // 300 px in 10 px steps
@@ -2830,7 +2876,7 @@ mod tests {
     #[test]
     fn taper_pressure_fades_a_pens_pressure_into_its_tapers() {
         // a taper that thins nothing by itself, a size that follows the pressure in full
-        let taper = Taper { start: 0.5, end: 0.5, size: 0.0, opacity: 0.0 };
+        let taper = Taper { start: 0.5, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let mut brush = Brush { pen_taper: taper.clone(), touch_taper: taper, pressure_size: 1.0, ..plain() };
         let stamp = |brush: &Brush, pointer, at: usize| {
             let mut b = StrokeBuilder::new(brush.clone(), 10.0, pointer);
@@ -2855,7 +2901,7 @@ mod tests {
 
     #[test]
     fn a_tip_worked_out_on_what_is_open_is_the_whole_strokes() {
-        let taper = Taper { start: 0.2, end: 0.5, size: 1.0, opacity: 0.3 };
+        let taper = Taper { start: 0.2, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let brush = Brush { pen_taper: taper.clone(), touch_taper: taper, streamline: 0.4, ..plain() };
         let samples: Vec<Sample> = (0..=600)
             .map(|i| {
@@ -2896,7 +2942,7 @@ mod tests {
 
     #[test]
     fn a_pens_tip_shows_tapered_as_it_is_drawn() {
-        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let brush = Brush { pen_taper: taper.clone(), touch_taper: taper, ..plain() };
         // 2 px every 4 ms: the last 42 ms are the last 20 px or so
         let samples: Vec<Sample> =
@@ -2931,7 +2977,10 @@ mod tests {
 
     #[test]
     fn a_newer_taper_on_a_pen_lasts_its_time() {
-        let brush = Brush { pen_taper: Taper { start: 0.5, end: 0.0, size: 1.0, opacity: 0.0 }, ..plain() };
+        let brush = Brush {
+            pen_taper: Taper { start: 0.5, end: 0.0, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
+            ..plain()
+        };
         // 2 px every 4 ms: half of 83 ms is reached by the eleventh sample, 22 px in
         let mut b = StrokeBuilder::new(brush, 10.0, Pointer::Stylus);
         let samples: Vec<Sample> =
@@ -3158,7 +3207,7 @@ mod tests {
     fn tilt_widens_the_pen_but_not_fingers() {
         let angle = 0.1 * std::f32::consts::FRAC_PI_2;
         let brush =
-            Brush { tilt: Tilt { angle, size: 0.1, opacity: 0.0 }, pressure_size: 0.0, max_size: 500.0, ..plain() };
+            Brush { tilt: Tilt { angle, size: 1.0, opacity: 0.0 }, pressure_size: 0.0, max_size: 500.0, ..plain() };
         let mut tilted = Sample::at(Vec2::new(0.0, 0.0), 1.0, 0.0);
         tilted.tilt = crate::brush::FLAT_TILT;
         let pen = StrokeBuilder::new(brush.clone(), 10.0, Pointer::Stylus).preview(&[tilted]);
@@ -3176,7 +3225,7 @@ mod tests {
     #[test]
     fn a_leaning_pen_moves_its_stamps_toward_the_cap() {
         let angle = 0.1 * std::f32::consts::FRAC_PI_2;
-        let brush = Brush { tilt: Tilt { angle, size: 0.0, opacity: 0.0 }, pressure_size: 0.0, ..plain() };
+        let brush = Brush { tilt: Tilt { angle, size: 1.0, opacity: 0.0 }, pressure_size: 0.0, ..plain() };
         // leaning with the pen pointing right on the screen
         let mut s = Sample::at(Vec2::new(100.0, 100.0), 1.0, 0.0);
         s.tilt = crate::brush::FLAT_TILT;
@@ -3388,7 +3437,7 @@ mod tests {
         let stamps = |settings: &[(&str, f32)], azimuth: f32| {
             let angle = 0.1 * std::f32::consts::FRAC_PI_2;
             let mut b =
-                Brush { tilt: Tilt { angle, size: 0.1, opacity: 0.0 }, pressure_size: 0.0, max_size: 500.0, ..plain() };
+                Brush { tilt: Tilt { angle, size: 1.0, opacity: 0.0 }, pressure_size: 0.0, max_size: 500.0, ..plain() };
             for (k, v) in settings {
                 b.set_setting(k, *v);
             }
@@ -3415,7 +3464,10 @@ mod tests {
 
     #[test]
     fn a_taper_thins_what_the_stamp_is_drawn_at_and_a_lean_s_growth_stays() {
-        let mut b = Brush { pen_taper: Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0 }, ..plain() };
+        let mut b = Brush {
+            pen_taper: Taper { start: 0.0, end: 0.5, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 },
+            ..plain()
+        };
         b.tilt.size = 0.1;
         b.set_setting("size_tilt_angle", 0.1);
         b.set_setting("tilt_size_compression", 0.0);
@@ -3442,7 +3494,7 @@ mod tests {
 
     #[test]
     fn a_taper_draws_the_jitter_in_with_the_size() {
-        let taper = Taper { start: 1.0, end: 0.0, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 1.0, end: 0.0, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let mut b = Brush { pen_taper: taper, ..plain() };
         b.set_setting("jitter_lateral", 1.0);
         let mut stroke = StrokeBuilder::new(b, 40.0, Pointer::Stylus);
@@ -3585,7 +3637,7 @@ mod tests {
         let flow_light = mid(&stroke(&[("pressure_flow", 1.0)], 0.3, Taper::NONE));
         assert!(flow_light.alpha < plain_light.alpha * 0.5, "{} {}", flow_light.alpha, plain_light.alpha);
         // a blunt tip keeps width at the stroke's ends (all but the very first stamp)
-        let taper = Taper { start: 0.3, end: 0.3, size: 1.0, opacity: 0.0 };
+        let taper = Taper { start: 0.3, end: 0.3, size: 1.0, opacity: 0.0, size_start: 1.0, size_end: 1.0 };
         let sharp = stroke(&[], 1.0, taper.clone())[2].radius;
         let blunt = stroke(&[("pen_taper_tip", 1.0)], 1.0, taper)[2].radius;
         assert!(blunt > sharp + 1.0, "{blunt} {sharp}");

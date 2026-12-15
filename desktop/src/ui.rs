@@ -711,6 +711,7 @@ impl Interface {
             ToolKind::Smudge => BarButton::Smudge,
             ToolKind::Erase => BarButton::Erase,
             ToolKind::Paint => BarButton::Paint,
+            ToolKind::Blur => BarButton::Smudge,
         };
         let anchor = |p: Popover| match p {
             Popover::Actions => bar.rect(BarButton::Actions),
@@ -2011,6 +2012,7 @@ impl Interface {
             ToolKind::Paint => "Painting",
             ToolKind::Smudge => "Smudging",
             ToolKind::Erase => "Erasing",
+            ToolKind::Blur => "Blurring",
         };
         self.overlays.notice(format!("{doing} with the current brush"), false);
     }

@@ -2724,7 +2724,7 @@ impl Scene {
 /// `set`'s document made to have `structure`'s layers (their ids, order and settings, with its
 /// own pixels): layers new to it start empty, and its undo history goes if the layers changed.
 fn follow_layers(set: &mut TextureSet, structure: &Document) {
-    let ids = |d: &Document| d.layers().iter().map(|l| (l.id, l.kind, l.parent)).collect::<Vec<_>>();
+    let ids = |d: &Document| d.layers().iter().map(|l| (l.id, l.kind.clone(), l.parent)).collect::<Vec<_>>();
     let changed = ids(&set.doc) != ids(structure);
     let had: Vec<LayerId> = set.doc.layers().iter().map(|l| l.id).collect();
     let side = set.doc.width();
@@ -3640,6 +3640,7 @@ impl State {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
                 sigma: crate::BACKDROP_SIGMA_PT * self.display_scale,
+                light_interface: self.light,
             };
             canvas.frost_over(gpu, target, format, size, s, backdrop, &mut |encoder, small, (w, h)| match studio {
                 Some(orbit) => view.render_studio(gpu, encoder, small, w, h, clear, orbit),

@@ -8,12 +8,21 @@ use crate::quick_menu::QuickAction;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Adjustment {
     Hsb,
+    BrightnessContrast,
+    BlackAndWhite,
+    ColorOffset,
+    Exposure,
+    Tritone,
+    Vibrance,
     ColorBalance,
     Curves,
     GradientMap,
     GaussianBlur,
     MotionBlur,
     PerspectiveBlur,
+    UnsharpMask,
+    FastLensBlur,
+    CameraLensBlur,
     Noise,
     Sharpen,
     Bloom,
@@ -24,17 +33,31 @@ pub enum Adjustment {
     Clone,
     /// A plugin's filter: open only from its row, and named after it.
     Plugin,
+    DeepGlow,
+    DropShadow,
+    LongShadow,
+    Repeater,
+    Threshold,
 }
 
 /// Each adjustment: its name, whether its amount is swiped, and its amount when first painted on.
-const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 16] = [
+const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 30] = [
     (Adjustment::Hsb, "Hue, Saturation, Brightness", false, None),
+    (Adjustment::BrightnessContrast, "Brightness & Contrast", false, None),
+    (Adjustment::BlackAndWhite, "Black & White", false, None),
+    (Adjustment::ColorOffset, "Color Offset", false, None),
+    (Adjustment::Exposure, "Exposure", false, None),
+    (Adjustment::Tritone, "Tritone", false, None),
+    (Adjustment::Vibrance, "Vibrance", false, None),
     (Adjustment::ColorBalance, "Color Balance", false, None),
     (Adjustment::Curves, "Curves", false, None),
     (Adjustment::GradientMap, "Gradient Map", true, None),
     (Adjustment::GaussianBlur, "Gaussian Blur", true, Some(0.6)),
     (Adjustment::MotionBlur, "Motion Blur", true, Some(0.6)),
     (Adjustment::PerspectiveBlur, "Perspective Blur", true, Some(0.4)),
+    (Adjustment::UnsharpMask, "Unsharp Mask", false, None),
+    (Adjustment::FastLensBlur, "Fast Lens Blur", false, None),
+    (Adjustment::CameraLensBlur, "Camera Lens Blur", false, None),
     (Adjustment::Noise, "Noise", true, Some(0.69)),
     (Adjustment::Sharpen, "Sharpen", true, Some(0.4)),
     (Adjustment::Bloom, "Bloom", true, Some(0.5)),
@@ -44,6 +67,11 @@ const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 16] = [
     (Adjustment::Liquify, "Liquify", false, None),
     (Adjustment::Clone, "Clone", false, None),
     (Adjustment::Plugin, "Plugin", false, None),
+    (Adjustment::DeepGlow, "Deep Glow", true, Some(1.0)),
+    (Adjustment::DropShadow, "Drop Shadow", false, None),
+    (Adjustment::LongShadow, "Long Shadow", false, None),
+    (Adjustment::Repeater, "Repeater", false, None),
+    (Adjustment::Threshold, "Threshold", false, None),
 ];
 
 fn entry(a: Adjustment) -> (Adjustment, &'static str, bool, Option<f32>) {
@@ -79,9 +107,32 @@ pub fn adjustment_paintable(adjustment: Adjustment) -> bool {
 pub fn adjustment_groups() -> Vec<Vec<Adjustment>> {
     use Adjustment as A;
     vec![
-        vec![A::Hsb, A::ColorBalance, A::Curves, A::GradientMap],
-        vec![A::GaussianBlur, A::MotionBlur, A::PerspectiveBlur],
-        vec![A::Noise, A::Sharpen, A::Bloom, A::Glitch, A::Halftone, A::ChromaticAberration],
+        vec![
+            A::Hsb,
+            A::BrightnessContrast,
+            A::BlackAndWhite,
+            A::ColorOffset,
+            A::Exposure,
+            A::Tritone,
+            A::Vibrance,
+            A::ColorBalance,
+            A::Curves,
+            A::GradientMap,
+            A::Threshold,
+        ],
+        vec![A::GaussianBlur, A::MotionBlur, A::PerspectiveBlur, A::UnsharpMask, A::FastLensBlur, A::CameraLensBlur],
+        vec![
+            A::Noise,
+            A::Sharpen,
+            A::Bloom,
+            A::DeepGlow,
+            A::Glitch,
+            A::Halftone,
+            A::ChromaticAberration,
+            A::DropShadow,
+            A::LongShadow,
+            A::Repeater,
+        ],
         vec![A::Liquify, A::Clone],
     ]
 }
@@ -92,6 +143,15 @@ pub fn quick_action_adjustment(action: QuickAction) -> Option<Adjustment> {
     use Adjustment as A;
     Some(match action {
         QuickAction::Hsb => A::Hsb,
+        QuickAction::BrightnessContrast => A::BrightnessContrast,
+        QuickAction::BlackAndWhite => A::BlackAndWhite,
+        QuickAction::ColorOffset => A::ColorOffset,
+        QuickAction::Exposure => A::Exposure,
+        QuickAction::UnsharpMask => A::UnsharpMask,
+        QuickAction::FastLensBlur => A::FastLensBlur,
+        QuickAction::CameraLensBlur => A::CameraLensBlur,
+        QuickAction::Tritone => A::Tritone,
+        QuickAction::Vibrance => A::Vibrance,
         QuickAction::ColorBalance => A::ColorBalance,
         QuickAction::Curves => A::Curves,
         QuickAction::GradientMap => A::GradientMap,

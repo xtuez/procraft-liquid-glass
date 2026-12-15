@@ -44,12 +44,16 @@ pub struct ReferencePlace {
     pub y: f32,
 }
 
-fn view_of([zoom, x, y]: [f32; 3]) -> ReferenceView {
-    ReferenceView { zoom, x, y }
+fn view_of([zoom, x, y]: [f32; 3], rotation: f32) -> ReferenceView {
+    ReferenceView { zoom, x, y, rotation: if rotation.is_finite() { rotation } else { 0.0 } }
 }
 
 fn kept_view(v: ReferenceView) -> [f32; 3] {
     if [v.zoom, v.x, v.y].iter().all(|n| n.is_finite()) { [v.zoom, v.x, v.y] } else { [1.0, 0.0, 0.0] }
+}
+
+fn kept_rotation(v: ReferenceView) -> f32 {
+    if v.rotation.is_finite() { v.rotation } else { 0.0 }
 }
 
 /// `w` as an app shows it, on a `model` or not: an artwork that isn't one shows its canvas where
@@ -71,8 +75,8 @@ fn state_of(w: &ReferenceWindow, model: bool) -> ReferenceWindowState {
         placed: w.at.is_some(),
         x,
         y,
-        canvas_view: view_of(w.canvas_view),
-        image_view: view_of(w.image_view),
+        canvas_view: view_of(w.canvas_view, w.canvas_rotation),
+        image_view: view_of(w.image_view, w.image_rotation),
     }
 }
 
@@ -93,6 +97,8 @@ fn take_state(w: &mut ReferenceWindow, state: ReferenceWindowState, model: bool)
     w.at = pair(state.placed, state.x, state.y);
     w.canvas_view = kept_view(state.canvas_view);
     w.image_view = kept_view(state.image_view);
+    w.canvas_rotation = kept_rotation(state.canvas_view);
+    w.image_rotation = kept_rotation(state.image_view);
 }
 
 /// `png` as it shows: a package's picture is kept with the turn it is to be shown at, one of the
@@ -209,8 +215,8 @@ mod tests {
             placed: true,
             x: 40.0,
             y: 60.0,
-            canvas_view: ReferenceView { zoom: 2.0, x: 5.0, y: 6.0 },
-            image_view: ReferenceView { zoom: 3.0, x: 7.0, y: 8.0 },
+            canvas_view: ReferenceView { zoom: 2.0, x: 5.0, y: 6.0, rotation: 0.1 },
+            image_view: ReferenceView { zoom: 3.0, x: 7.0, y: 8.0, rotation: 0.2 },
         }
     }
 
@@ -417,7 +423,7 @@ mod tests {
         let broken = ReferenceWindowState {
             width: f32::NAN,
             x: f32::INFINITY,
-            image_view: ReferenceView { zoom: f32::NAN, x: 0.0, y: 0.0 },
+            image_view: ReferenceView { zoom: f32::NAN, x: 0.0, y: 0.0, rotation: 0.0 },
             ..state()
         };
         take_state(&mut window, broken, false);

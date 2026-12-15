@@ -19,6 +19,7 @@ import io.github.artcraftandroid.procraft.core.TouchMove
 import io.github.artcraftandroid.procraft.core.TransformHandle
 import kotlin.math.atan2
 import io.github.artcraftandroid.procraft.core.Adjustment
+import android.view.InputDevice
 
 /**
  * The canvas: a surface the Rust renderer draws into, and the touch input that drives it.
@@ -173,7 +174,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             MotionEvent.ACTION_CANCEL -> s.touchCancel()
             else -> emptyList()
         }
-        if (e.actionMasked == MotionEvent.ACTION_MOVE) predict(s)
+        if (e.actionMasked == MotionEvent.ACTION_MOVE && e.pointerCount == 1) predict(s)
         obey(out)
         scheduleTouchTick(s)
     }
@@ -193,6 +194,10 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             is TouchCommand.Pick -> vm.pickAt(c.x, c.y, pickSide)
             TouchCommand.PickDone -> vm.finishPick()
             TouchCommand.PickCancel -> vm.cancelPick()
+            is TouchCommand.BucketEraseBegan -> vm.bucketEraseBegin(Offset(c.x, c.y))
+            TouchCommand.SpecialLassoChanged -> vm.specialLassoChanged()
+            TouchCommand.SpecialLassoEnded -> vm.specialLassoEnded()
+            TouchCommand.ShapeToolEnded -> vm.shapeToolEnded()
             TouchCommand.ShapeSnapped -> vm.quickShapeSnapped()
             TouchCommand.ShapeChanged -> vm.quickShapeChanged()
             TouchCommand.ShapeEnded -> vm.quickShapeEnded()
@@ -213,8 +218,13 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             is TouchCommand.RecolorMoved -> vm.recolorMoveTo(Offset(c.x, c.y))
             is TouchCommand.RecolorTapped -> vm.recolorTap(Offset(c.x, c.y))
             // Continue filling's threshold slid (redone on the view model's fill thread), and the fill let go
+            is TouchCommand.FillBegan -> vm.pourBegin(Offset(c.x, c.y))
             is TouchCommand.FillThreshold -> vm.pourThreshold(c.threshold)
+            is TouchCommand.FillEnded -> vm.pourEnd(c.keep)
             TouchCommand.Filled -> vm.filled()
+            is TouchCommand.BucketEraseBegan -> vm.bucketEraseBegin(Offset(c.x, c.y))
+            TouchCommand.SpecialLassoChanged -> vm.specialLassoChanged()
+            TouchCommand.SpecialLassoEnded -> vm.specialLassoEnded()
             // a transform's touch: its popovers close; the box as it now is; the node held, and let go
             // (a rotate or box-turning node springs back); a node tapped types its numbers beside it
             TouchCommand.TransformTouched -> vm.transformPopup = TransformPopup.NONE
@@ -262,6 +272,20 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val s = session ?: return true
+
+        // --- MODIFIKASI: TANGKAP SCROLL DARI PENA XIAOMI UNTUK UKURAN BRUSH ---
+        if (e.actionMasked == MotionEvent.ACTION_SCROLL && e.isFromSource(InputDevice.SOURCE_STYLUS)) {
+            val scrollY = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            if (scrollY != 0f) {
+                // Brush size in ProCraft is between 0f and 1f
+                val currentSize = vm.size
+                val newSize = (currentSize + (scrollY * 0.05f)).coerceIn(0f, 1f)
+                vm.changeSize(newSize)
+                return true
+            }
+        }
+        // ----------------------------------------------------------------------
+
         if (penButton(e)) return true
         predictor.record(e)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -287,6 +311,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             s.setTouchFilling(vm.touchFill())
             // the selection tool's touch selects as the tool is set
             s.setTouchSelecting(vm.selectTouch())
+            s.setTouchSpecialPen(vm.specialPenTouch())
+            s.setTouchShapeTool(vm.shapeToolTouch())
             if (vm.selecting) vm.selectionPopup = SelectionPopup.NONE
             // a transform's touch takes the node it lands on (the warp's inner points with the advanced mesh)
             s.setTouchTransforming(if (vm.transforming) io.github.artcraftandroid.procraft.core.TransformTouch(vm.advancedMesh) else null)
@@ -341,19 +367,61 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         vm.penButtonDone()
     }
 
-    /** A side button that comes as a key: at the pen, or the middle of the canvas before it has shown. */
-    private val penKeyHeard: (Boolean) -> Unit = { second ->
-        val at = penAt ?: Offset(width / 2f, height / 2f)
-        session?.let { penPressed(it, second, at.x, at.y) }
+    private val pinchMachine = io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine(
+        scheduler = { delayMs, block ->
+            val r = Runnable { block() }
+            postDelayed(r, delayMs)
+            object : io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine.Cancellable { 
+                override fun cancel() { removeCallbacks(r) } 
+            }
+        },
+        intervalMs = { 300L },
+        onGesture = { gesture ->
+            val s = session ?: return@PinchGestureMachine
+            val at = penAt ?: Offset(width / 2f, height / 2f)
+            when (gesture) {
+                io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine.Gesture.SINGLE_PINCH -> penPressed(s, false, at.x, at.y)
+                io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine.Gesture.DOUBLE_TAP -> {
+                    s.setTouchSettings(vm.touchSettings())
+                    obey(s.touchPenDoubleTap(io.github.artcraftandroid.procraft.core.PenPreferred.IGNORE, at.x, at.y))
+                    vm.penButtonDone()
+                }
+                io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine.Gesture.LONG_PINCH_START -> {
+                    s.setTouchSettings(vm.touchSettings())
+                    obey(s.touchPenSqueeze(io.github.artcraftandroid.procraft.core.SqueezePhase.BEGAN, io.github.artcraftandroid.procraft.core.PenPreferred.IGNORE, null, android.os.SystemClock.uptimeMillis().toDouble()))
+                }
+                io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine.Gesture.LONG_PINCH_END -> {
+                    s.setTouchSettings(vm.touchSettings())
+                    obey(s.touchPenSqueeze(io.github.artcraftandroid.procraft.core.SqueezePhase.ENDED, io.github.artcraftandroid.procraft.core.PenPreferred.IGNORE, null, android.os.SystemClock.uptimeMillis().toDouble()))
+                    vm.penButtonDone()
+                }
+                io.github.hmqyhm.focuspenpro.gesture.PinchGestureMachine.Gesture.LONG_PINCH_CANCEL -> {
+                    s.setTouchSettings(vm.touchSettings())
+                    obey(s.touchPenSqueeze(io.github.artcraftandroid.procraft.core.SqueezePhase.CANCELLED, io.github.artcraftandroid.procraft.core.PenPreferred.IGNORE, null, android.os.SystemClock.uptimeMillis().toDouble()))
+                    vm.penButtonDone()
+                }
+                else -> {}
+            }
+        }
+    )
+
+    private val penKeyDownHeard: (Boolean) -> Unit = { _ ->
+        pinchMachine.onDown()
+    }
+
+    private val penKeyUpHeard: (Boolean) -> Unit = { _ ->
+        pinchMachine.onUp()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        vm.penKeyHeard = penKeyHeard
+        vm.penKeyDownHeard = penKeyDownHeard
+        vm.penKeyUpHeard = penKeyUpHeard
     }
 
     override fun onDetachedFromWindow() {
-        if (vm.penKeyHeard === penKeyHeard) vm.penKeyHeard = null
+        if (vm.penKeyDownHeard === penKeyDownHeard) vm.penKeyDownHeard = null
+        if (vm.penKeyUpHeard === penKeyUpHeard) vm.penKeyUpHeard = null
         super.onDetachedFromWindow()
     }
 
@@ -380,13 +448,19 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     }
 
     /** Whether a pen on the canvas now would paint (no tool of another kind open). */
-    private fun painting() = vm.adjustment == null && !vm.selecting && !vm.transforming
+    private fun painting() = !vm.specialPenActive && !vm.shapeToolActive && vm.adjustment == null && !vm.selecting && !vm.transforming
 
     /** Input stopped coming, so the finger or pen has stopped: nothing runs ahead of it any more. */
     private val predictionOver = Runnable { session?.strokePredict(emptyList()) }
 
+    private var lastPredictTime = 0L
+
     /** Draws the predicted next samples of the stroke ahead of it (replaced at the next input). */
     private fun predict(s: CanvasSession) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastPredictTime < 8L) return
+        lastPredictTime = now
+
         removeCallbacks(predictionOver)
         val p = predictor.predict() ?: return
         try {

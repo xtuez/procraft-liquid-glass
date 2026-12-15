@@ -48,7 +48,7 @@ impl State {
                 lut,
                 // the second display's own density isn't known: crisp once a pixel covers more
                 crisp_from: 1.0,
-                grey: false,
+                grey: false, skip_composite: false,
             }),
         );
     }
@@ -124,6 +124,7 @@ impl State {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
                 sigma: BACKDROP_SIGMA_PT * s,
+                light_interface: self.light,
             });
             canvas.render(
                 gpu,
@@ -140,7 +141,7 @@ impl State {
                     convert,
                     lut,
                     crisp_from: self.display_scale,
-                    grey: self.grey_view,
+                    grey: self.grey_view, skip_composite: self.hydrating,
                 }),
             );
             // caches still being remade: another frame soon, and the artwork isn't shown yet

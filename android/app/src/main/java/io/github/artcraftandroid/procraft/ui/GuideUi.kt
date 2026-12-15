@@ -96,9 +96,9 @@ private val BAR = listOf(
     0xFFD97644, 0xFFDA574A, 0xFFDC414D, 0xFFE53D71, 0xFFEC36AB, 0xFFF534DE, 0xFFF55CF9, 0xFFFB92FD, 0xFFFCCAFF, 0xFFE8E1E9,
 ).map { Color(it) }
 
-/** A grid size slider's position for a size, and back (canvas pixels, 10 to 500). */
-private fun sizeToSlider(px: Float) = sqrt(((px - 10f) / 490f).coerceIn(0f, 1f))
-private fun sliderToSize(v: Float) = 10f + v * v * 490f
+/** A grid size slider's position for a size, and back (canvas pixels, 0 to 500). */
+private fun sizeToSlider(px: Float) = sqrt(((px - 0f) / 500f).coerceIn(0f, 1f))
+private fun sliderToSize(v: Float) = 0f + v * v * 500f
 
 /** The drawing guide's lines over the canvas while it is on (and its handles while editing). */
 @Composable

@@ -236,6 +236,7 @@ impl Gpu {
 
     fn create(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Gpu, GpuError> {
         // every GPU the backend sees, for the log (a laptop's two, a driver's own name and version)
+        #[cfg(debug_assertions)]
         for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
             let info = adapter.get_info();
             log::info!(

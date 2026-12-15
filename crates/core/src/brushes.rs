@@ -275,6 +275,7 @@ impl CanvasSession {
         st.note_choice(before);
         match st.tool {
             crate::ToolKind::Paint => st.paint_brush = (set, index),
+            crate::ToolKind::Blur => st.blur_brush = (set, index),
             crate::ToolKind::Erase => st.erase_brush = (set, index),
             crate::ToolKind::Smudge => st.smudge_brush = (set, index),
         }

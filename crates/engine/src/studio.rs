@@ -62,17 +62,21 @@ const STARTS: &[(&str, f32)] = &[
 ];
 
 /// The controls drawn from the brush's own fields (the others are kept in its `extra`).
-pub const DRAWN: [&str; 37] = [
+pub const DRAWN: [&str; 41] = [
     "spacing",
     "streamline",
     "streamline_pressure",
     "pen_taper_start",
     "pen_taper_end",
     "pen_taper_size",
+    "pen_taper_size_start",
+    "pen_taper_size_end",
     "pen_taper_opacity",
     "touch_taper_start",
     "touch_taper_end",
     "touch_taper_size",
+    "touch_taper_size_start",
+    "touch_taper_size_end",
     "touch_taper_opacity",
     "input_style",
     "shape_rotation",
@@ -181,10 +185,14 @@ impl Brush {
             "pen_taper_start" => self.pen_taper.start,
             "pen_taper_end" => self.pen_taper.end,
             "pen_taper_size" => self.pen_taper.size,
+            "pen_taper_size_start" => self.pen_taper.size_start,
+            "pen_taper_size_end" => self.pen_taper.size_end,
             "pen_taper_opacity" => self.pen_taper.opacity,
             "touch_taper_start" => self.touch_taper.start,
             "touch_taper_end" => self.touch_taper.end,
             "touch_taper_size" => self.touch_taper.size,
+            "touch_taper_size_start" => self.touch_taper.size_start,
+            "touch_taper_size_end" => self.touch_taper.size_end,
             "touch_taper_opacity" => self.touch_taper.opacity,
             "input_style" => self.extra_or("input_style", flag(self.shape.follow_azimuth)),
             "shape_rotation" => self.shape.follow,
@@ -282,10 +290,14 @@ impl Brush {
             "pen_taper_start" => self.pen_taper.start = unit,
             "pen_taper_end" => self.pen_taper.end = unit,
             "pen_taper_size" => self.pen_taper.size = unit,
+            "pen_taper_size_start" => self.pen_taper.size_start = both,
+            "pen_taper_size_end" => self.pen_taper.size_end = both,
             "pen_taper_opacity" => self.pen_taper.opacity = unit,
             "touch_taper_start" => self.touch_taper.start = unit,
             "touch_taper_end" => self.touch_taper.end = unit,
             "touch_taper_size" => self.touch_taper.size = unit,
+            "touch_taper_size_start" => self.touch_taper.size_start = both,
+            "touch_taper_size_end" => self.touch_taper.size_end = both,
             "touch_taper_opacity" => self.touch_taper.opacity = unit,
             "input_style" => {
                 // touch only, azimuth, or azimuth and barrel roll (which turns with the azimuth)

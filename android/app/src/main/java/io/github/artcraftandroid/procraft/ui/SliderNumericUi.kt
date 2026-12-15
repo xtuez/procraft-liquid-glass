@@ -1,0 +1,159 @@
+package io.github.artcraftandroid.procraft.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import kotlin.math.roundToInt
+
+private const val NUMERIC_WIDTH = 248
+
+@Composable
+fun SliderNumericUi(vm: CanvasViewModel) {
+    val isSize = vm.sliderNumeric ?: return
+    val density = LocalDensity.current
+    var typed by remember(isSize) { mutableStateOf("") }
+    
+    val fieldIdle = if (Pc.light) Color(0x1A000000) else Color(0x1AFFFFFF)
+    val topKey = if (Pc.light) Color(0x0A000000) else Color(0x0AFFFFFF)
+    val digitKey = if (Pc.light) Color(0x14000000) else Color(0x14FFFFFF)
+    val numericInk = if (Pc.light) Color.Black else Color(0xFFDADADA)
+    val numericTitleInk = if (Pc.light) Color(0xFF1C1C1E) else Color(0xFFDADADA)
+
+    fun value(): Float = if (isSize) vm.size else vm.opacity
+
+    fun shown(): String {
+        if (typed.isNotEmpty()) return "$typed %"
+        val v = value()
+        return "${(v * 100f).roundToInt()} %"
+    }
+
+    fun apply() {
+        val v = typed.toFloatOrNull() ?: return
+        val fraction = (v / 100f).coerceIn(0f, 1f)
+        if (isSize) {
+            vm.changeSize(fraction)
+        } else {
+            vm.changeOpacity(fraction)
+        }
+    }
+
+    fun key(k: String) {
+        typed = when (k) {
+            "AC" -> ""
+            "±" -> if (typed.startsWith("-")) typed.drop(1) else "-" + typed.ifEmpty { (value() * 100f).roundToInt().toString() }
+            "⌫" -> typed.dropLast(1)
+            "." -> if ('.' in typed) typed else typed.ifEmpty { "0" } + "."
+            else -> if (typed.length < 5) typed + k else typed
+        }
+        apply()
+    }
+
+    var tall by remember(isSize) { mutableStateOf<Dp?>(null) }
+
+    BoxWithConstraints(Modifier.fillMaxSize().pointerInput(isSize) { detectTapGestures { vm.closeSliderNumeric() } }) {
+        val width = NUMERIC_WIDTH.dp
+        val sideBar = Pc.sideBarFit(maxHeight)
+        
+        val rightHanded = vm.rightHanded
+        val sideBarWidth = Pc.SideBarWidth
+        
+        val floatPadding = 12.dp
+        val percentageExtension = 30.dp
+        val gap = 12.dp // Offset sedikit ke kanan
+        
+        // Posisinya disamakan persis dengan SideBar agar tidak perlu menebak-nebak
+        val left = if (rightHanded) {
+            maxWidth - sideBarWidth - floatPadding - gap - width
+        } else {
+            sideBarWidth + floatPadding + gap
+        }
+        
+        // Posisi Y dari target tap (teks persentase) ditambah dengan offset Y SideBar
+        // Kita tambahkan percentageExtension * 2 karena:
+        // 1. Box SideBar memiliki top padding sebesar percentageExtension
+        // 2. Teks persentase di Chrome.kt memiliki offset Y yang juga ditambahkan percentageExtension,
+        //    tapi nilai percentageExtension tersebut tidak ikut dikirim di dalam vm.sliderNumericPos.y
+        val tapCenterY = with(density) { vm.sliderNumericPos.y.toDp() } + 9.dp // 9.dp adalah setengah dari tinggi teks persentase (18.dp / 2)
+        val at = sideBar.top + (percentageExtension * 6) + tapCenterY
+        
+        val height = tall ?: 0.dp
+        val top = (at - height / 2).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
+
+        Popover(
+            width,
+            Modifier.offset(left, top).alpha(if (tall == null) 0f else 1f)
+                .onSizeChanged { tall = with(density) { it.height.toDp() } }
+                .pointerInput(Unit) { detectTapGestures { } },
+            corner = 20.dp,
+        ) {
+            Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
+                Text(if (isSize) "Brush Size" else "Brush Opacity", color = numericTitleInk, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp))
+                Row(Modifier.fillMaxWidth().height(41.dp).clip(RoundedCornerShape(10.dp)).background(fieldIdle), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Value", color = numericTitleInk, fontSize = 15.sp, modifier = Modifier.weight(1f).padding(start = 12.dp))
+                    Box(
+                        Modifier.size(80.dp, 41.dp).clip(RoundedCornerShape(10.dp)).background(Pc.Accent).clickable { typed = "" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(shown(), color = Color.White, fontSize = 15.sp, maxLines = 1)
+                    }
+                }
+                Column(Modifier.padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (row in listOf(listOf("AC", "±", "⌫"), listOf("7", "8", "9"), listOf("4", "5", "6"), listOf("1", "2", "3"))) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            for (k in row) {
+                                Box(Modifier.size(71.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(if (row.first() == "AC") topKey else digitKey).clickable { key(k) }, contentAlignment = Alignment.Center) {
+                                    if (k == "⌫") {
+                                        Icon(PcIcons.Backspace, contentDescription = "Back space", tint = numericInk, modifier = Modifier.size(22.dp))
+                                    } else {
+                                        Text(k, color = numericInk, fontSize = if (k.length > 1) 15.sp else 22.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Box(Modifier.size(150.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(digitKey).clickable { key("0") }, contentAlignment = Alignment.Center) {
+                            Text("0", color = numericInk, fontSize = 22.sp)
+                        }
+                        Box(Modifier.size(71.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(digitKey).clickable { key(".") }, contentAlignment = Alignment.Center) {
+                            Text(".", color = numericInk, fontSize = 22.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
