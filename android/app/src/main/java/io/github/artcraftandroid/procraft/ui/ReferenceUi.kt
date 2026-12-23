@@ -1,36 +1,24 @@
 package io.github.artcraftandroid.procraft.ui
 
-import androidx.core.graphics.createBitmap
-
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.input.pointer.PointerInputScope
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.nativeCanvas
-import android.os.Build
-import androidx.compose.runtime.remember
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,444 +36,579 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import io.github.artcraftandroid.procraft.tr
+import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.sin
 
-// the dark bars are glass, like the panels: what the picture has under them shows through, blurred
 private val PictureFill get() = if (Pc.light) Color(0xFFF0F0F0) else Color(0xFF333333)
-private val Muted get() = if (Pc.light) Color(0xFF3B3B3B) else Color(0xFFAAAAAA)
+private val GrabLine get() = if (Pc.light) Color(0x99606060) else Color(0x99DFDFDF)
+private val TitleInk get() = if (Pc.light) Color(0xFF222222) else Color.White
+private val CloseFill get() = if (Pc.light) Color(0xFFFAFAFA) else Color(0xCC242424)
+private val CloseEdge get() = if (Pc.light) Color(0xFFE0E0E0) else Color(0x80515151)
+private val CloseInk get() = if (Pc.light) Color(0xFF222222) else Color.White
+private val SegmentTrack get() = if (Pc.light) Color(0xFFD7D7D7) else Color(0xCC242424)
 private val ImportFill get() = if (Pc.light) Color(0xFFD7D7D7) else Color(0xFF4D4D4D)
-private val ReferenceCorner = 26.dp
+private val Muted get() = if (Pc.light) Color(0xFF222222) else Color.White
+private val TopBarHeight = 56.dp
+private val BottomBarHeight = 48.dp
+private val ReferenceCorner = 24.dp
+private val HandleSide = 60.dp
+/** How far down from the window's top a drag moves it. */
+private val GrabHeight = 16.dp
+
+/** Fallback downscaled blur side for Android < 13. */
+private const val GlassSide = 28
+
+/** Max side for the AGSL liquid-glass source bitmap (prevents aliasing on 4K photos while staying crisp). */
+private const val ShaderSourceMaxSide = 640
+
+private const val LIQUID_GLASS_AGSL = """
+uniform shader img;
+uniform float2 uSize;
+uniform float uRadius;
+uniform float uDensity;
+uniform float uIsLight;
+uniform float2 uImgSize;
+uniform float2 uRectCenter;
+uniform float2 uRectHalf;
+uniform float2 uRotCS;
+
+float sdRoundedBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
+}
+
+float2 liquidNormal(float2 p, float2 b, float r) {
+    float eps = 1.25;
+    float dx = sdRoundedBox(p + float2(eps, 0.0), b, r) - sdRoundedBox(p - float2(eps, 0.0), b, r);
+    float dy = sdRoundedBox(p + float2(0.0, eps), b, r) - sdRoundedBox(p - float2(0.0, eps), b, r);
+    float2 g = float2(dx, dy);
+    float len = length(g);
+    return len > 1e-4 ? (g / len) : float2(0.0);
+}
+
+float2 toImgUv(float2 q) {
+    float2 d = q - uRectCenter;
+    float2 local = float2(
+        d.x * uRotCS.x - d.y * uRotCS.y,
+        d.x * uRotCS.y + d.y * uRotCS.x
+    );
+    return (local + uRectHalf) / max(uRectHalf * 2.0, float2(1.0));
+}
+
+half4 sampleAt(float2 q) {
+    float2 uv = clamp(toImgUv(q), float2(0.0), float2(1.0));
+    return img.eval(uv * uImgSize);
+}
+
+half4 main(float2 fragCoord) {
+    float2 halfSize = max(uSize * 0.5, float2(1.0));
+    float minHalf = max(min(halfSize.x, halfSize.y), 1.0);
+    float radius = clamp(uRadius, 0.0, minHalf);
+    float2 p = fragCoord - halfSize;
+    float d = sdRoundedBox(p, halfSize, radius);
+
+    float coverage = 1.0 - smoothstep(-0.75, 0.75, d);
+    if (coverage <= 0.001) {
+        return half4(0.0);
+    }
+
+    float2 baseUv = toImgUv(fragCoord);
+    float2 edgeDist = min(baseUv, float2(1.0) - baseUv) * (uRectHalf * 2.0);
+    float inImg = smoothstep(-0.75, 0.75, min(edgeDist.x, edgeDist.y));
+    if (inImg <= 0.001) {
+        return half4(0.0);
+    }
+
+    float2 n2d = liquidNormal(p, halfSize, radius);
+
+    // Thin bezel (~3-6 dp) + curved optical meniscus warp matching backdrop.wgsl
+    float bezel = clamp(min(minHalf * 0.36, 8.5 * uDensity), 6.0, 20.0);
+    float t = clamp(-d / bezel, 0.0, 1.0);
+    float uEdge = 1.0 - t;
+    float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
+    float refractPx = bezel * 1.70 * clamp(bend, 0.0, 3.0);
+    float2 warpedPos = fragCoord - n2d * refractPx;
+
+    // 13-tap light Gaussian (~2.2 pt) so curved refraction stays clearly visible
+    float s = max(2.2 * uDensity, 1.5);
+    float r1 = 0.62 * s;
+    float r2 = 1.45 * s;
+    float r2d = 1.025 * s;
+
+    half4 acc = sampleAt(warpedPos) * 0.16;
+    acc += sampleAt(warpedPos + float2( r1,  r1)) * 0.10;
+    acc += sampleAt(warpedPos + float2(-r1,  r1)) * 0.10;
+    acc += sampleAt(warpedPos + float2( r1, -r1)) * 0.10;
+    acc += sampleAt(warpedPos + float2(-r1, -r1)) * 0.10;
+    acc += sampleAt(warpedPos + float2( r2,  0.0)) * 0.055;
+    acc += sampleAt(warpedPos + float2(-r2,  0.0)) * 0.055;
+    acc += sampleAt(warpedPos + float2(0.0,  r2)) * 0.055;
+    acc += sampleAt(warpedPos + float2(0.0, -r2)) * 0.055;
+    acc += sampleAt(warpedPos + float2( r2d,  r2d)) * 0.055;
+    acc += sampleAt(warpedPos + float2(-r2d,  r2d)) * 0.055;
+    acc += sampleAt(warpedPos + float2( r2d, -r2d)) * 0.055;
+    acc += sampleAt(warpedPos + float2(-r2d, -r2d)) * 0.055;
+
+    float imgAlpha = clamp(float(acc.a), 0.0, 1.0);
+    float finalAlpha = coverage * inImg * imgAlpha;
+    if (finalAlpha <= 0.001) {
+        return half4(0.0);
+    }
+
+    float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
+
+    // Vibrancy + balanced brightness + neutral mid-gray blend matching backdrop.wgsl
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float satBoost = mix(1.32, 1.24, uIsLight);
+    rgb = mix(float3(luma), rgb, satBoost);
+
+    float brightGain = mix(1.06, 0.95, uIsLight);
+    float brightLift = mix(0.015, 0.0, uIsLight);
+    rgb = clamp(rgb * brightGain + float3(brightLift), float3(0.0), float3(1.0));
+
+    float3 midGray = float3(0.50, 0.50, 0.52);
+    float grayBlend = mix(0.16, 0.15, uIsLight);
+    rgb = mix(rgb, midGray, grayBlend);
+
+    // Soft curved optical highlight (no hard stroke/outline)
+    float softRim = (uEdge > 0.0 ? pow(uEdge, 3.2) : 0.0) * smoothstep(0.0, 2.5, -d);
+    float2 keyDir = normalize(float2(-0.55, -0.83));
+    float2 bounceDir = normalize(float2(0.55, 0.83));
+    float dKey = max(dot(n2d, keyDir), 0.0);
+    float dBounce = max(dot(n2d, bounceDir), 0.0);
+    float specMain = dKey * dKey * 0.26;
+    float specBounce = (dBounce > 0.0 ? pow(dBounce, 2.6) : 0.0) * 0.11;
+    float highlight = (specMain + specBounce + 0.018) * softRim * mix(0.95, 0.82, uIsLight);
+
+    rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
+    return half4(half3(rgb * finalAlpha), half(finalAlpha));
+}
+"""
+
+private data class RefShaderSource(val bitmap: Bitmap, val shader: BitmapShader)
+
+private fun shaderSourceOf(picture: ImageBitmap): RefShaderSource {
+    val src = picture.asAndroidBitmap()
+    val maxDim = maxOf(src.width, src.height)
+    val bmp = if (maxDim > ShaderSourceMaxSide) {
+        val scale = ShaderSourceMaxSide.toFloat() / maxDim
+        val w = (src.width * scale).roundToInt().coerceAtLeast(1)
+        val h = (src.height * scale).roundToInt().coerceAtLeast(1)
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        android.graphics.Canvas(out).drawBitmap(src, null, android.graphics.Rect(0, 0, w, h), paint)
+        out
+    } else {
+        src
+    }
+    val shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        shader.filterMode = BitmapShader.FILTER_MODE_LINEAR
+    }
+    return RefShaderSource(bmp, shader)
+}
 
 /**
- * The reference window: the whole canvas as it is, or a picture to work from, floating over the
- * canvas. Its grab line drags it; the round button closes it (Reference off); handles over its
- * bottom corners size it. Its bars lie over the picture, and a tap on it slides them away and back.
+ * The reference windows: each the whole canvas as it is, or a picture to work from, floating over
+ * the canvas. Liquid Glass backdrop with always-visible floating Liquid Glass controls.
  */
 @Composable
 fun BoxScope.ReferenceWindow(vm: CanvasViewModel) {
-    // it fades in where it is, and out when closed; over the whole screen, since the fade draws
-    // into a buffer its own size and the window sits away from the corner
-    androidx.compose.animation.AnimatedVisibility(
-        vm.referenceOn,
-        Modifier.matchParentSize(),
-        enter = androidx.compose.animation.fadeIn(Motion.referenceFade()),
-        exit = androidx.compose.animation.fadeOut(Motion.referenceFade()),
-    ) { ReferenceWindowContent(vm) }
+    for (w in vm.referenceWindows) {
+        androidx.compose.runtime.key(w) {
+            androidx.compose.animation.AnimatedVisibility(
+                w.on && vm.cropRect == null,
+                Modifier.matchParentSize(),
+                enter = androidx.compose.animation.fadeIn(Motion.referenceFade()),
+                exit = androidx.compose.animation.fadeOut(Motion.referenceFade()),
+            ) {
+                ReferenceWindowContent(vm, w)
+                androidx.compose.runtime.DisposableEffect(w) { onDispose { w.gone() } }
+            }
+        }
+    }
 }
 
-/** Touches here go no further: not to the picture under a bar. */
+/** Touches here go no further: not to the picture under a control. */
 private fun Modifier.ownTouches(): Modifier = pointerInput(Unit) {
     awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() }
 }
 
-@org.intellij.lang.annotations.Language("AGSL")
-private const val LIQUID_GLASS_PILL_AGSL = """
-    uniform shader src;
-    uniform float2 uSize;
-    uniform float uCorner;
-    uniform float uIsLight;
-    uniform float2 uImgCenter;
-    uniform float2 uImgHalf;
-    uniform float2 uImgInvRot; // (cos(-rot), sin(-rot))
-
-    float sd_rounded_box(float2 p, float2 b, float r) {
-        float2 q = abs(p) - b + float2(r);
-        return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
-    }
-
-    float2 smooth_liquid_normal(float2 p, float2 b, float r) {
-        float2 q = abs(p) - b + float2(r);
-        float m = max(q.x, q.y);
-        float softness = max(min(r * 0.45, 8.0), 2.5);
-        float2 w = float2(
-            exp(clamp((q.x - m) / softness, -20.0, 0.0)),
-            exp(clamp((q.y - m) / softness, -20.0, 0.0))
-        );
-        float2 ap = min(abs(p) / 5.0, float2(10.0));
-        float2 e2 = exp(-2.0 * ap);
-        float2 center_damp = (1.0 - e2) / (1.0 + e2);
-        float2 dir = sign(p) * w * center_damp;
-        float len = length(dir);
-        return len > 1e-4 ? (dir / len) : float2(0.0);
-    }
-
-    half4 main(float2 fragCoord) {
-        float2 half_size = max(0.5 * uSize, float2(1.0));
-        float min_half = max(min(half_size.x, half_size.y), 1.0);
-        float radius = clamp(uCorner, 0.0, min_half);
-        float2 p = fragCoord - half_size;
-        float d = sd_rounded_box(p, half_size, radius);
-
-        float coverage = 1.0 - smoothstep(-0.75, 0.75, d);
-        if (coverage <= 0.001) {
-            return half4(0.0);
-        }
-
-        float2 n2d = smooth_liquid_normal(p, half_size, radius);
-        float lens_reach = clamp(min_half, 14.0, 44.0);
-        float t = clamp(-d / lens_reach, 0.0, 1.0);
-        float one_minus_t = 1.0 - t;
-        float arc_slope = one_minus_t / sqrt(max(1.0 - one_minus_t * one_minus_t, 0.06));
-        float lens_bend = clamp(arc_slope * 0.42, 0.0, 1.85);
-
-        float refract_px = 54.0 * lens_bend;
-        float2 dome_zoom = (p / half_size) * (-0.095 * (1.0 - t * t)) * min_half;
-        float2 warped = fragCoord - (n2d * refract_px - dome_zoom);
-
-        bool hasImg = uImgHalf.x > 0.0 && uImgHalf.y > 0.0;
-        float2 db = fragCoord - uImgCenter;
-        float2 locBase = float2(db.x * uImgInvRot.x - db.y * uImgInvRot.y, db.x * uImgInvRot.y + db.y * uImgInvRot.x);
-        bool baseInImg = hasImg && abs(locBase.x) <= uImgHalf.x && abs(locBase.y) <= uImgHalf.y;
-
-        float2 dw = warped - uImgCenter;
-        float2 locWarp = float2(dw.x * uImgInvRot.x - dw.y * uImgInvRot.y, dw.x * uImgInvRot.y + dw.y * uImgInvRot.x);
-        bool warpedInImg = hasImg && abs(locWarp.x) <= uImgHalf.x && abs(locWarp.y) <= uImgHalf.y;
-
-        // Outside the reference image (letterboxed glass area): let wgpu's real rememberFrost() show through
-        if (!baseInImg && !warpedInImg) {
-            return half4(0.0);
-        }
-
-        float3 glass_rgb;
-        if (warpedInImg) {
-            float2 locWp = clamp(locWarp, -uImgHalf + float2(0.5), uImgHalf - float2(0.5));
-            float2 wp = uImgCenter + float2(locWp.x * uImgInvRot.x + locWp.y * uImgInvRot.y, -locWp.x * uImgInvRot.y + locWp.y * uImgInvRot.x);
-            
-            float3 s0 = src.eval(wp).rgb;
-            float3 s1 = src.eval(wp + float2( 1.2,  1.2)).rgb;
-            float3 s2 = src.eval(wp + float2(-1.2,  1.2)).rgb;
-            float3 s3 = src.eval(wp + float2( 1.2, -1.2)).rgb;
-            float3 s4 = src.eval(wp + float2(-1.2, -1.2)).rgb;
-            glass_rgb = s0 * 0.28 + (s1 + s2 + s3 + s4) * 0.18;
-        } else {
-            // Base is over the image, but strong edge refraction bent past the image edge into the glass frame
-            glass_rgb = uIsLight > 0.5 ? float3(0.86) : float3(0.14);
-        }
-
-        float3 tint_color = uIsLight > 0.5 ? float3(1.0) : float3(0.0);
-        float tint_alpha = uIsLight > 0.5 ? 0.24 : 0.36;
-        glass_rgb = mix(glass_rgb, tint_color, tint_alpha);
-
-        float d_in = min(d, 0.0);
-        float rim = exp(d_in / 1.6);
-        float2 key_dir = normalize(float2(-0.6, -0.8));
-        float spec = pow(max(dot(n2d, key_dir), 0.0), 2.4) * 0.48 + 0.14;
-        float rim_glint = spec * rim * (uIsLight > 0.5 ? 1.0 : 0.85);
-        glass_rgb = clamp(glass_rgb + float3(rim_glint), float3(0.0), float3(1.0));
-
-        return half4(glass_rgb * coverage, coverage);
-    }
-"""
+/** Fallback blurred image for Android < 13. */
+private fun glassOf(picture: ImageBitmap): ImageBitmap {
+    val scale = GlassSide.toFloat() / maxOf(picture.width, picture.height)
+    val (w, h) = (picture.width * scale).roundToInt().coerceAtLeast(1) to (picture.height * scale).roundToInt().coerceAtLeast(1)
+    val out = Bitmap.createBitmap(w + 2, h + 2, Bitmap.Config.ARGB_8888)
+    val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+    android.graphics.Canvas(out).drawBitmap(picture.asAndroidBitmap(), null, android.graphics.Rect(1, 1, w + 1, h + 1), paint)
+    return out.asImageBitmap()
+}
 
 @Composable
-private fun ReferenceWindowContent(vm: CanvasViewModel) {
+private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.ReferenceWindow) {
     val density = LocalDensity.current
     val config = LocalConfiguration.current
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(vm::importReference) }
-
-    val pictureSize = vm.referenceShown
-    val wide = pictureSize.width
-    val tall = pictureSize.height
-
-    // the first time in the middle near the bottom of the screen; then kept on it, and no bigger
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(w::importPicture) }
+    val picture = w.shown
+    val tall = TopBarHeight + picture.height + BottomBarHeight
     SideEffect {
-        with(density) { vm.placeReference(config.screenWidthDp.dp.toPx(), config.screenHeightDp.dp.toPx(), 0f) }
+        with(density) { w.place(config.screenWidthDp.dp.toPx(), config.screenHeightDp.dp.toPx(), (TopBarHeight + BottomBarHeight).toPx()) }
     }
-
-    val at = vm.referenceOffset.takeIf { it != Offset.Unspecified } ?: Offset.Zero
-
-    val topMargin = 20.dp
-    val endMargin = 14.dp
-    val bottomMargin = 14.dp
-
-    val shown = when (vm.referenceMode) {
-        CanvasViewModel.ReferenceMode.CANVAS, CanvasViewModel.ReferenceMode.MODEL -> vm.referenceCanvas
-        CanvasViewModel.ReferenceMode.IMAGE -> vm.referenceImage
-        CanvasViewModel.ReferenceMode.FACE -> null
+    val at = w.offset.takeIf { it != Offset.Unspecified } ?: Offset.Zero
+    if (w.index == 0) {
+        val rect = io.github.artcraftandroid.procraft.core.LayoutRect(at.x / density.density, at.y / density.density, picture.width.value, tall.value)
+        SideEffect { vm.tellReference(rect) }
+        androidx.compose.runtime.DisposableEffect(Unit) { onDispose { vm.tellReference(null) } }
     }
-    val view = if (vm.referenceMode == CanvasViewModel.ReferenceMode.IMAGE) vm.referenceImageView else vm.referenceCanvasView
-    val area = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
-    val toScreen = { p: Offset -> area[0]?.takeIf { it.isAttached }?.localToRoot(p) ?: p }
+    val margin = HandleSide / 2 - 12.dp
+    val below = HandleSide / 2 - 15.dp
+    val windowShape = RoundedCornerShape(ReferenceCorner)
+    var winOrigin by remember { mutableStateOf(Offset.Zero) }
+    var winSize by remember { mutableStateOf(IntSize.Zero) }
 
-    @Composable
-    fun Modifier.referenceGlassPill(corner: Dp): Modifier {
-        var pillOffset by remember { mutableStateOf(Offset.Zero) }
-
-        val frost = if (!Pc.disableLiquidGlass) this.rememberFrost(corner) else this
-        val base = frost.clip(RoundedCornerShape(corner))
-
-        val withGlass = if (!Pc.disableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val runtimeShader = remember { android.graphics.RuntimeShader(LIQUID_GLASS_PILL_AGSL) }
-            val paint = remember { android.graphics.Paint().apply { isAntiAlias = true } }
-            val bitmapShader = remember(shown) { shown?.let { android.graphics.BitmapShader(it.asAndroidBitmap(), android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP) } }
-            val matrix = remember { android.graphics.Matrix() }
-            
-            base.onGloballyPositioned { coords ->
-                area[0]?.takeIf { it.isAttached && coords.isAttached }?.let { card ->
-                    pillOffset = card.localPositionOf(coords, Offset.Zero)
-                }
-            }.drawBehind {
-                if (shown != null && bitmapShader != null) {
-                    val window = with(density) { Offset(wide.toPx(), tall.toPx()) }
-                    val r = io.github.artcraftandroid.procraft.core.referencePictureRect(view, pictureSizes(window.x, window.y, shown))
-                    
-                    val deg = Math.toDegrees(view.rotation.toDouble()).toFloat()
-                    matrix.reset()
-                    matrix.setScale(r[2] / shown.width.toFloat(), r[3] / shown.height.toFloat())
-                    matrix.postTranslate(r[0] - pillOffset.x, r[1] - pillOffset.y)
-                    matrix.postRotate(deg, (r[0] + r[2] / 2f) - pillOffset.x, (r[1] + r[3] / 2f) - pillOffset.y)
-                    bitmapShader.setLocalMatrix(matrix)
-                    
-                    runtimeShader.setInputShader("src", bitmapShader)
-                    runtimeShader.setFloatUniform("uSize", size.width, size.height)
-                    runtimeShader.setFloatUniform("uCorner", corner.toPx())
-                    runtimeShader.setFloatUniform("uIsLight", if (Pc.light) 1f else 0f)
-                    
-                    val cx = r[0] + r[2] / 2f - pillOffset.x
-                    val cy = r[1] + r[3] / 2f - pillOffset.y
-                    runtimeShader.setFloatUniform("uImgCenter", cx, cy)
-                    runtimeShader.setFloatUniform("uImgHalf", r[2] / 2f, r[3] / 2f)
-                    runtimeShader.setFloatUniform("uImgInvRot", kotlin.math.cos(-view.rotation).toFloat(), kotlin.math.sin(-view.rotation).toFloat())
-                    
-                    drawIntoCanvas { 
-                        paint.shader = runtimeShader
-                        it.nativeCanvas.drawRect(0f, 0f, size.width, size.height, paint) 
-                    }
-                }
-            }
+    Box(Modifier.offset { IntOffset(at.x.roundToInt() - margin.roundToPx(), at.y.roundToInt()) }) {
+        val windowMod = if (Pc.disableLiquidGlass) {
+            Modifier.padding(start = margin, end = margin, bottom = below).size(picture.width, tall)
+                .shadow(18.dp, windowShape).clip(windowShape).background(PictureFill)
         } else {
-            val fill = if (!Pc.disableLiquidGlass) {
-                if (Pc.light) Color.White.copy(alpha = 0.32f) else Color(0xFF141414).copy(alpha = 0.42f)
-            } else {
-                if (Pc.light) Color(0xFFEBEBEB) else Color(0xFF262626)
-            }
-            base.background(fill)
+            Modifier.padding(start = margin, end = margin, bottom = below).size(picture.width, tall)
+                .then(rememberFrost(ReferenceCorner)).clip(windowShape)
         }
-
-        val rimBrush = if (!Pc.disableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            androidx.compose.ui.graphics.SolidColor(Color.White.copy(alpha = if (Pc.light) 0.45f else 0.18f))
-        } else {
-            val rimColors = if (Pc.light) {
-                listOf(Color.White.copy(alpha = 0.85f), Color.Black.copy(alpha = 0.10f), Color.Black.copy(alpha = 0.16f))
-            } else {
-                listOf(Color.White.copy(alpha = 0.42f), Color.White.copy(alpha = 0.08f), Color.White.copy(alpha = 0.22f))
+        Box(windowMod.onGloballyPositioned {
+            winOrigin = it.positionInWindow()
+            winSize = it.size
+        }) {
+            val shown = when (w.mode) {
+                CanvasViewModel.ReferenceMode.CANVAS, CanvasViewModel.ReferenceMode.MODEL -> w.canvas
+                CanvasViewModel.ReferenceMode.IMAGE -> w.image
             }
-            androidx.compose.ui.graphics.Brush.verticalGradient(rimColors)
-        }
-        return withGlass.border(1.dp, rimBrush, RoundedCornerShape(corner))
-    }
-
-    Box(Modifier.offset { IntOffset(at.x.roundToInt(), (at.y - topMargin.toPx()).roundToInt()) }.size(wide + endMargin, tall + topMargin + bottomMargin)) {
-        // Top drag handle
-        val handleColor = if (!Pc.light) Color.White.copy(alpha = 0.72f) else Color.Black.copy(alpha = 0.65f)
-        val handleBorder = if (!Pc.light) Color.White.copy(alpha = 0.45f) else Color.Black.copy(alpha = 0.25f)
-        
-        Box(
-            Modifier
-                .align(Alignment.TopStart)
-                .offset(x = (wide - 88.dp) / 2, y = 0.dp)
-                .size(88.dp, topMargin)
-                .pointerInput(Unit) { detectDragGestures { change, amount -> change.consume(); vm.moveReference(amount) } },
-            contentAlignment = Alignment.TopCenter
-        ) {
-            Box(Modifier.padding(top = 6.dp).size(56.dp, 6.dp).clip(CircleShape).background(handleColor).border(1.dp, handleBorder, CircleShape))
-        }
-
-        Box(Modifier.offset(x = 0.dp, y = topMargin).size(wide, tall)) {
-
-            // 1. The Card
-            val cardModifier = if (!Pc.disableLiquidGlass) {
-                Modifier
-                    .clip(RoundedCornerShape(ReferenceCorner))
-                    .rememberFrost(ReferenceCorner)
-                    .background(Color.White.copy(alpha = 0.03f))
-            } else {
-                Modifier
-                    .shadow(14.dp, RoundedCornerShape(ReferenceCorner))
-                    .clip(RoundedCornerShape(ReferenceCorner))
-                    .background(if (Pc.light) Color(0xFFF0F0F0) else Color(0xFF1E1E1E))
+            val view = if (w.mode == CanvasViewModel.ReferenceMode.IMAGE) w.imageView else w.canvasView
+            val shaderSrc = remember(shown) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) shown?.let(::shaderSourceOf) else null
             }
+            val fallbackGlass = remember(shown) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) shown?.let(::glassOf) else null
+            }
+            val area = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+            val corner = LocalClearance.current.corner
+            val toScreen = { p: Offset -> area[0]?.takeIf { it.isAttached }?.localToRoot(p)?.minus(corner) ?: p }
 
-            Box(Modifier.fillMaxSize().then(cardModifier).drawWithContent {
-                drawContent()
-                val rim = if (Pc.light) Color.Black.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.18f)
-                drawRoundRect(rim, cornerRadius = androidx.compose.ui.geometry.CornerRadius(ReferenceCorner.toPx()), style = Stroke(1.dp.toPx()))
-            }) {
-                Box(
-                    Modifier.fillMaxSize().clip(RoundedCornerShape(ReferenceCorner))
-                        .onGloballyPositioned { area[0] = it }
-                        .pointerInput(shown) { pictureGestures(vm, shown, toScreen) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (shown != null) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            val r = io.github.artcraftandroid.procraft.core.referencePictureRect(view, pictureSizes(size.width, size.height, shown))
-                            val crisp = vm.referenceMode == CanvasViewModel.ReferenceMode.CANVAS && vm.referenceCanvasWhole && r[2] >= shown.width * this.density * 0.999f
-                            val deg = Math.toDegrees(view.rotation.toDouble()).toFloat()
-                            val cx = r[0] + r[2] / 2f
-                            val cy = r[1] + r[3] / 2f
-                            withTransform({ rotate(degrees = deg, pivot = Offset(cx, cy)) }) {
-                                drawImage(
-                                    shown,
-                                    dstOffset = IntOffset(r[0].roundToInt(), r[1].roundToInt()),
-                                    dstSize = IntSize(r[2].roundToInt(), r[3].roundToInt()),
-                                    filterQuality = if (crisp) androidx.compose.ui.graphics.FilterQuality.None else androidx.compose.ui.graphics.FilterQuality.Low,
+            // True Liquid Glass control: AGSL RuntimeShader refracts the reference image over it,
+            // and seamlessly falls through to Rust WGSL rememberFrost outside the image area.
+            @Composable
+            fun GlassControl(
+                pillCorner: Dp,
+                modifier: Modifier = Modifier,
+                solidFill: Color = CloseFill,
+                solidBorder: Boolean = false,
+                contentAlignment: Alignment = Alignment.Center,
+                content: @Composable BoxScope.() -> Unit,
+            ) {
+                val shape = RoundedCornerShape(pillCorner)
+                var chipOrigin by remember { mutableStateOf(Offset.Zero) }
+                val runtimeShader = remember {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(LIQUID_GLASS_AGSL) else null
+                }
+                val shaderPaint = remember {
+                    android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+                }
+                val isLight = Pc.light
+                val surfaceMod = if (Pc.disableLiquidGlass) {
+                    Modifier.clip(shape).background(solidFill)
+                        .then(if (solidBorder) Modifier.border(1.dp, CloseEdge, shape) else Modifier)
+                } else {
+                    Modifier
+                        .then(rememberFrost(pillCorner))
+                        .clip(shape)
+                        .onGloballyPositioned { chipOrigin = it.positionInWindow() }
+                        .drawBehind {
+                            if (shown != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null && shaderSrc != null) {
+                                val winW = if (winSize.width > 0) winSize.width.toFloat() else picture.width.toPx()
+                                val winH = if (winSize.height > 0) winSize.height.toFloat() else tall.toPx()
+                                val r = io.github.artcraftandroid.procraft.core.referencePictureRect(view, pictureSizes(winW, winH, shown))
+                                val relX = chipOrigin.x - winOrigin.x
+                                val relY = chipOrigin.y - winOrigin.y
+                                val rectHalfX = r[2] * 0.5f
+                                val rectHalfY = r[3] * 0.5f
+                                val rectCenterX = r[0] + rectHalfX - relX
+                                val rectCenterY = r[1] + rectHalfY - relY
+                                val invRad = -view.rotation.toDouble()
+
+                                runtimeShader.setInputShader("img", shaderSrc.shader)
+                                runtimeShader.setFloatUniform("uSize", size.width, size.height)
+                                runtimeShader.setFloatUniform("uRadius", pillCorner.toPx())
+                                runtimeShader.setFloatUniform("uDensity", this.density)
+                                runtimeShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
+                                runtimeShader.setFloatUniform("uImgSize", shaderSrc.bitmap.width.toFloat(), shaderSrc.bitmap.height.toFloat())
+                                runtimeShader.setFloatUniform("uRectCenter", rectCenterX, rectCenterY)
+                                runtimeShader.setFloatUniform("uRectHalf", rectHalfX, rectHalfY)
+                                runtimeShader.setFloatUniform("uRotCS", cos(invRad).toFloat(), sin(invRad).toFloat())
+                                shaderPaint.shader = runtimeShader
+                                drawIntoCanvas { canvas ->
+                                    canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, shaderPaint)
+                                }
+                            } else if (shown != null && fallbackGlass != null) {
+                                val winW = if (winSize.width > 0) winSize.width.toFloat() else picture.width.toPx()
+                                val winH = if (winSize.height > 0) winSize.height.toFloat() else tall.toPx()
+                                val r = io.github.artcraftandroid.procraft.core.referencePictureRect(view, pictureSizes(winW, winH, shown))
+                                val (px, py) = r[2] / (fallbackGlass.width - 2) to r[3] / (fallbackGlass.height - 2)
+                                val relX = chipOrigin.x - winOrigin.x
+                                val relY = chipOrigin.y - winOrigin.y
+                                val deg = Math.toDegrees(view.rotation.toDouble()).toFloat()
+                                val cx = r[0] + r[2] / 2f - relX
+                                val cy = r[1] + r[3] / 2f - relY
+                                withTransform({ rotate(degrees = deg, pivot = Offset(cx, cy)) }) {
+                                    drawImage(
+                                        fallbackGlass,
+                                        dstOffset = IntOffset((r[0] - px - relX).roundToInt(), (r[1] - py - relY).roundToInt()),
+                                        dstSize = IntSize((r[2] + px * 2).roundToInt(), (r[3] + py * 2).roundToInt()),
+                                        filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
+                                    )
+                                }
+                                drawRect(if (isLight) Color(0x28808080) else Color(0x2A808080))
+                                drawRect(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Color.White.copy(alpha = if (isLight) 0.22f else 0.14f),
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = if (isLight) 0.08f else 0.05f),
+                                        ),
+                                    ),
                                 )
                             }
                         }
+                }
+                Box(modifier.then(surfaceMod), contentAlignment = contentAlignment, content = content)
+            }
+
+            // Picture area (always full-size under floating Liquid Glass controls)
+            Box(
+                Modifier.fillMaxSize().clipToBounds()
+                    .onGloballyPositioned { area[0] = it }
+                    .pointerInput(shown) { pictureGestures(vm, w, shown, toScreen) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (shown != null) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val r = io.github.artcraftandroid.procraft.core.referencePictureRect(view, pictureSizes(size.width, size.height, shown))
+                        val crisp = w.mode == CanvasViewModel.ReferenceMode.CANVAS && w.canvasWhole && r[2] >= shown.width * this.density * 0.999f
+                        val deg = Math.toDegrees(view.rotation.toDouble()).toFloat()
+                        val cx = r[0] + r[2] / 2f
+                        val cy = r[1] + r[3] / 2f
+                        withTransform({ rotate(degrees = deg, pivot = Offset(cx, cy)) }) {
+                            drawImage(
+                                shown,
+                                dstOffset = IntOffset(r[0].roundToInt(), r[1].roundToInt()),
+                                dstSize = IntSize(r[2].roundToInt(), r[3].roundToInt()),
+                                filterQuality = if (crisp) androidx.compose.ui.graphics.FilterQuality.None else androidx.compose.ui.graphics.FilterQuality.Low,
+                            )
+                        }
                     }
-                    when (vm.referenceMode) {
-                        CanvasViewModel.ReferenceMode.CANVAS, CanvasViewModel.ReferenceMode.MODEL -> Unit
-                        CanvasViewModel.ReferenceMode.IMAGE -> {
-                            if (vm.referenceImage == null) {
-                                Box(
-                                    Modifier.width(180.dp).height(60.dp).clip(RoundedCornerShape(30.dp)).background(ImportFill)
-                                        .clickable { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text("Import Image", color = Muted, fontSize = 16.sp)
-                                }
+                }
+                if (w.mode == CanvasViewModel.ReferenceMode.IMAGE && w.image == null && !w.readingPicture) {
+                    GlassControl(
+                        pillCorner = 26.dp,
+                        modifier = Modifier.width(180.dp).height(52.dp).clickable {
+                            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        solidFill = ImportFill,
+                    ) {
+                        Text(tr("Import Image"), color = Muted, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
+            // Always-visible floating Liquid Glass top controls
+            Row(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, top = 14.dp)
+                    .ownTouches(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlassControl(
+                    pillCorner = 16.dp,
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text(
+                        tr("Reference"),
+                        color = TitleInk,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (w.mode == CanvasViewModel.ReferenceMode.IMAGE && w.image != null) {
+                        GlassControl(
+                            pillCorner = 16.dp,
+                            modifier = Modifier.height(32.dp).clickable { w.clear() },
+                        ) {
+                            Text(
+                                tr("Clear"),
+                                color = Pc.Accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            )
+                        }
+                        GlassControl(
+                            pillCorner = 16.dp,
+                            modifier = Modifier.height(32.dp).clickable {
+                                pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                        ) {
+                            Text(
+                                tr("Import"),
+                                color = Pc.Accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            )
+                        }
+                    }
+                    if (vm.referenceWindows.size < vm.referenceWindowsAllowed) {
+                        GlassControl(
+                            pillCorner = 16.dp,
+                            modifier = Modifier.size(32.dp).clickable { vm.addReferenceWindow(w) },
+                            solidBorder = true,
+                        ) {
+                            Icon(PcIcons.Add, contentDescription = tr("Another reference window"), tint = CloseInk, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    GlassControl(
+                        pillCorner = 16.dp,
+                        modifier = Modifier.size(32.dp).clickable { vm.closeReferenceWindow(w) },
+                        solidBorder = true,
+                    ) {
+                        Icon(PcIcons.Cross, contentDescription = tr("Close"), tint = CloseInk, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            // Always-visible floating Liquid Glass bottom dockbar (Canvas / Image / 3D)
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                    .ownTouches(),
+                contentAlignment = Alignment.Center,
+            ) {
+                GlassControl(
+                    pillCorner = 18.dp,
+                    modifier = Modifier.widthIn(max = 260.dp).fillMaxWidth().height(36.dp),
+                    solidFill = SegmentTrack,
+                ) {
+                    Row(
+                        Modifier.fillMaxSize().padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val kinds = listOf(CanvasViewModel.ReferenceMode.CANVAS to tr("Canvas"), CanvasViewModel.ReferenceMode.IMAGE to tr("Image")) +
+                            listOfNotNull((CanvasViewModel.ReferenceMode.MODEL to "3D").takeIf { vm.modelOpen && w.index == 0 })
+                        for ((mode, label) in kinds) {
+                            val on = w.mode == mode
+                            Box(
+                                Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
+                                    .background(if (on) Pc.Accent.copy(alpha = 0.88f) else Color.Transparent)
+                                    .clickable { w.changeMode(mode) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(label, color = if (on) Color.White else TitleInk, fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
                             }
                         }
-                        CanvasViewModel.ReferenceMode.FACE -> Text("Not available on this device", color = Muted, fontSize = 14.sp)
                     }
                 }
+            }
 
-                // Controls inside card
-                Row(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (vm.referenceMode == CanvasViewModel.ReferenceMode.IMAGE && vm.referenceImage != null) {
-                        Row(
-                            Modifier
-                                .height(36.dp)
-                                .referenceGlassPill(18.dp)
-                                .padding(horizontal = 8.dp)
-                                .ownTouches(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val fontSize = if (wide < 230.dp) 12.sp else 14.sp
-                            Text("Clear", color = if (Pc.light) Color(0xFF1A1A1A) else Color.White, fontSize = fontSize, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.clickable { vm.clearReference() }.padding(horizontal = 8.dp, vertical = 6.dp))
-                            Text("Import", color = if (Pc.light) Color(0xFF1A1A1A) else Color.White, fontSize = fontSize, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.clickable { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }.padding(horizontal = 8.dp, vertical = 6.dp))
+            // Grab line at top edge to drag the window
+            Box(
+                Modifier.fillMaxWidth().height(GrabHeight)
+                    .pointerInput(Unit) {
+                        var total = Offset.Zero
+                        detectDragGestures(
+                            onDragStart = {
+                                total = Offset.Zero
+                                w.hold()
+                            },
+                            onDragEnd = { w.letGo() },
+                            onDragCancel = { w.letGo() },
+                        ) { change, amount ->
+                            change.consume()
+                            total += amount
+                            w.drag(total, amount)
                         }
-                    } else {
-                        Spacer(Modifier.size(1.dp))
-                    }
-
-                    Box(
-                        Modifier
-                            .size(36.dp)
-                            .referenceGlassPill(18.dp)
-                            .clickable { vm.changeReferenceOn(false) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(PcIcons.Cross, contentDescription = "Close", tint = if (Pc.light) Color(0xFF1A1A1A) else Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                Row(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 12.dp, vertical = 12.dp)
-                        .height(36.dp)
-                        .widthIn(max = 260.dp)
-                        .fillMaxWidth()
-                        .referenceGlassPill(18.dp)
-                        .padding(3.dp)
-                        .ownTouches(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val third = if (vm.modelOpen) CanvasViewModel.ReferenceMode.MODEL to "3D" else CanvasViewModel.ReferenceMode.FACE to "Face"
-                    val modes = listOf(CanvasViewModel.ReferenceMode.CANVAS to "Canvas", CanvasViewModel.ReferenceMode.IMAGE to "Image", third)
-                    for ((mode, label) in modes) {
-                        val on = vm.referenceMode == mode
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .background(if (on) Pc.Accent else Color.Transparent)
-                                .clickable { vm.changeReferenceMode(mode) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            val fontSize = if (wide < 230.dp) 12.sp else 14.sp
-                            Text(label, color = if (on) Color.White else (if (Pc.light) Color(0xFF222222) else Color.White.copy(alpha = 0.88f)), fontSize = fontSize, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
+                    },
+            ) {
+                Box(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).size(40.dp, 4.dp).clip(CircleShape).background(GrabLine))
             }
         }
 
-        // Bottom Right resize handle
-        Box(
-            Modifier
-                .align(Alignment.TopStart)
-                .offset(x = wide - 40.dp, y = topMargin + tall - 40.dp)
-                .size(56.dp)
-                .pointerInput(Unit) { detectDragGestures { change, amount -> change.consume(); vm.resizeReference(with(density) { amount.x.toDp() }, with(density) { amount.y.toDp() }, fromLeft = false) } }
-        ) {
-            Canvas(Modifier.fillMaxSize()) {
-                drawArc(
-                    color = handleBorder,
-                    startAngle = 5f,
-                    sweepAngle = 80f,
-                    useCenter = false,
-                    topLeft = Offset(-16.dp.toPx(), -16.dp.toPx()),
-                    size = Size(60.dp.toPx(), 60.dp.toPx()),
-                    style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round)
-                )
-                drawArc(
-                    color = handleColor,
-                    startAngle = 5f,
-                    sweepAngle = 80f,
-                    useCenter = false,
-                    topLeft = Offset(-16.dp.toPx(), -16.dp.toPx()),
-                    size = Size(60.dp.toPx(), 60.dp.toPx()),
-                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
-                )
-            }
+        // Resize handles at bottom corners
+        for (left in listOf(true, false)) {
+            val x = if (left) 0.dp else picture.width + margin * 2 - HandleSide
+            Box(
+                Modifier.offset(x = x, y = tall - 15.dp - HandleSide / 2).size(HandleSide)
+                    .pointerInput(left) {
+                        detectDragGestures { change, amount ->
+                            change.consume()
+                            w.resize(with(density) { amount.x.toDp() }, with(density) { amount.y.toDp() }, fromLeft = left)
+                        }
+                    },
+            )
         }
     }
 }
 
-/** The window's picture area ([width] × [height] pixels) and [picture]'s size, for the core's view of it. */
+/** The window's picture area ([width] ? [height] pixels) and [picture]'s size, for the core's view of it. */
 private fun pictureSizes(width: Float, height: Float, picture: ImageBitmap) =
     io.github.artcraftandroid.procraft.core.ReferenceSizes(width, height, picture.width.toFloat(), picture.height.toFloat())
 
 /**
- * Touches on the window's [picture] (none: an empty window): a tap hides the bars or brings them
- * back, two fit the picture; a finger held still for the eyedropper's delay picks a colour from it,
- * following the finger until it lets go; a finger moves it, two zoom and move it. [toScreen] turns
- * a point in the picture's area into one in the window, for the loupe.
+ * Touches on the window's [picture]: double-tap fits the picture; hold picks a colour; drag moves;
+ * two fingers zoom & rotate. Controls stay visible (single-tap no longer hides bars).
  */
-private suspend fun PointerInputScope.pictureGestures(vm: CanvasViewModel, picture: ImageBitmap?, toScreen: (Offset) -> Offset) {
+private suspend fun PointerInputScope.pictureGestures(vm: CanvasViewModel, w: CanvasViewModel.ReferenceWindow, picture: ImageBitmap?, toScreen: (Offset) -> Offset) {
     awaitEachGesture {
         val first = awaitFirstDown(requireUnconsumed = false)
         first.consume()
@@ -494,7 +617,6 @@ private suspend fun PointerInputScope.pictureGestures(vm: CanvasViewModel, pictu
         val slop = viewConfiguration.touchSlop
         var fingers = 1
         var moved = false
-        // held still (no other finger, not moved) until the delay is up: null
         val ended = withTimeoutOrNull(hold) {
             while (true) {
                 val e = awaitPointerEvent()
@@ -508,9 +630,9 @@ private suspend fun PointerInputScope.pictureGestures(vm: CanvasViewModel, pictu
         }
         if (ended == null && picture != null && sizes != null) {
             fun pickAt(p: Offset) {
-                val view = if (vm.referenceMode == CanvasViewModel.ReferenceMode.IMAGE) vm.referenceImageView else vm.referenceCanvasView
+                val view = if (w.mode == CanvasViewModel.ReferenceMode.IMAGE) w.imageView else w.canvasView
                 val at = io.github.artcraftandroid.procraft.core.referencePicturePoint(view, sizes, p.x, p.y) ?: return
-                vm.pickReference(picture, at[0], at[1], at[2], toScreen(p))
+                vm.pickReference(picture, at[0], at[1], at[2], toScreen(p), pen = first.type == androidx.compose.ui.input.pointer.PointerType.Stylus)
             }
             pickAt(first.position)
             while (true) {
@@ -523,79 +645,38 @@ private suspend fun PointerInputScope.pictureGestures(vm: CanvasViewModel, pictu
             if (vm.picking != null) vm.finishPick()
             return@awaitEachGesture
         }
-        // lifted where it landed: a tap, or the first of two
         if (!moved) {
             val second = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) { awaitFirstDown(requireUnconsumed = false) }
             second?.consume()
-            if (second != null) vm.fitReference()
+            if (second != null) w.fit()
             return@awaitEachGesture
         }
-        // panning, 2-finger zoom/rotate
-        var gestureScale = 1f
-        var latestScale = 1f
-        var latestMs = 0L
-        var oldestScale = 1f
-        var oldestMs = 0L
-        var fittedByPinch = false
-        var previousFingers = 0
-        var previousP0 = Offset.Zero
-        var previousP1 = Offset.Zero
-        
         while (fingers > 0) {
             val e = awaitPointerEvent()
             e.changes.forEach { it.consume() }
-            val both = e.changes.filter { it.pressed }
-            fingers = both.size
+            val down = e.changes.filter { it.pressed }
+            fingers = down.size
+            val both = down.filter { it.previousPressed }
             if (both.isEmpty() || sizes == null) continue
-            val nowMs = e.changes.firstOrNull()?.uptimeMillis ?: 0L
-            
+            val before = both.fold(Offset.Zero) { a, c -> a + c.previousPosition } / both.size.toFloat()
+            val after = both.fold(Offset.Zero) { a, c -> a + c.position } / both.size.toFloat()
+            val apartBefore = both.sumOf { (it.previousPosition - before).getDistance().toDouble() }.toFloat()
+            val apartAfter = both.sumOf { (it.position - after).getDistance().toDouble() }.toFloat()
+            var turn = 0f
             if (both.size >= 2) {
-                val p0 = both[0].position
-                val p1 = both[1].position
-                if (previousFingers >= 2) {
-                    val angleBefore = kotlin.math.atan2(previousP1.y - previousP0.y, previousP1.x - previousP0.x)
-                    val angleAfter = kotlin.math.atan2(p1.y - p0.y, p1.x - p0.x)
-                    var turn = angleAfter - angleBefore
-                    if (turn > Math.PI) turn -= (2.0 * Math.PI).toFloat()
-                    if (turn < -Math.PI) turn += (2.0 * Math.PI).toFloat()
-                    
-                    val centerBefore = (previousP0 + previousP1) / 2f
-                    val centerAfter = (p0 + p1) / 2f
-                    val distBefore = (previousP0 - previousP1).getDistance()
-                    val distAfter = (p0 - p1).getDistance()
-                    val spread = if (distBefore > 0f) distAfter / distBefore else 1f
-                    
-                    vm.pinchReference(sizes, centerBefore, centerAfter, spread, turn)
-                    
-                    gestureScale *= spread
-                    latestScale = gestureScale
-                    latestMs = nowMs
-                    if (oldestMs == 0L || nowMs - oldestMs > 45L) {
-                        oldestScale = gestureScale
-                        oldestMs = nowMs
-                    }
-                }
-                previousFingers = both.size
-                previousP0 = p0
-                previousP1 = p1
-            } else if (both.size == 1) {
-                if (previousFingers >= 2) {
-                    val pinchSpeed = if (latestMs > oldestMs) (latestScale - oldestScale) / ((latestMs - oldestMs) / 1000f) else 0f
-                    val currentView = if (vm.referenceMode == CanvasViewModel.ReferenceMode.IMAGE) vm.referenceImageView else vm.referenceCanvasView
-                    if (pinchSpeed < -2.5f && (currentView.zoom < 1.0f || gestureScale < 0.72f)) {
-                        vm.fitReference()
-                        fittedByPinch = true
-                    }
-                }
-                if (!fittedByPinch) {
-                    val p0 = both[0].position
-                    if (previousFingers == 1) {
-                        vm.pinchReference(sizes, previousP0, p0, 1f, 0f)
-                    }
-                    previousP0 = p0
-                }
-                previousFingers = both.size
+                val a0 = kotlin.math.atan2(
+                    both[1].previousPosition.y - both[0].previousPosition.y,
+                    both[1].previousPosition.x - both[0].previousPosition.x,
+                )
+                val a1 = kotlin.math.atan2(
+                    both[1].position.y - both[0].position.y,
+                    both[1].position.x - both[0].position.x,
+                )
+                turn = a1 - a0
+                if (turn > Math.PI) turn -= (2.0 * Math.PI).toFloat()
+                if (turn < -Math.PI) turn += (2.0 * Math.PI).toFloat()
             }
+            w.pinch(sizes, before, after, if (apartBefore > 0f) apartAfter / apartBefore else 1f, turn)
         }
     }
 }

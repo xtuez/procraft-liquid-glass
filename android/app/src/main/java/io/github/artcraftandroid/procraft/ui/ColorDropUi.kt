@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -28,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -45,54 +48,71 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel.DropBand
+import io.github.artcraftandroid.procraft.core.PressTurn
 import kotlin.math.roundToInt
-
-/** What a touch on a colour that can be dragged out turned out to be. */
-private enum class DropTouch { TAP, HOLD, DRAG, GONE }
 
 /**
  * A colour that can be dragged out onto the canvas to fill there (the colour button, or a swatch
  * with [swatch] giving its colour): tapped it does [onTap], held still [onHold]; dragged, its colour
- * goes with the finger as a dot and fills where it is let go below the top bar.
+ * is pulled out (of the colour button's centre, or where the swatch was pressed) and goes with the
+ * finger, filling where it is let go below the top bar. The core tells which a press is
+ * ([DropPress]): the colour button's held still goes back to the previous colour and then drags
+ * nothing out; moved far enough first, it drags.
  */
 internal fun Modifier.dropSource(vm: CanvasViewModel, swatch: (() -> Int)? = null, onHold: (() -> Unit)? = null, onTap: () -> Unit): Modifier = composed {
     val tap by rememberUpdatedState(onTap)
     val hold by rememberUpdatedState(onHold)
     val colour by rememberUpdatedState(swatch)
     var origin by remember { mutableStateOf(Offset.Zero) }
-    onGloballyPositioned { origin = it.positionInRoot() }.pointerInput(vm) {
+    var centre by remember { mutableStateOf(Offset.Zero) }
+    // on the canvas: in the window, less what the interface keeps clear of
+    val corner = LocalClearance.current.corner
+    onGloballyPositioned {
+        origin = it.positionInRoot() - corner
+        centre = origin + Offset(it.size.width / 2f, it.size.height / 2f)
+        // the colour button's centre: over the bars a dragged colour shrinks the further it is from it
+        if (colour == null) vm.dropButton = centre
+    }.pointerInput(vm) {
         awaitEachGesture {
             val down = awaitFirstDown()
             down.consume()
-            // whichever comes first: lifted, moved past the slop, or (when holding does something) held
-            val wait = if (hold != null) viewConfiguration.longPressTimeoutMillis else Long.MAX_VALUE
-            val touch = withTimeoutOrNull(wait) {
-                var seen: DropTouch? = null
-                while (seen == null) {
-                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
-                    seen = when {
-                        c == null -> DropTouch.GONE
-                        !c.pressed -> DropTouch.TAP.also { c.consume() }
-                        (c.position - down.position).getDistance() > viewConfiguration.touchSlop -> DropTouch.DRAG
-                        else -> null
-                    }
+            // the core says what the press is: lifted, held, or moved far enough to drag (a swatch
+            // holds only when holding does something)
+            val holdMs = if (hold != null) viewConfiguration.longPressTimeoutMillis else null
+            val press = DropPress.of(down.position, down.uptimeMillis, vm.density, colour != null, holdMs, viewConfiguration.touchSlop)
+            var turn = PressTurn.NONE
+            var pos = down.position
+            var ms = down.uptimeMillis
+            while (turn == PressTurn.NONE) {
+                val wait = press.wait(SystemClock.uptimeMillis())
+                val event = if (wait == null) awaitPointerEvent() else withTimeoutOrNull(wait) { awaitPointerEvent() }
+                if (event == null) {
+                    turn = press.waited(SystemClock.uptimeMillis())
+                    continue
                 }
-                seen
-            } ?: DropTouch.HOLD
-            when (touch) {
-                DropTouch.TAP -> tap()
-                DropTouch.HOLD -> hold?.invoke()
-                DropTouch.GONE -> Unit
-                DropTouch.DRAG -> {
-                    var at = origin + down.position
-                    vm.dropDragStart(at, colour?.invoke(), down.type == PointerType.Stylus || down.type == PointerType.Eraser, down.uptimeMillis)
+                val c = event.changes.firstOrNull { it.id == down.id } ?: break
+                pos = c.position
+                ms = c.uptimeMillis
+                if (!c.pressed) {
+                    c.consume()
+                    turn = press.lifted(ms)
+                    break
+                }
+                turn = press.moved(pos, ms)
+            }
+            when (turn) {
+                PressTurn.TAP -> tap()
+                PressTurn.HOLD -> hold?.invoke()
+                PressTurn.NONE -> Unit
+                PressTurn.DRAG -> {
+                    var at = origin + pos
+                    val pen = down.type == PointerType.Stylus || down.type == PointerType.Eraser
+                    val swatchRgb = colour?.invoke()
+                    vm.dropDragStart(at, swatchRgb, pen, ms, from = if (swatchRgb == null) centre else origin + down.position)
                     var lifted = false
                     while (true) {
                         // held still a moment, the colour comes to rest (a slide then sets the threshold)
@@ -116,21 +136,45 @@ internal fun Modifier.dropSource(vm: CanvasViewModel, swatch: (() -> Int)? = nul
                         vm.dropDragMove(at, c.uptimeMillis)
                     }
                     // let go on the top bar, it is put back
-                    vm.dropDragEnd(at.takeIf { lifted && it.y > Pc.BarHeight.toPx() })
+                    vm.dropDragEnd(at.takeIf { lifted && it.y > Pc.barShown.value * vm.density })
                 }
             }
         }
     }
 }
 
-/** The colour being dragged out: a flat dot under the finger. */
+/**
+ * The colour being dragged out, as the core's [io.github.artcraftandroid.procraft.core.ColourBlob]
+ * works it out each frame: a drop pulled out of the colour button that lets go and follows the
+ * finger as a ball, springing and wobbling on its own.
+ */
 @Composable
 fun DropDot(vm: CanvasViewModel) {
-    val (at, rgb) = vm.dropDot ?: return
-    Box(
-        Modifier.offset { IntOffset((at.x - DotSize.toPx() / 2).roundToInt(), (at.y - DotSize.toPx() / 2).roundToInt()) }
-            .size(DotSize).clip(CircleShape).background(CanvasSpace.color(rgb)),
-    )
+    val blob = vm.dropBlob ?: return
+    val rgb = vm.dropDot?.second ?: return
+    var shape by remember(blob) { mutableStateOf<io.github.artcraftandroid.procraft.core.BlobShape?>(null) }
+    LaunchedEffect(blob) {
+        while (true) withFrameMillis { shape = blob.shape(SystemClock.uptimeMillis().toDouble()) }
+    }
+    val outlines = shape?.outlines ?: return
+    val colour = CanvasSpace.color(rgb)
+    val scale = vm.density
+    Canvas(Modifier.fillMaxSize()) {
+        // points to pixels; the outlines filled together, where they cross too
+        val path = Path()
+        for (outline in outlines) {
+            val p = outline.points
+            if (p.size < 6) continue
+            path.moveTo(p[0] * scale, p[1] * scale)
+            var i = 2
+            while (i + 1 < p.size) {
+                path.lineTo(p[i] * scale, p[i + 1] * scale)
+                i += 2
+            }
+            path.close()
+        }
+        drawPath(path, colour)
+    }
 }
 
 /**
@@ -151,14 +195,13 @@ fun DropBandUi(vm: CanvasViewModel) {
     if (band == DropBand.NONE && shown.value <= 0f) return
     val what = kept[0]
     val ink = if (Pc.light) Color(0xFF222222) else Color(0xFFC5C5C5)
-    val blue = if (Pc.light) Color(0xFF0A8CFD) else Color(0xFF0076FD)
-    val topBarHeight = Pc.BarHeight + androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    BoxWithConstraints(Modifier.offset(y = topBarHeight).fillMaxWidth().clipToBounds()) {
+    val blue = Pc.tinted(if (Pc.light) Color(0xFF0A8CFD) else Color(0xFF0076FD))
+    BoxWithConstraints(Modifier.offset(y = Pc.barShown).fillMaxWidth().clipToBounds()) {
         val width = maxWidth
         Column(Modifier.graphicsLayer { translationY = -(1f - shown.value) * size.height }) {
             Box(Modifier.fillMaxWidth().height(32.dp).background(if (Pc.light) BandLight else BandDark), contentAlignment = Alignment.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("ColorDrop", color = ink, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(tr("ColorDrop"), color = ink, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     Spacer(Modifier.width(13.dp))
                     if (what == DropBand.FILLING) {
                         // the tick ends filling
@@ -178,14 +221,14 @@ fun DropBandUi(vm: CanvasViewModel) {
                             Modifier.size(101.dp, 20.dp).clip(RoundedCornerShape(10.dp)).background(blue).press { vm.continueFilling() },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("Continue filling", color = Color.White, fontSize = 11.7.sp, maxLines = 1)
+                            Text(tr("Continue filling"), color = Color.White, fontSize = 11.7.sp, maxLines = 1)
                         }
                     }
                 }
             }
             if (vm.dropSliding) {
                 Box(Modifier.fillMaxWidth().height(24.dp).background(if (Pc.light) RowLight else RowDark), contentAlignment = Alignment.Center) {
-                    Text("Threshold ${(vm.dropThreshold * 100).roundToInt()}%", color = ink, fontSize = 14.4.sp, maxLines = 1)
+                    Text(tr("Threshold {0}%", (vm.dropThreshold * 100).roundToInt()), color = ink, fontSize = 14.4.sp, maxLines = 1)
                 }
             }
             if (what == DropBand.DRAGGING || what == DropBand.FILLING) {
@@ -199,9 +242,6 @@ fun DropBandUi(vm: CanvasViewModel) {
 private fun Modifier.press(onClick: () -> Unit): Modifier = composed {
     clickable(remember { MutableInteractionSource() }, indication = null, onClick = onClick)
 }
-
-/** The dragged colour's dot, across. */
-private val DotSize = 55.5.dp
 
 /** The band, translucent over the canvas, dark and light. */
 private val BandDark = Color(0xD63B3B3B)

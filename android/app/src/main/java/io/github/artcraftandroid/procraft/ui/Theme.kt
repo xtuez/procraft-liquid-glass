@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.artcraftandroid.procraft.core.InterfacePart
 
 /** Interface colours and sizes. Sizes in dp equal the measured points. */
 object Pc {
@@ -20,8 +21,67 @@ object Pc {
 
     val Panel: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0xF7262626, 0xF7E6E6E6)
     val Row: Color get() = pick(0xFF303030, 0xFFD8D8D8)
-    val RowSelected = Color(0xFF0076FD)
-    val Accent = Color(0xFF0076FD)
+
+    /** A plugin has the colour panel's Classic show a triangle in place of its square. */
+    var colourTriangle by mutableStateOf(false)
+
+    /** A plugin has the colour panel's sliders step one unit at a tap on either end. */
+    var colourSteps by mutableStateOf(false)
+
+    /** A plugin has the colour panel's swatch show the colour as the panel opened beside the colour now. */
+    var colourBefore by mutableStateOf(false)
+
+    /** A picker plugin's Classic square, while one is on: its picture, and where touches land and the knob sits. */
+    var picker by mutableStateOf<ClassicPicker?>(null)
+
+    /** How big each part of the interface shows next to the rest of it, as a plugin says (1: as the rest), in [InterfacePart]'s order. */
+    var partScales by mutableStateOf(List(InterfacePart.entries.size) { 1f })
+
+    /** How big [part] shows next to the rest of the interface. */
+    fun partScale(part: InterfacePart): Float = partScales.getOrElse(part.ordinal) { 1f }
+
+    /**
+     * How far the top bar's buttons sit below the window's top to clear a cutout over them (a
+     * camera's: see [Cutouts]); its glass reaches up over the cutout. Set by the canvas screen.
+     */
+    var barDrop by mutableStateOf(0.dp)
+
+    /**
+     * How far in from its edge the side bar stands to clear a cutout beside it (see [Cutouts]). Set
+     * by the canvas screen.
+     */
+    var sideBarShift by mutableStateOf(0.dp)
+
+    /** How far down the top bar reaches, as it shows: what hangs from it hangs from there. */
+    val barShown: Dp get() = barDrop + BarHeight * partScale(InterfacePart.TOP_BAR)
+
+    /** How far in from its edge the side bar reaches, as it shows: what keeps clear of it keeps clear of that. */
+    val sideBarShown: Dp get() = sideBarShift + SideBarWidth * partScale(InterfacePart.SIDE_BAR)
+
+    /** A plugin has the floating colour window show Classic's picker alone: no title or mode icons. */
+    var floatingPickerOnly by mutableStateOf(false)
+
+    /** Plugins' menus with choices for Classic's corner, while any has: a button there opens them. */
+    var classicMenu by mutableStateOf<ClassicMenu?>(null)
+
+    /** The panels a plugin lets be torn off into windows of their own. */
+    var floatingPanels by mutableStateOf(emptySet<io.github.artcraftandroid.procraft.core.FloatingPanel>())
+
+    /** The notices that show, as the plugins say: one of something done may not; one of something gone wrong always does. */
+    var noticesShown by mutableStateOf(io.github.artcraftandroid.procraft.core.NoticeKind.entries.toSet())
+
+    /** The accent a plugin gives the interface, if one does: drawn in place of the interface's blues. */
+    var accentGiven by mutableStateOf<Color?>(null)
+
+    /** [blue], one of the interface's own blues, or the accent a plugin gives in its place (its alpha kept). */
+    fun tinted(blue: Color): Color = accentGiven?.copy(alpha = blue.alpha) ?: blue
+
+    /** The accent [plugins] give, if any. */
+    fun accentOf(plugins: io.github.artcraftandroid.procraft.core.Plugins): Color? =
+        plugins.accentColour()?.let { Color(0xFF000000L or it.toLong()) }
+
+    val RowSelected: Color get() = tinted(Color(0xFF0076FD))
+    val Accent: Color get() = tinted(Color(0xFF0076FD))
     val Text: Color get() = pick(0xFFFFFFFF, 0xFF222222)
     val TextDim: Color get() = pick(0xCCFFFFFF, 0x99000000)
     val Disabled: Color get() = pick(0x66FFFFFF, 0x4D000000)
@@ -32,7 +92,7 @@ object Pc {
     val Bar: Color get() = if (disableLiquidGlass) pick(0xFF1C1C1C, 0xFFE8E8E8) else pick(0x4D000000, 0x24FFFFFF)
     val BarText: Color get() = pick(0xFFFFFFFF, 0xFF3B3B3B)
     val BarGlyph: Color get() = pick(0xFFFFFFFF, 0xFF373737)
-    val BarGlyphSelected = Color(0xFF0076FD)
+    val BarGlyphSelected: Color get() = tinted(Color(0xFF0076FD))
     val ActionDisc: Color get() = pick(0xFF141414, 0xFFEDEDED)
     val ActionGlyph: Color get() = pick(0xFFFFFFFF, 0xFF646464)
     val ColorRing: Color get() = pick(0xFFFFFFFF, 0xFF696969)
@@ -42,11 +102,11 @@ object Pc {
     val BarButtonHeight = 38.dp
     val GalleryWidth = 58.dp
     val ActionDiscSize = 32.dp
-    val ColorDot = 31.dp
+    val ColorDot = 22.dp
 
     // Popover Panels (Actions, Adjustments, Layers, Colors, Brushes) -> WAJIB SOLID saat disableLiquidGlass == true
     val PopoverFill: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x45000000, 0x22FFFFFF)
-    val PopoverFrost: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x45000000, 0x22FFFFFF)
+    val PopoverFrost: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x14808080, 0x12808080)
     val GalleryPopover: Color get() = pick(0xFF212121, 0xFFE6E6E6)
     // Pertahankan drop shadow di sekitar panel solid
     val PopoverShadow: Color get() = if (disableLiquidGlass) pick(0x52000000, 0x2C000000) else pick(0x38000000, 0x24000000)
@@ -71,6 +131,8 @@ object Pc {
     val BrushColumn: Color get() = if (disableLiquidGlass) pick(0xFF1A1A1A, 0xFFDCDCDC) else pick(0x00000000, 0x00000000)
     val Grabber: Color get() = pick(0xB3FFFFFF, 0xFFB0B0B0)
     val SwatchEdge: Color get() = pick(0xFF5A5A5A, 0xFFC0C0C0)
+    /** The colour model's button left of the colour panel's swatches. */
+    val ModelButton: Color get() = pick(0xFF3A3A3A, 0xFFDCDCDC)
     val SaturationGrey = Color(0xFF7F7F7F)
     val ClearText: Color get() = pick(0xFFFFFFFF, 0xFF4A4A4A)
     val EmptySwatch: Color get() = pick(0xFF2A2A2A, 0xFFD9D9D9)
@@ -134,21 +196,22 @@ object Pc {
     val LightChip = Color(0xFFD6D6D6)
 
     // Side Bar (solid saat disableLiquidGlass aktif, tanpa glass rim)
-    val SideBar: Color get() = if (disableLiquidGlass) pick(0xFF1C1C1C, 0xFFE8E8E8) else pick(0x4D000000, 0x24FFFFFF)
-    val SliderTrack: Color get() = if (disableLiquidGlass) pick(0xFF3A3A3A, 0xFFD0D0D0) else pick(0x40000000, 0x35FFFFFF)
+    val SideBar: Color get() = if (disableLiquidGlass) pick(0xFF1C1C1C, 0xFFE8E8E8) else Color.Transparent
+    val SliderTrack: Color get() = (if (disableLiquidGlass) pick(0xFF3A3A3A, 0xFFD0D0D0) else pick(0x40000000, 0x35FFFFFF))
+        .let { c -> sliderLook.trackOpacity?.let { c.copy(alpha = it) } ?: c }
+    /** How the side bar's slider tracks look as a plugin says (their opacity, and whether what is behind is frosted). */
+    var sliderLook by mutableStateOf(io.github.artcraftandroid.procraft.core.SliderLook(null, null))
     val SliderRim: Color get() = if (disableLiquidGlass) Color.Transparent else pick(0x26FFFFFF, 0x35FFFFFF)
     val SliderRimWidth = 0.8.dp
+    val SliderEdge: Color get() = pick(0x28000000, 0x10000000)
+    val SliderEdgeWidth = 0.5.dp
     val SliderThumb: Color get() = pick(0xFFFFFFFF, 0xFFF8F8F8)
+    val NotchMark = Color(0xB3808080)
     val SideGlyph: Color get() = pick(0xFFFFFFFF, 0xFF646464)
     val SideGlyphDisabled: Color get() = pick(0x4DFFFFFF, 0x33000000)
     val SideBarWidth = 51.dp
     val SideBarHeight = 519.dp
     val SideBarCorner = 20.dp
-    /** Where the side bar's centre sits, as a fraction of the screen height. */
-    const val SIDE_BAR_CENTRE = 0.5234f
-    /** Left under the side bar in a window too short for its measured tracks, and how short they go. */
-    private val ShortSideBarFoot = 17.dp
-    private val ShortestTrack = 44.dp
     val SliderWidth = 40.dp
     val SliderHeight = 170.dp
     val SliderCorner = 13.dp
@@ -168,9 +231,9 @@ object Pc {
         return when {
             room < 435.dp -> 2.dp to 4.dp
             room < 530.dp -> 8.dp to 14.dp
-            room < 625.dp -> 26.dp to 14.dp
+            room < 625.dp -> 14.dp to 14.dp
             room < 730.dp -> 8.dp to 14.dp
-            else -> 26.dp to 14.dp
+            else -> 14.dp to 14.dp
         }
     }
 
@@ -188,7 +251,14 @@ object Pc {
         BarFit(8.dp, 0.dp, 0.dp, BarButtonWidth),
         BarFit(8.dp, 0.dp, 0.dp, 36.dp),
         BarFit(4.dp, 0.dp, 0.dp, 32.dp),
+        // a phone a little narrower than 360 (its display size made larger): the buttons' glyphs
+        // drawn smaller with them, so the tools never cover Selection and Transform
+        BarFit(4.dp, 0.dp, 0.dp, 28.dp),
+        BarFit(2.dp, 0.dp, 0.dp, 26.dp),
     )
+
+    /** How much smaller than drawn a top bar button [width] wide draws its glyph: none down to 32. */
+    fun barGlyphScale(width: Dp): Float = (width / 32.dp).coerceAtMost(1f)
 
     /**
      * The spacing of a top bar [width] wide: the measured step for that width, or where its two
@@ -201,20 +271,6 @@ object Pc {
         return if (measured.needs <= width) measured else NarrowBars.firstOrNull { it.needs <= width } ?: NarrowBars.last()
     }
 
-    /** Where the side bar goes: its top, and how long each of its two tracks is. */
-    data class SideBarFit(val top: Dp, val track: Dp)
-
-    /**
-     * The side bar in a window [height] tall: at [SIDE_BAR_CENTRE] with its measured tracks wherever
-     * that clears the top bar; in a shorter window (split screen) just under the top bar, its tracks
-     * giving up what it is short of, so that all of it can be reached.
-     */
-    fun sideBarFit(height: Dp): SideBarFit {
-        val top = height * SIDE_BAR_CENTRE - SideBarHeight / 2
-        if (top >= BarHeight) return SideBarFit(top, SliderHeight)
-        val rest = SideBarHeight - SliderHeight * 2
-        return SideBarFit(BarHeight, ((height - BarHeight - ShortSideBarFoot - rest) / 2).coerceIn(ShortestTrack, SliderHeight))
-    }
 }
 
 /**
@@ -251,9 +307,41 @@ object CanvasSpace {
         }
     }
 
-    /** [bitmap], of the canvas's colours, marked with the canvas's space. */
+    /** [bitmap], of the canvas's colours, marked with the canvas's space (before Android 10, a copy so marked). */
     fun tag(bitmap: android.graphics.Bitmap): android.graphics.Bitmap {
-        if (p3) bitmap.setColorSpace(displayP3)
-        return bitmap
+        if (!p3) return bitmap
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            bitmap.setColorSpace(displayP3)
+            return bitmap
+        }
+        // a bitmap's space can't be changed before Android 10: its pixels go into one made in it
+        val config = bitmap.config ?: android.graphics.Bitmap.Config.ARGB_8888
+        val tagged = android.graphics.Bitmap.createBitmap(bitmap.width, bitmap.height, config, true, displayP3)
+        val pixels = java.nio.ByteBuffer.allocate(bitmap.byteCount)
+        bitmap.copyPixelsToBuffer(pixels)
+        pixels.rewind()
+        tagged.copyPixelsFromBuffer(pixels)
+        return tagged
     }
 }
+
+/**
+ * A picker plugin's Classic square: [pick] gives the saturation and brightness at a point and [point] where they sit
+ * (points 0..1 across and down); [picture] draws it for a hue, a side in pixels, premultiplied RGBA (none if it
+ * couldn't be drawn: its plugin goes off). If it picks the hue too, on a ring of its own: [hue] gives the hue a touch
+ * starting at a point picks (none where it picks saturation and brightness), and [huePoint] where a hue's knob sits
+ * (none while the hue slider has the hue).
+ */
+class ClassicPicker(
+    val pick: (Float, Float) -> List<Float>?,
+    val point: (Float, Float) -> List<Float>?,
+    val picture: (Float, Int) -> ByteArray?,
+    val hue: (Float, Float) -> Float? = { _, _ -> null },
+    val huePoint: (Float) -> List<Float>? = { null },
+)
+
+/** Plugins' menus at Classic's corner: their [choices] (each its icon, words and whether it stands now), and [choose], which picks one by its key. */
+class ClassicMenu(
+    val choices: List<io.github.artcraftandroid.procraft.core.PluginChoice>,
+    val choose: (String) -> Unit,
+)

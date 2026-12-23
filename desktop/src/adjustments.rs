@@ -4,14 +4,17 @@
 //! adjustment's own panel rising from the foot of the window. What each does is the core's
 //! (adjusting.rs); the touches swipe its amount.
 
-use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use procraft_core::tr;
+
+use crate::scroll::ScrollArea;
+use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{
-    AdjustShown, Adjustment, CLONE_PUCK_RADIUS, CanvasSession, PerspectiveKind, PluginInfo, adjustment_groups,
-    adjustment_label,
+    AdjustShown, Adjustment, CLONE_PUCK_RADIUS, CanvasSession, PerspectiveKind, PluginAction, PluginInfo,
+    adjustment_groups, adjustment_label,
 };
 
 use crate::icons::{self, Icon};
-use crate::look::{Look, Themed, Weight, argb, pc, text};
+use crate::look::{Look, Themed, Weight, argb, modes_ink, pc, text};
 use crate::panel;
 
 const MENU_WIDTH: f32 = 330.0;
@@ -19,9 +22,6 @@ const MENU_BOTTOM_MARGIN: f32 = 25.0;
 const GROUP_FILL: Themed = Themed(0x420C0C0C, 0xFFE8E8E8);
 const GROUP_LINE: Themed = Themed(0x06FFFFFF, 0xFFE2E2E2);
 const MENU_TEXT: Themed = Themed(0xFFC5C5C5, 0xFF393939);
-const MODE_BAR: Themed = Themed(0xD63B3B3B, 0xD6EEEEEE);
-const MODE_TEXT: Themed = Themed(0xFFC5C5C5, 0xFF6A6A6A);
-const MODES_FILL: Themed = Themed(0xFF7B7B7B, 0xFFFFFFFF);
 const PANEL_FILL: Themed = Themed(0xF71E1E1E, 0xF7F1F1F1);
 const HSB_LABEL: Themed = Themed(0xFF808080, 0xFF595959);
 const HSB_VALUE: Themed = Themed(0xFFEDEDED, 0xFF363636);
@@ -60,7 +60,6 @@ fn icon(a: Adjustment) -> &'static Icon {
 pub enum Asked {
     Apply,
     Undo,
-    Preview,
     Cancel,
     Reset,
 }
@@ -74,18 +73,23 @@ pub enum MenuRow {
     Back,
     /// Opens the filter of this id.
     Filter(String),
+    /// Runs the plugin action of this key.
+    Action(String),
 }
 
-/// The menu's groups: the adjustments and, with a filter imported, a group more for the row that
-/// turns to them. With none, it isn't there.
-fn menu_groups(filters: &[PluginInfo], showing_filters: bool) -> Vec<Vec<(String, MenuRow)>> {
+/// The menu's groups: the adjustments and, with a filter imported or a plugin's action listed
+/// there, a group more for the row that turns to them. With none, it isn't there.
+fn menu_groups(filters: &[PluginInfo], actions: &[PluginAction], showing_filters: bool) -> Vec<Vec<(String, MenuRow)>> {
     if showing_filters {
-        return vec![filters.iter().map(|filter| (filter.name.clone(), MenuRow::Filter(filter.id.clone()))).collect()];
+        let filters = filters.iter().map(|filter| (filter.name.clone(), MenuRow::Filter(filter.id.clone())));
+        let actions = actions.iter().map(|a| (a.label.clone(), MenuRow::Action(a.key.clone())));
+        let groups = [filters.collect::<Vec<_>>(), actions.collect()];
+        return groups.into_iter().filter(|group| !group.is_empty()).collect();
     }
     let row = |a: &Adjustment| (adjustment_label(*a), MenuRow::Open(*a));
     let mut groups: Vec<Vec<(String, MenuRow)>> =
         adjustment_groups().iter().map(|group| group.iter().map(row).collect()).collect();
-    if !filters.is_empty() {
+    if !filters.is_empty() || !actions.is_empty() {
         groups.push(vec![("Plugins".to_owned(), MenuRow::Plugins)]);
     }
     groups
@@ -104,22 +108,24 @@ pub fn menu(
     button: Rect,
     backdrops: &mut Vec<f32>,
     filters: &[PluginInfo],
+    actions: &[PluginAction],
     showing_filters: bool,
 ) -> (Rect, Option<MenuRow>) {
-    let screen = ctx.content_rect();
+    let screen = panel::screen(ctx);
     let (left, arrow_x) = panel::place(ctx, MENU_WIDTH, button.center().x);
     let top = screen.top() + pc::BAR_HEIGHT;
-    let groups = menu_groups(filters, showing_filters);
+    let groups = menu_groups(filters, actions, showing_filters);
     let rows: f32 = groups.iter().map(|g| g.len() as f32 * 44.0 + g.len().saturating_sub(1) as f32).sum::<f32>()
         + 10.0 * groups.len().saturating_sub(1) as f32;
     let content = panel::ARROW_HEIGHT + 52.0 + 8.0 + rows + 10.0;
     let height = content.min(screen.bottom() - MENU_BOTTOM_MARGIN - top);
     let rect = Rect::from_min_size(pos2(left, top), vec2(MENU_WIDTH, height));
+    let rect = panel::hung_rect(ctx, rect, content, MENU_BOTTOM_MARGIN);
     let mut tapped = None;
-    egui::Area::new(Id::unique("adjustments menu")).fixed_pos(rect.min).order(Order::Foreground).show(ctx, |ui| {
+    panel::area(ctx, Id::unique("adjustments menu"), rect).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click());
         panel::frame(ui, look, "adjustments frame", rect, arrow_x, backdrops);
-        let body = panel::body(rect);
+        let body = panel::body_in(ui.ctx(), rect);
         // a 52 header, the title's capitals from 28.5 below the panel's top; the groups 8 into the
         // list under it
         if showing_filters {
@@ -127,13 +133,21 @@ pub fn menu(
             let back = menu_back(body);
             look.icon(ui, &icons::CHEVRON_LEFT, back.center(), 22.0, argb(panel::PANEL_TITLE));
             let at = pos2(back.right(), back.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, "Plugins", 22.0, Weight::Bold, argb(panel::PANEL_TITLE));
+            text(ui.painter(), at, Align2::LEFT_CENTER, tr("Plugins"), 22.0, Weight::Bold, argb(panel::PANEL_TITLE));
             if ui.interact(back, ui.scope_id().with("back"), Sense::click()).clicked() {
                 tapped = Some(MenuRow::Back);
             }
         } else {
             let title = pos2(body.left() + 24.0, body.top() + 22.5);
-            text(ui.painter(), title, Align2::LEFT_TOP, "Adjustments", 24.0, Weight::Bold, argb(panel::PANEL_TITLE));
+            text(
+                ui.painter(),
+                title,
+                Align2::LEFT_TOP,
+                tr("Adjustments"),
+                24.0,
+                Weight::Bold,
+                argb(panel::PANEL_TITLE),
+            );
         }
         let list = Rect::from_min_max(pos2(body.left() + 10.0, body.top() + 52.0 + 8.0), body.max - vec2(10.0, 10.0));
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
@@ -176,6 +190,7 @@ pub fn menu(
 pub struct Adjustments {
     /// Where the tap menu is open (points), after a tap on the canvas.
     pub menu_at: Option<Pos2>,
+    preview_held: bool,
     /// The Layer / Pencil choice is open (a touch on the canvas closes it).
     pub modes_open: bool,
     /// The menu has turned to the filters imported.
@@ -198,7 +213,10 @@ impl Adjustments {
         backdrops: &mut Vec<f32>,
     ) -> Option<Asked> {
         let shown = session.adjustment_shown();
-        let a = shown.adjustment?;
+        let Some(a) = shown.adjustment else {
+            self.preview_held = false;
+            return None;
+        };
         if let Some(&[x, y]) = shown.clone_puck.as_deref() {
             clone_puck(ctx, pos2(x, y) / ctx.pixels_per_point());
         }
@@ -233,13 +251,18 @@ impl Adjustments {
             hsb_panel(ctx, session, &shown);
         }
         self.toolbars.show(ctx, look, session, &shown, gradients, colours, backdrops);
-        self.pie(ctx, look)
+        let asked = self.pie(ctx, look);
+        if self.preview_held != shown.preview {
+            session.adjustment_preview(self.preview_held);
+        }
+        asked
     }
 
     /// The menu a tap on the canvas opens: apply above, undo to the left, preview in the middle,
     /// cancel to the right and reset below, round the tap, kept on the screen. A tap elsewhere
     /// closes it.
     fn pie(&mut self, ctx: &egui::Context, look: &mut Look) -> Option<Asked> {
+        let was_held = std::mem::take(&mut self.preview_held);
         let tapped = self.menu_at?;
         let screen = ctx.content_rect();
         // 12 from the sides, against the top, 25 above the bottom (as measured)
@@ -253,12 +276,12 @@ impl Adjustments {
         let mut close = false;
         egui::Area::new(Id::unique("adjustment pie")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             close = ui.allocate_rect(screen, Sense::click()).clicked();
-            let items: [(&Icon, &str, (f32, f32), Asked); 5] = [
-                (&icons::APPLY, "Apply", (0.0, -1.0), Asked::Apply),
-                (&icons::PIE_UNDO, "Undo", (-1.0, 0.0), Asked::Undo),
-                (&icons::PREVIEW, "Preview", (0.0, 0.0), Asked::Preview),
-                (&icons::CANCEL_ADJUST, "Cancel", (1.0, 0.0), Asked::Cancel),
-                (&icons::PIE_RESET, "Reset", (0.0, 1.0), Asked::Reset),
+            let items = [
+                (&icons::APPLY, tr("Apply"), (0.0, -1.0), Some(Asked::Apply)),
+                (&icons::PIE_UNDO, tr("Undo"), (-1.0, 0.0), Some(Asked::Undo)),
+                (&icons::PREVIEW, tr("Preview"), (0.0, 0.0), None),
+                (&icons::CANCEL_ADJUST, tr("Cancel"), (1.0, 0.0), Some(Asked::Cancel)),
+                (&icons::PIE_RESET, tr("Reset"), (0.0, 1.0), Some(Asked::Reset)),
             ];
             for (glyph, label, (dx, dy), what) in items {
                 let centre = at + vec2(PIE_STEP * dx, PIE_STEP * dy);
@@ -276,13 +299,26 @@ impl Adjustments {
                     Weight::Regular,
                     ink,
                 );
-                if ui.interact(button, ui.scope_id().with(("pie", label)), Sense::click()).clicked() {
-                    asked = Some(what);
+                let id = ui.scope_id().with(("pie", label));
+                if let Some(what) = what {
+                    if ui.interact(button, id, Sense::click()).clicked() {
+                        asked = Some(what);
+                    }
+                } else {
+                    let response = ui.interact(button, id, Sense::click_and_drag());
+                    self.preview_held = response.is_pointer_button_down_on()
+                        && ui.input(|i| {
+                            i.focused
+                                && i.pointer.latest_pos().is_some()
+                                && i.pointer.primary_down()
+                                && (was_held || i.pointer.primary_pressed())
+                        });
                 }
             }
         });
         if asked.is_some() || close {
             self.menu_at = None;
+            self.preview_held = false;
         }
         asked
     }
@@ -381,13 +417,14 @@ fn bar(ctx: &egui::Context, look: &mut Look, shown: &AdjustShown, a: Adjustment,
 
 fn bar_in(ui: &Ui, look: &mut Look, shown: &AdjustShown, a: Adjustment, band: Rect, width_all: f32) {
     let painter = ui.painter();
-    painter.rect_filled(band, 0, argb(MODE_BAR));
-    let ink = argb(MODE_TEXT);
+    painter.rect_filled(band, 0, argb(pc::MODE_BAR));
+    let ink = argb(pc::MODE_TEXT);
     let label = shown.plugin.as_ref().map_or_else(|| adjustment_label(a), |filter| filter.name.clone());
     let swiped = procraft_core::adjustment_swiped(a);
     let paintable = procraft_core::adjustment_paintable(a);
     let amount = format!("{}%", (shown.amount * 100.0).round() as i32);
-    let measure = |s: &str, size: f32, w: Weight| painter.layout_no_wrap(s.into(), w.font(size), ink).size().x;
+    let measure =
+        |s: &str, size: f32, w: Weight| crate::look::layout_no_wrap(painter, s.into(), w.font(size), ink).size().x;
     let width = 33.0
         + measure(&label, 17.0, Weight::Bold)
         + if swiped { 3.0 + measure(&amount, 14.0, Weight::Regular) } else { 0.0 }
@@ -419,15 +456,24 @@ pub(crate) fn layer_opacity_bar(ctx: &egui::Context, opacity: f32, top: f32) {
         ctx,
         |ui| {
             let painter = ui.painter();
-            painter.rect_filled(band, 0, argb(MODE_BAR));
-            let ink = argb(MODE_TEXT);
+            painter.rect_filled(band, 0, argb(pc::MODE_BAR));
+            let ink = argb(pc::MODE_TEXT);
             let amount = format!("{}%", (opacity * 100.0).round() as i32);
-            let measure = |s: &str, size: f32, w: Weight| painter.layout_no_wrap(s.into(), w.font(size), ink).size().x;
+            let measure = |s: &str, size: f32, w: Weight| {
+                crate::look::layout_no_wrap(painter, s.into(), w.font(size), ink).size().x
+            };
             let width = 33.0 + measure("Opacity", 17.0, Weight::Bold) + 3.0 + measure(&amount, 14.0, Weight::Regular);
             let x = band.center().x - width / 2.0;
-            opacity_glyph(painter, pos2(x + 16.5, band.center().y), ink, argb(MODE_BAR));
-            let x =
-                text(painter, pos2(x + 33.0, band.center().y), Align2::LEFT_CENTER, "Opacity", 17.0, Weight::Bold, ink);
+            opacity_glyph(painter, pos2(x + 16.5, band.center().y), ink, argb(pc::MODE_BAR));
+            let x = text(
+                painter,
+                pos2(x + 33.0, band.center().y),
+                Align2::LEFT_CENTER,
+                tr("Opacity"),
+                17.0,
+                Weight::Bold,
+                ink,
+            );
             text(
                 painter,
                 pos2(x.right() + 3.0, band.center().y),
@@ -479,7 +525,7 @@ fn modes(ctx: &egui::Context, look: &mut Look, pencil: bool, top: f32) -> Option
     let mut chosen = None;
     egui::Area::new(Id::unique("adjust modes")).fixed_pos(capsule.min).order(Order::Foreground).show(ctx, |ui| {
         ui.allocate_rect(capsule, Sense::click());
-        ui.painter().rect_filled(capsule, 18, argb(MODES_FILL));
+        ui.painter().rect_filled(capsule, 18, argb(pc::MODES_FILL));
         for (k, (is_pencil, glyph, label)) in
             [(false, &icons::MODE_LAYER, "Layer"), (true, &icons::MODE_PENCIL, "Pencil")].into_iter().enumerate()
         {
@@ -489,9 +535,10 @@ fn modes(ctx: &egui::Context, look: &mut Look, pencil: bool, top: f32) -> Option
             }
             // drawn in 27 x 32 (the pencil 24 x 32) frames, shown as they are
             let w = if is_pencil { 24.0 } else { 27.0 };
-            look.icon(ui, glyph, pos2(item.left() + 24.0 + w / 2.0, item.center().y), w, Color32::WHITE);
+            let ink = modes_ink(pencil == is_pencil);
+            look.icon(ui, glyph, pos2(item.left() + 24.0 + w / 2.0, item.center().y), w, ink);
             let at = pos2(item.left() + 24.0 + w + 1.5, item.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, label, 14.0, Weight::Regular, Color32::WHITE);
+            text(ui.painter(), at, Align2::LEFT_CENTER, label, 14.0, Weight::Regular, ink);
             if ui.interact(item, ui.scope_id().with(("adjust mode", k)), Sense::click()).clicked() {
                 chosen = Some(is_pencil);
             }
@@ -506,13 +553,19 @@ fn hsb_panel(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown) 
     let screen = ctx.content_rect();
     let wide = screen.width() > screen.height();
     let size = if wide { vec2(961.0, 95.0) } else { vec2(532.0, 220.0) };
-    let rect = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - PANEL_RISE - size.y), size);
+    let rect = crate::panel::bottom_rect(
+        ctx,
+        Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - PANEL_RISE - size.y), size),
+    );
     let [h, s, b] = [0, 1, 2].map(|i| shown.hsb.get(i).copied().unwrap_or(0.5));
     egui::Area::new(Id::unique("hsb panel")).fixed_pos(rect.min).order(Order::Foreground).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click());
         ui.painter().rect_filled(rect, 33, argb(PANEL_FILL));
-        let rows: [(&str, f32, Track); 3] =
-            [("Hue", h, Track::Hue), ("Saturation", s, Track::Saturation), ("Brightness", b, Track::Brightness)];
+        let rows: [(&str, f32, Track); 3] = [
+            (tr("Hue"), h, Track::Hue),
+            (tr("Saturation"), s, Track::Saturation),
+            (tr("Brightness"), b, Track::Brightness),
+        ];
         for (i, (label, value, track)) in rows.into_iter().enumerate() {
             let row = if wide {
                 // side by side, 13 apart
@@ -607,12 +660,20 @@ mod tests {
             on_key: String::new(),
             problem: None,
             controls: Vec::new(),
+            brush_controls: Vec::new(),
+            actions: Vec::new(),
+            kinds: Vec::new(),
+            layer_kinds: Vec::new(),
+            permissions: Vec::new(),
+            features: Vec::new(),
+            top: Vec::new(),
+            api: 0,
         }
     }
 
     #[test]
     fn with_no_filter_the_menu_is_the_adjustments_alone() {
-        let groups = menu_groups(&[], false);
+        let groups = menu_groups(&[], &[], false);
         assert_eq!(groups.len(), adjustment_groups().len());
         assert!(groups.iter().flatten().all(|(_, row)| matches!(row, MenuRow::Open(_))));
     }
@@ -620,12 +681,27 @@ mod tests {
     #[test]
     fn a_filter_adds_one_row_and_that_turns_the_menu_to_them() {
         let filters = [filter()];
-        let groups = menu_groups(&filters, false);
+        let groups = menu_groups(&filters, &[], false);
         assert_eq!(groups.len(), adjustment_groups().len() + 1);
         assert_eq!(groups.last().unwrap(), &vec![("Plugins".to_owned(), MenuRow::Plugins)]);
-        let turned = menu_groups(&filters, true);
+        let turned = menu_groups(&filters, &[], true);
         let rows = [("Lines".to_owned(), MenuRow::Filter("org.example.lines".to_owned()))];
         assert_eq!(turned, vec![rows.to_vec()], "only the filters: the way back isn't a row");
+    }
+
+    #[test]
+    fn a_plugin_action_listed_there_shows_under_plugins_after_the_filters() {
+        let action = PluginAction {
+            key: "org.example.halftone.dots".to_owned(),
+            label: "Halftone".to_owned(),
+            place: procraft_core::PluginPlace::Adjustments,
+        };
+        let alone = menu_groups(&[], std::slice::from_ref(&action), false);
+        assert_eq!(alone.last().unwrap(), &vec![("Plugins".to_owned(), MenuRow::Plugins)]);
+        let turned = menu_groups(&[filter()], std::slice::from_ref(&action), true);
+        let dots = ("Halftone".to_owned(), MenuRow::Action("org.example.halftone.dots".to_owned()));
+        assert_eq!(turned.len(), 2, "the filters, then the actions, each a group");
+        assert_eq!(turned[1], vec![dots]);
     }
 
     /// What a tap at the top of the menu asks, with it turned to the filters or not.
@@ -657,7 +733,7 @@ mod tests {
                 ..RawInput::default()
             };
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                let (rect, row) = menu(ui.ctx(), &mut look, button, &mut Vec::new(), &filters, turned);
+                let (rect, row) = menu(ui.ctx(), &mut look, button, &mut Vec::new(), &filters, &[], turned);
                 at = menu_back(panel::body(rect)).center();
                 tapped = tapped.clone().or(row);
             });
@@ -670,5 +746,45 @@ mod tests {
     fn turned_to_the_filters_the_chevron_turns_it_back_and_otherwise_nothing_is_there() {
         assert_eq!(tapped_at_the_back(true), Some(MenuRow::Back));
         assert_eq!(tapped_at_the_back(false), None);
+    }
+
+    #[test]
+    fn holding_preview_keeps_the_tap_menu_open() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut look = Look::default();
+        crate::look::install_fonts(&ctx);
+        let at = pos2(600.0, 450.0);
+        let mut adjustments = Adjustments { menu_at: Some(at), ..Default::default() };
+        let mut frame = |events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))),
+                events,
+                ..RawInput::default()
+            };
+            let mut asked = None;
+            let mut output = ctx.run_ui(raw, |ui| asked = adjustments.pie(ui.ctx(), &mut look));
+            output.textures_delta.clear();
+            (adjustments.preview_held, asked, adjustments.menu_at)
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(at)]);
+        assert_eq!(frame(vec![press(at, true)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![press(at, false)]), (false, None, Some(at)));
+
+        let outside = at + vec2(165.0, 0.0);
+        assert_eq!(frame(vec![press(at, true)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![Event::PointerMoved(outside)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![press(outside, false)]), (false, None, Some(at)));
+
+        assert_eq!(frame(vec![press(at, true)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![Event::PointerGone]), (false, None, Some(at)));
+        assert_eq!(frame(vec![Event::PointerMoved(at)]), (false, None, Some(at)));
     }
 }

@@ -8,7 +8,8 @@ use std::path::Path;
 use procraft_core::FrameRate;
 
 /// What is said where videos are made and read with ffmpeg and it isn't installed.
-pub const NO_FFMPEG: &str = "Making and opening videos needs ffmpeg: install it from your system's packages.";
+pub const NO_FFMPEG: &str =
+    procraft_core::message!("Making and opening videos needs ffmpeg: install it from your system's packages.");
 
 /// `bits_per_pixel` bits a pixel a second, at least a megabit.
 fn bit_rate(width: u32, height: u32, bits_per_pixel: u32) -> u32 {
@@ -73,6 +74,17 @@ mod system {
         Ok(t)
     }
 
+    /// The least width and height a video is offered to a GPU's encoder at: a smaller one is made
+    /// by the system's encoder on the processor. A GPU's encoder can take a size on and then fail
+    /// to make it as the video is finished (NVIDIA's makes nothing under about 146 × 50: a small
+    /// canvas's video failed with 0x80004005), and a video that small is quick to encode anyway.
+    const GPU_ENCODER_FROM: u32 = 256;
+
+    /// Whether a `width` × `height` video is offered to a GPU's encoder (see [`GPU_ENCODER_FROM`]).
+    pub(super) fn gpu_encoder_for(width: u32, height: u32) -> bool {
+        width >= GPU_ENCODER_FROM && height >= GPU_ENCODER_FROM
+    }
+
     /// A writer whose encoder takes `width` × `height` frames, the stream it writes, and Media
     /// Foundation kept started while it lives.
     pub struct Writer {
@@ -94,11 +106,32 @@ mod system {
             hevc: bool,
             bits: u32,
         ) -> windows::core::Result<Writer> {
+            let gpu = gpu_encoder_for(width, height);
+            match Self::with(out, width, height, rate, hevc, bits, gpu) {
+                // no encoder on the processor takes it (HEVC may have only a GPU's): a GPU's, as before
+                Err(e) if !gpu => {
+                    log::info!("the processor's encoder doesn't take {width} x {height} ({e}): a GPU's may");
+                    Self::with(out, width, height, rate, hevc, bits, true)
+                }
+                made => made,
+            }
+        }
+
+        /// [`Self::new`], offered to a GPU's encoder or not (`gpu`).
+        fn with(
+            out: &Path,
+            width: u32,
+            height: u32,
+            rate: FrameRate,
+            hevc: bool,
+            bits: u32,
+            gpu: bool,
+        ) -> windows::core::Result<Writer> {
             let started = Started::new()?;
             let mut attributes = None;
             unsafe { MFCreateAttributes(&mut attributes, 1)? };
             if let Some(a) = &attributes {
-                unsafe { a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)? };
+                unsafe { a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(gpu))? };
             }
             let url = HSTRING::from(out.as_os_str());
             let writer = unsafe { MFCreateSinkWriterFromURL(&url, None, attributes.as_ref())? };
@@ -144,6 +177,46 @@ mod system {
         }
     }
 
+    /// How a decoded frame's pixels lie: its height and stride (bytes; negative, the rows bottom
+    /// first), and where the picture is within it and its size (a frame may be padded).
+    #[derive(Clone, Copy)]
+    struct Layout {
+        height: u32,
+        stride: i32,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+    }
+
+    impl Layout {
+        /// The frames of type `t`; a picture size it doesn't say is `before`'s (fitted), else the
+        /// whole frame.
+        fn of(t: &IMFMediaType, before: Option<&Layout>) -> windows::core::Result<Layout> {
+            let size = unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE)? };
+            let (width, height) = ((size >> 32) as u32, (size & 0xFFFF_FFFF) as u32);
+            let stride = unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.map_or(width as i32 * 4, |s| s as i32);
+            let (mut x0, mut y0, mut w, mut h) = (0, 0, width, height);
+            if let Some(b) = before {
+                (x0, y0) = (b.x0.min(width), b.y0.min(height));
+                (w, h) = (b.w.min(width - x0), b.h.min(height - y0));
+            }
+            let mut area = [0u8; 16];
+            if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) }.is_ok() {
+                let int =
+                    |at: usize| area.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, i32::from_le_bytes);
+                let short =
+                    |at: usize| area.get(at..at + 2).and_then(|b| b.try_into().ok()).map_or(0, i16::from_le_bytes);
+                let (cx, cy) = (int(8), int(12));
+                if cx > 0 && cy > 0 {
+                    (x0, y0) = (short(2).max(0) as u32, short(6).max(0) as u32);
+                    (w, h) = ((cx as u32).min(width - x0.min(width)), (cy as u32).min(height - y0.min(height)));
+                }
+            }
+            Ok(Layout { height, stride, x0, y0, w, h })
+        }
+    }
+
     /// The frames of the video at `path`, each as straight RGBA rows to `each` with when it
     /// shows (seconds), until it says to stop (false); how many.
     pub fn read(path: &Path, each: &mut dyn FnMut(Vec<u8>, u32, u32, f64) -> bool) -> windows::core::Result<u32> {
@@ -163,22 +236,7 @@ mod system {
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(stream, None, &wanted)?;
         }
-        let current = unsafe { reader.GetCurrentMediaType(stream)? };
-        let size = unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE)? };
-        let (width, height) = ((size >> 32) as u32, (size & 0xFFFF_FFFF) as u32);
-        let stride = unsafe { current.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.map_or(width as i32 * 4, |s| s as i32);
-        // the picture within the decoded frame (which may be padded): where it is and its size
-        let mut area = [0u8; 16];
-        let (mut x0, mut y0, mut w, mut h) = (0u32, 0u32, width, height);
-        if unsafe { current.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) }.is_ok() {
-            let int = |at: usize| area.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, i32::from_le_bytes);
-            let short = |at: usize| area.get(at..at + 2).and_then(|b| b.try_into().ok()).map_or(0, i16::from_le_bytes);
-            let (cx, cy) = (int(8), int(12));
-            if cx > 0 && cy > 0 {
-                (x0, y0) = (short(2).max(0) as u32, short(6).max(0) as u32);
-                (w, h) = ((cx as u32).min(width - x0.min(width)), (cy as u32).min(height - y0.min(height)));
-            }
-        }
+        let mut layout = Layout::of(&unsafe { reader.GetCurrentMediaType(stream)? }, None)?;
         let mut frames = 0;
         loop {
             let (mut flags, mut sample) = (0u32, None);
@@ -186,6 +244,12 @@ mod system {
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
             }
+            // the decoder settled on a frame of its own, padded perhaps (a width not a multiple of
+            // 16 comes out wider, with a longer stride): read from here on as it says
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                layout = Layout::of(&unsafe { reader.GetCurrentMediaType(stream)? }, Some(&layout))?;
+            }
+            let Layout { height, stride, x0, y0, w, h, .. } = layout;
             let Some(sample) = sample else { continue };
             let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
             let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -561,6 +625,25 @@ pub fn write_mp4(
     count: usize,
     frame: impl Fn(usize, u32, u32) -> Option<Vec<u8>>,
 ) -> Result<(u32, u32), String> {
+    let made = write_mp4_whole(out, width, height, max_side, fps, hevc, bits_per_pixel, count, frame);
+    if made.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    made
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_mp4_whole(
+    out: &Path,
+    width: u32,
+    height: u32,
+    max_side: u32,
+    fps: f32,
+    hevc: bool,
+    bits_per_pixel: u32,
+    count: usize,
+    frame: impl Fn(usize, u32, u32) -> Option<Vec<u8>>,
+) -> Result<(u32, u32), String> {
     let rate = procraft_core::frame_rate(fps);
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -688,6 +771,7 @@ mod ffmpeg {
         let (device, codec, filter) = encoder(hevc, width, height);
         log::info!("making a {width} x {height} video with {codec}");
         let mut child = run("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-loglevel", "error"])
             .args(device)
             .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{width}x{height}"), "-r", &format!("{}/{}", rate.frames, rate.seconds), "-i", "-"])
@@ -710,7 +794,11 @@ mod ffmpeg {
         })();
         // its input closed (dropped above), it finishes the file
         let done = child.wait_with_output().map_err(|e| e.to_string())?;
-        fed?;
+        // (a frame that couldn't be drawn: the short video ffmpeg ended goes)
+        if let Err(e) = fed {
+            let _ = std::fs::remove_file(out);
+            return Err(e);
+        }
         if !done.status.success() {
             let _ = std::fs::remove_file(out);
             return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&done.stderr).trim()));
@@ -846,6 +934,75 @@ mod ffmpeg {
 
 #[cfg(test)]
 mod tests {
+    /// A video one of whose frames can't be drawn leaves nothing where it was going (the encoder had
+    /// ended a short video there, which looked made).
+    #[test]
+    fn a_video_that_fails_part_way_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("procraft-failed-video-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("failed.mp4");
+        let (w, h) = (64u32, 64u32);
+        let made = super::write_mp4(&out, w, h, w, 30.0, false, 4, 6, |i, w, h| {
+            (i < 3).then(|| (0..w * h).flat_map(|_| [128u8, 128, 128, 255]).collect())
+        });
+        let left = out.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        match made {
+            Err(e) if e == super::NO_FFMPEG => eprintln!("skipped: no ffmpeg"),
+            Err(_) => assert!(!left, "a video cut short was left"),
+            Ok(size) => panic!("made with a frame missing: {size:?}"),
+        }
+    }
+
+    /// A video whose width the encoder pads (850: even, not a multiple of 16) comes back as it was
+    /// made, each row in its place: an edge down the middle stays straight, not slanted.
+    #[test]
+    fn a_video_of_a_width_the_encoder_pads_comes_back_unslanted() {
+        let dir = std::env::temp_dir().join(format!("procraft-padded-video-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("padded.mp4");
+        let (w, h) = (850u32, 480u32);
+        let made = super::write_mp4(&out, w, h, w, 30.0, false, 4, 3, |_, w, h| {
+            Some(
+                (0..w * h).flat_map(|i| if i % w < w / 2 { [20, 20, 20, 255] } else { [235, 235, 235, 255] }).collect(),
+            )
+        });
+        match made {
+            Err(e) if e == super::NO_FFMPEG => return eprintln!("skipped: no ffmpeg"),
+            other => assert_eq!(other.unwrap(), (w, h)),
+        }
+        let mut edges = Vec::new();
+        let mut sizes = Vec::new();
+        let count = super::read_frames(&out, |rgba, fw, fh, _| {
+            sizes.push((fw, fh));
+            // each row's edge: its first light pixel
+            for row in rgba.chunks(fw as usize * 4).take(fh as usize) {
+                edges.push(row.chunks(4).position(|p| p[1] > 128).unwrap_or(usize::MAX));
+            }
+            true
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count.unwrap(), 3);
+        assert!(sizes.iter().all(|&s| s == (w, h)), "{sizes:?}");
+        let (least, most) = (edges.iter().min().copied().unwrap(), edges.iter().max().copied().unwrap());
+        assert!(most - least <= 4 && least.abs_diff(w as usize / 2) <= 4, "edges from {least} to {most}");
+    }
+
+    /// Videos too small for a GPU's encoder are made on the processor (NVIDIA's made nothing of a
+    /// 64 × 48 one, see `a_slow_video_shows_each_frame_ten_seconds`); the sizes exports are usually
+    /// made at may go to a GPU's.
+    #[cfg(windows)]
+    #[test]
+    fn small_videos_are_made_by_the_processor_s_encoder() {
+        use super::system::gpu_encoder_for;
+        for (w, h) in [(64, 48), (146, 50), (200, 200), (255, 1080), (1920, 254), (4096, 64)] {
+            assert!(!gpu_encoder_for(w, h), "{w} x {h}");
+        }
+        for (w, h) in [(256, 256), (850, 480), (1280, 720), (1920, 1080), (4096, 2304)] {
+            assert!(gpu_encoder_for(w, h), "{w} x {h}");
+        }
+    }
+
     /// Frames at a tenth of a frame a second through the system's writer: each shows for ten
     /// seconds, its time exact.
     #[test]

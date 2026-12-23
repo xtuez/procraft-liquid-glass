@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use procraft_engine::palette::{self, Palette};
 
+use crate::{message, tr, trf};
+
 /// A palette as the panels show it: its name and its thirty swatches (empty slots none).
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct PaletteInfo {
@@ -60,7 +62,7 @@ impl Palettes {
 
     /// A new empty palette at the end.
     pub fn add(&self) {
-        self.change(|p, _| p.push(Palette::empty("Untitled Palette")));
+        self.change(|p, _| p.push(Palette::empty(tr("Untitled Palette"))));
     }
 
     /// Our example palettes back, those missing added at the end.
@@ -89,7 +91,7 @@ impl Palettes {
         self.change(|p, _| {
             let i = index as usize;
             if let Some(q) = p.get(i).cloned() {
-                p.insert(i + 1, Palette { name: format!("{} copy", q.name), ..q });
+                p.insert(i + 1, Palette { name: trf("{name} copy", &[("name", &q.name)]), ..q });
             }
         });
     }
@@ -106,6 +108,30 @@ impl Palettes {
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => *default - 1,
                 std::cmp::Ordering::Less => *default,
+            };
+        });
+    }
+
+    /// Moves palette `from` to place `to`, the ones between closing up; the default stays the
+    /// same palette wherever it ends up. Places past the end do nothing.
+    pub fn move_palette(&self, from: u32, to: u32) {
+        let (from, to) = (from as usize, to as usize);
+        let len = self.kept().0.len();
+        if from == to || from >= len || to >= len {
+            return;
+        }
+        self.change(|p, default| {
+            let q = p.remove(from);
+            p.insert(to, q);
+            let d = *default;
+            *default = if d == from {
+                to
+            } else if from < d && d <= to {
+                d - 1
+            } else if to <= d && d < from {
+                d + 1
+            } else {
+                d
             };
         });
     }
@@ -147,15 +173,28 @@ impl Palettes {
         Some(palette::write_swatches(p, &crate::layers::srgb_profile()))
     }
 
-    /// A palette of the main colours of a picture (`pixels` 0xAARRGGBB), light to dark, added at
-    /// the end; false if it has none (all see-through).
+    /// A palette of a picture's colours (`pixels` 0xAARRGGBB, straight, sRGB), by hue, added at
+    /// the end (see [`palette::main_colours`]: a picture of few colours gives exactly its own);
+    /// false if it has none (all see-through).
     pub fn add_from_pixels(&self, pixels: Vec<u32>) -> bool {
-        let opaque: Vec<u32> = pixels.iter().filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
+        self.add_picture_colours(pixels.into_iter())
+    }
+
+    /// [`Self::add_from_pixels`] with the pixels as bytes, four a pixel (alpha, red, green, blue):
+    /// a whole picture crosses from the app at once, not a number at a time.
+    pub fn add_from_argb(&self, argb: Vec<u8>) -> bool {
+        self.add_picture_colours(argb.as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p)))
+    }
+}
+
+impl Palettes {
+    fn add_picture_colours(&self, pixels: impl Iterator<Item = u32>) -> bool {
+        let opaque: Vec<u32> = pixels.filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
         let colours = palette::main_colours(&opaque, palette::SLOTS);
         if colours.is_empty() {
             return false;
         }
-        self.change(|p, _| p.push(Palette::new("Palette from image", colours.into_iter().map(Some))));
+        self.change(|p, _| p.push(Palette::new(tr("Palette from image"), colours.into_iter().map(Some))));
         true
     }
 }
@@ -170,17 +209,17 @@ pub fn colour_name(rgb: u32) -> String {
     let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
     if saturation < 0.05 {
         let grey = if lightness > 0.98 {
-            "White"
+            message!("White")
         } else if lightness > 0.75 {
-            "Light Gray"
+            message!("Light Gray")
         } else if lightness > 0.35 {
-            "Gray"
+            message!("Gray")
         } else if lightness > 0.08 {
-            "Dark Gray"
+            message!("Dark Gray")
         } else {
-            "Black"
+            message!("Black")
         };
-        return grey.to_owned();
+        return tr(grey).to_owned();
     }
     // the hue in degrees, as a colour picker reads it
     let d = max - min;
@@ -193,32 +232,32 @@ pub fn colour_name(rgb: u32) -> String {
     };
     // each name up to the hue it ends at
     const NAMES: [(f32, &str); 18] = [
-        (8.0, "Red"),
-        (20.0, "Red Orange"),
-        (40.0, "Orange"),
-        (50.0, "Yellow Orange"),
-        (65.0, "Yellow"),
-        (80.0, "Yellow Green"),
-        (150.0, "Green"),
-        (170.0, "Green Cyan"),
-        (195.0, "Cyan"),
-        (220.0, "Sky Blue"),
-        (250.0, "Blue"),
-        (275.0, "Violet"),
-        (290.0, "Purple"),
-        (320.0, "Magenta"),
-        (325.0, "Magenta Pink"),
-        (342.0, "Pink"),
-        (352.0, "Pink Red"),
-        (361.0, "Red"),
+        (8.0, message!("Red")),
+        (20.0, message!("Red Orange")),
+        (40.0, message!("Orange")),
+        (50.0, message!("Yellow Orange")),
+        (65.0, message!("Yellow")),
+        (80.0, message!("Yellow Green")),
+        (150.0, message!("Green")),
+        (170.0, message!("Green Cyan")),
+        (195.0, message!("Cyan")),
+        (220.0, message!("Sky Blue")),
+        (250.0, message!("Blue")),
+        (275.0, message!("Violet")),
+        (290.0, message!("Purple")),
+        (320.0, message!("Magenta")),
+        (325.0, message!("Magenta Pink")),
+        (342.0, message!("Pink")),
+        (352.0, message!("Pink Red")),
+        (361.0, message!("Red")),
     ];
-    let name = NAMES.iter().find(|(end, _)| hue < *end).map_or("Red", |(_, n)| n);
+    let name = tr(NAMES.iter().find(|(end, _)| hue < *end).map_or("Red", |(_, n)| n));
     if saturation < 0.2 {
-        format!("Grayish {name}")
+        trf("Grayish {name}", &[("name", &name)])
     } else if lightness < 0.5 {
-        format!("Dark {name}")
+        trf("Dark {name}", &[("name", &name)])
     } else if lightness > 0.8 {
-        format!("Light {name}")
+        trf("Light {name}", &[("name", &name)])
     } else {
         name.to_owned()
     }
@@ -249,7 +288,7 @@ impl Palettes {
                 let _ = std::fs::create_dir_all(dir);
             }
             let tmp = file.with_extension("json.tmp");
-            let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file));
+            let written = crate::storage::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file));
             let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
             match written {
                 Ok(()) => failure.1 = false,
@@ -310,6 +349,46 @@ mod tests {
         assert!(!p.import_file(vec![1, 2, 3], None));
         assert!(p.add_from_pixels(vec![0xFF102030, 0x00FFFFFF, 0xFFF0E0D0]));
         assert_eq!(p.list().last().map(|q| q.colors[..3].to_vec()), Some(vec![Some(0xF0E0D0), Some(0x102030), None]));
+        // the same as bytes, as the tablet sends a picture (the see-through pixel left out)
+        let argb: Vec<u8> = [0xFF102030u32, 0x00FFFFFF, 0xFFF0E0D0].iter().flat_map(|p| p.to_be_bytes()).collect();
+        assert!(p.add_from_argb(argb));
+        assert_eq!(p.list().last().map(|q| q.colors[..3].to_vec()), Some(vec![Some(0xF0E0D0), Some(0x102030), None]));
+        assert!(!p.add_from_argb(vec![0, 1, 2, 3]), "all see-through");
+    }
+
+    #[test]
+    fn palettes_move_and_the_default_follows() {
+        let p = Palettes::in_memory();
+        let names = |p: &Palettes| p.list().into_iter().map(|q| q.name).collect::<Vec<_>>();
+        let starters = names(&p);
+        let (a, b) = (starters[0].as_str(), starters[1].as_str());
+        p.add();
+        p.rename(2, "C".into());
+        p.add();
+        p.rename(3, "D".into());
+        p.choose_default(1);
+        // a new palette brought to the front, as the phone shows one made
+        p.move_palette(3, 0);
+        assert_eq!(names(&p), ["D", a, b, "C"]);
+        assert_eq!(p.default_palette(), 2, "the default moved back with its palette");
+        // the default itself moved
+        p.move_palette(2, 0);
+        assert_eq!(names(&p), [b, "D", a, "C"]);
+        assert_eq!(p.default_palette(), 0);
+        // moved past the default, towards the end
+        p.move_palette(1, 3);
+        assert_eq!(names(&p), [b, a, "C", "D"]);
+        assert_eq!(p.default_palette(), 0);
+        p.choose_default(2);
+        p.move_palette(0, 3);
+        assert_eq!(names(&p), [a, "C", "D", b]);
+        assert_eq!(p.default_palette(), 1, "C moved up one");
+        // places past the end, or the same place, change nothing
+        p.move_palette(4, 0);
+        p.move_palette(0, 4);
+        p.move_palette(2, 2);
+        assert_eq!(names(&p), [a, "C", "D", b]);
+        assert_eq!(p.default_palette(), 1);
     }
 
     #[test]

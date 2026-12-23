@@ -1,15 +1,19 @@
 //! The drawing guide's editor, as the Android app's (ui/GuideUi.kt): its title with Cancel and
-//! Done, the colour bar, the canvas fitted between them and the toolbar (the four kinds, the
-//! kind's look and assisted drawing), the guide's handles dragged on the canvas (a perspective
-//! guide's points added by a tap), the grid size typed on a keypad from its chip. The guide itself
-//! is the core's (guide.rs).
+//! Done, the colour bar, the canvas moved into the middle and the toolbar (the four kinds, the
+//! kind's look and assisted drawing), the guide's handles over the canvas, the grid size typed on a
+//! keypad from its chip. The canvas takes the pointers as it always does (input.rs): the core's
+//! touches drag the handles (a perspective guide's points added by a tap) and move and zoom the
+//! view, as the wheel and a trackpad's pinch do; a handle tapped shows its menu (a point's Delete,
+//! a centre's Reset). The guide itself is the core's (guide.rs).
+
+use procraft_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use procraft_core::{CanvasSession, GuideInfo, GuideType, GuideUnit, SymmetryType};
 
 use crate::adjust_panels::{kinds_switch, option_slider, options_choices, options_menu, panel, panel_rect, shown};
 use crate::icons;
-use crate::look::{Look, Themed, Weight, argb, text};
+use crate::look::{Look, Shade, Themed, Weight, argb, text};
 
 const TOP: Themed = Themed(0xFF1F1F1F, 0xFFE1E1E3);
 const BUTTON: Themed = Themed(0xFF1C1C1C, 0xFFF5F8F9);
@@ -25,8 +29,9 @@ const NODE_TURN: u32 = 0xFF30D158;
 const CHIP: Themed = Themed(0xFF2A2A2A, 0xFFFFFFFF);
 const CHIP_INK: Themed = Themed(0xFFEDEDED, 0xFF363636);
 /// The grid size's keypad, frosted as measured: the sheet and its keys let a little of what is
-/// under them through (dark over the dark editor: the sheet #1B1B1B, the side keys #2B2B2B, the
-/// digits #525252; over the white canvas #2E2E30, #38383A, #59595B). Light, as Custom Canvas's.
+/// under them through, blurred (dark over the dark editor: the sheet #1B1B1B, the side keys
+/// #2B2B2B, the digits #525252; over the white canvas #2E2E30, #38383A, #59595B). Light, as Custom
+/// Canvas's, and opaque.
 const SHEET: Themed = Themed(0xE91A1A1A, 0xFFD1D3D8);
 const SHEET_KEY: Themed = Themed(0x514E4E4E, 0xFFABB2BB);
 const SHEET_DIGIT: Themed = Themed(0x9A757575, 0xFFFFFFFF);
@@ -43,18 +48,13 @@ const KEY_GROUPS: f32 = 30.0;
 const KEYS_TOP: f32 = 51.0;
 const KEYS_FOOT: f32 = 38.0;
 const SHEET_HEIGHT: f32 = KEYS_TOP + KEY_H * 4.0 + KEY_GAP * 3.0 + KEYS_FOOT;
+const SHEET_CORNER: u8 = 30;
 const KEYPAD_UNITS: [(GuideUnit, &str); 4] = [
     (GuideUnit::Millimeters, "Millimeters"),
     (GuideUnit::Centimeters, "Centimeters"),
     (GuideUnit::Inches, "Inches"),
     (GuideUnit::Pixels, "Pixels"),
 ];
-/// The canvas fitted between a fifth of the window's height above and below, 40 in from the sides;
-/// a press within 30 of a handle takes it.
-const FIT_BAND: f32 = 0.2;
-const FIT_SIDE: f32 = 40.0;
-const REACH: f32 = 30.0;
-
 /// The colour bar's stops, as the engine's (dark through blue, green, orange, red, pink, white).
 const BAR: [u32; 21] = [
     0xFF05040A, 0xFF010C2C, 0xFF001857, 0xFF083984, 0xFF128BB6, 0xFF19C6CB, 0xFF1BD0B8, 0xFF2FD083, 0xFF67C064,
@@ -69,31 +69,15 @@ const KINDS: [(GuideType, &str, f32, &icons::Icon); 4] = [
     (GuideType::Symmetry, "Symmetry", 129.0, &icons::GUIDE_SYMMETRY),
 ];
 
-/// A grid size slider's place for a size, and back (canvas pixels, 10 to 500).
-fn size_to_slider(px: f32) -> f32 {
-    ((px - 10.0) / 490.0).clamp(0.0, 1.0).sqrt()
-}
-
-fn slider_to_size(v: f32) -> f32 {
-    10.0 + v * v * 490.0
-}
-
-/// What a press on the canvas took: a vanishing point (by index), the centre, or the turning handle.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Grab {
-    Point(u32),
-    Centre,
-    Turn,
-    Nothing,
-}
-
 #[derive(Default)]
 pub struct GuideEditor {
     pub open: bool,
-    grab: Option<Grab>,
     symmetry_open: bool,
     /// The grid size's keypad, while it is up.
     keypad: Option<SizeKeypad>,
+    /// The menu of a handle tapped, while it shows: a perspective guide's point (its place) or the
+    /// centre of the others (none), where it shows, and the frame it opened in.
+    node_menu: Option<(Option<u32>, Rect, u64)>,
 }
 
 /// The grid size's keypad: what is typed (the size as it was to start with) and in which unit.
@@ -126,11 +110,18 @@ impl SizeKeypad {
         session.set_guide_length(String::new(), unit);
     }
 
-    /// Shows it over the editor's foot, the whole width; returns true once Done (or the keyboard's
-    /// Enter or Escape) puts it away. The keyboard types into it too.
-    fn show(&mut self, ctx: &egui::Context, session: &CanvasSession) -> bool {
+    /// Shows it over the editor's foot, the whole width, its frost added to `glass`; returns true
+    /// once Done (or the keyboard's Enter or Escape) puts it away. The keyboard types into it too.
+    fn show(&mut self, ctx: &egui::Context, session: &CanvasSession, glass: &mut Vec<f32>) -> bool {
         let screen = ctx.content_rect();
         let sheet = Rect::from_min_max(pos2(screen.left(), screen.bottom() - SHEET_HEIGHT), screen.max);
+        // the canvas under it blurred, as under the bars, while it lets any through; its glass goes
+        // past the window's foot, so that only its top corners are rounded
+        if SHEET.value() >> 24 < 0xFF {
+            let corner = f32::from(SHEET_CORNER);
+            let past = Rect::from_min_max(sheet.min, sheet.max + vec2(0.0, corner));
+            crate::chrome::frost(glass, past, corner, ctx.pixels_per_point());
+        }
         let mut done = crate::ui::escape(ctx);
         let mut keys = Vec::new();
         ctx.input(|i| {
@@ -149,12 +140,12 @@ impl SizeKeypad {
         egui::Area::new(Id::unique("guide size keypad")).fixed_pos(sheet.min).order(Order::Tooltip).show(ctx, |ui| {
             // the sheet takes its own presses
             ui.allocate_rect(sheet, Sense::click());
-            let corners = egui::CornerRadius { nw: 30, ne: 30, sw: 0, se: 0 };
+            let corners = egui::CornerRadius { nw: SHEET_CORNER, ne: SHEET_CORNER, sw: 0, se: 0 };
             ui.painter().rect_filled(sheet, corners, argb(SHEET));
             let ink = argb(SHEET_INK);
             // "Length" 16 into a 250 wide title centred over the sheet, the size from 144 on
             let title = pos2(sheet.center().x - 125.0 + 16.0, sheet.top() + 24.0);
-            text(ui.painter(), title, Align2::LEFT_CENTER, "Length", 12.0, Weight::Regular, ink);
+            text(ui.painter(), title, Align2::LEFT_CENTER, tr("Length"), 12.0, Weight::Regular, ink);
             let typed = title + vec2(144.0, 0.0);
             text(ui.painter(), typed, Align2::LEFT_CENTER, &self.typed, 12.0, Weight::Regular, ink);
             // narrower keys where the window is too narrow for them
@@ -208,92 +199,102 @@ impl SizeKeypad {
 }
 
 impl GuideEditor {
-    /// Opens the editor (turning the guide on), the canvas fitted between its bars.
-    pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+    /// Opens the editor (turning the guide on), the canvas moving into the middle of the window;
+    /// the canvas's touches work the guide until it closes.
+    pub fn begin(&mut self, session: &CanvasSession) {
         if !session.guide().on {
             session.set_guide_on(true);
         }
-        let screen = ctx.content_rect();
-        let ppp = ctx.pixels_per_point();
-        let (w, h) = (screen.width() * ppp, screen.height() * ppp);
-        let band = h * FIT_BAND;
-        session.guide_edit_begin(FIT_SIDE * ppp, band, w - FIT_SIDE * ppp, h - band);
+        session.guide_edit_begin();
+        session.set_touch_guide_editing(true);
         self.open = true;
         self.symmetry_open = false;
         self.keypad = None;
+        self.node_menu = None;
     }
 
     fn end(&mut self, session: &CanvasSession, keep: bool) {
+        session.set_touch_guide_editing(false);
         session.guide_edit_end(keep);
         self.open = false;
         self.symmetry_open = false;
         self.keypad = None;
+        self.node_menu = None;
     }
 
-    /// What a press at window pixel `p` takes.
-    fn grab(&mut self, session: &CanvasSession, g: &GuideInfo, p: Pos2, ppp: f32) -> Grab {
+    /// A touch came down on the canvas: symmetry's options and a handle's menu close.
+    pub fn touched(&mut self) {
         self.symmetry_open = false;
-        if g.kind == GuideType::Perspective {
-            return session.touch_vanishing_point(p.x, p.y).map_or(Grab::Nothing, Grab::Point);
+        self.node_menu = None;
+    }
+
+    /// A handle was tapped at `at` (points): its menu shows, centred over it with its bottom 11
+    /// above it (under it, 11 below, where it is within 80 of the window's top).
+    pub fn node_tapped(&mut self, ctx: &egui::Context, point: Option<u32>, at: Pos2) {
+        use crate::curve::{MENU_ROW, MENU_WIDTH};
+        let top = if at.y - ctx.content_rect().top() < 80.0 { at.y + 11.0 } else { at.y - 11.0 - MENU_ROW };
+        let menu = Rect::from_min_size(pos2(at.x - MENU_WIDTH / 2.0, top), vec2(MENU_WIDTH, MENU_ROW));
+        self.node_menu = Some((point, menu, ctx.cumulative_frame_nr()));
+    }
+
+    /// A handle's menu shows: a press on the canvas only closes it.
+    pub fn menu_open(&self) -> bool {
+        self.open && self.node_menu.is_some()
+    }
+
+    /// The handle's menu, while it shows: Delete deletes the point, Reset puts the centre back; a
+    /// press elsewhere closes it.
+    fn node_menu(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let Some((point, menu, opened)) = self.node_menu else { return };
+        let label = if point.is_some() { "Delete" } else { "Reset" };
+        if crate::curve::node_menu(ctx, "guide node menu", menu, &[label]).is_some() {
+            match point {
+                Some(i) => _ = session.remove_vanishing_point(i),
+                None => _ = session.reset_guide_place(),
+            }
+            self.node_menu = None;
+            return;
         }
-        let near = |v: &[f32]| v.first().zip(v.get(1)).is_some_and(|(&x, &y)| pos2(x, y).distance(p) <= REACH * ppp);
-        if near(&g.handle) {
-            Grab::Turn
-        } else if near(&g.centre) {
-            Grab::Centre
-        } else {
-            Grab::Nothing
+        let pressed_elsewhere =
+            ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !menu.contains(p)));
+        if pressed_elsewhere && ctx.cumulative_frame_nr() != opened {
+            self.node_menu = None;
         }
     }
 
-    /// Shows the editor while it is open; returns true when it ends.
-    pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) -> bool {
+    /// Shows the editor while it is open, the frost of what it shows added to `glass`; returns true
+    /// when it ends.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        glass: &mut Vec<f32>,
+    ) -> bool {
         if !self.open {
             return false;
         }
         let g = session.guide();
         let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        // the canvas: handles dragged, perspective points added; nothing paints
-        egui::Area::new(Id::unique("guide canvas")).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
-            let response = ui.allocate_rect(screen, Sense::click_and_drag());
-            if response.is_pointer_button_down_on() {
-                let pointer = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
-                if self.grab.is_none()
-                    && let Some(p) = pointer
-                {
-                    self.grab = Some(self.grab(session, &g, p * ppp, ppp));
-                }
-                if let (Some(grab), Some(p)) = (self.grab, response.interact_pointer_pos()) {
-                    let p = p * ppp;
-                    match grab {
-                        Grab::Point(i) => _ = session.move_vanishing_point(i, p.x, p.y),
-                        Grab::Centre => _ = session.move_guide_centre(p.x, p.y),
-                        Grab::Turn => _ = session.turn_guide(p.x, p.y),
-                        Grab::Nothing => {}
-                    }
-                }
-            } else {
-                self.grab = None;
+        // the handles, on the canvas (which takes the pointers as ever: nothing covers it)
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let node = |at: Pos2, fill: u32| {
+            painter.circle_filled(at, 7.0, Color32::WHITE);
+            painter.circle_filled(at, 5.0, argb(fill));
+        };
+        if g.kind == GuideType::Perspective {
+            for &[x, y] in g.vanishing.as_chunks::<2>().0 {
+                node(pos2(x, y) / ppp, NODE_CENTRE);
             }
-            // the handles
-            let node = |at: Pos2, fill: u32| {
-                ui.painter().circle_filled(at, 7.0, Color32::WHITE);
-                ui.painter().circle_filled(at, 5.0, argb(fill));
-            };
-            if g.kind == GuideType::Perspective {
-                for &[x, y] in g.vanishing.as_chunks::<2>().0 {
-                    node(pos2(x, y) / ppp, NODE_CENTRE);
-                }
-            } else {
-                if let [x, y, ..] = g.handle.as_slice() {
-                    node(pos2(*x, *y) / ppp, NODE_TURN);
-                }
-                if let [x, y, ..] = g.centre.as_slice() {
-                    node(pos2(*x, *y) / ppp, NODE_CENTRE);
-                }
+        } else {
+            if let [x, y, ..] = g.handle.as_slice() {
+                node(pos2(*x, *y) / ppp, NODE_TURN);
             }
-        });
+            if let [x, y, ..] = g.centre.as_slice() {
+                node(pos2(*x, *y) / ppp, NODE_CENTRE);
+            }
+        }
         let mut ended = None;
         egui::Area::new(Id::unique("guide top")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             let band = Rect::from_min_size(screen.min, vec2(screen.width(), 82.0));
@@ -303,7 +304,7 @@ impl GuideEditor {
                 ui.painter(),
                 band.min + vec2(32.0, 27.0),
                 Align2::LEFT_TOP,
-                "Drawing Guides",
+                tr("Drawing Guides"),
                 20.0,
                 Weight::Bold,
                 argb(TITLE),
@@ -312,7 +313,15 @@ impl GuideEditor {
             let cancel = Rect::from_min_size(pos2(done.left() - 13.0 - 73.0, band.top() + 20.0), vec2(73.0, 43.0));
             ui.painter().rect_filled(cancel, 21.5, argb(BUTTON));
             ui.painter().rect_stroke(cancel, 21.5, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
-            text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, "Cancel", 17.0, Weight::Regular, argb(TITLE));
+            text(
+                ui.painter(),
+                cancel.center(),
+                Align2::CENTER_CENTER,
+                tr("Cancel"),
+                17.0,
+                Weight::Regular,
+                argb(TITLE),
+            );
             if ui.interact(cancel, ui.scope_id().with("cancel"), Sense::click()).clicked() {
                 ended = Some(false);
             }
@@ -338,7 +347,7 @@ impl GuideEditor {
                     ui.painter(),
                     note.center(),
                     Align2::CENTER_CENTER,
-                    "Tap to create vanishing points",
+                    tr("Tap to create vanishing points"),
                     12.0,
                     Weight::Regular,
                     argb(TITLE),
@@ -346,12 +355,13 @@ impl GuideEditor {
             }
         });
         self.toolbar(ctx, look, session, &g, screen);
+        self.node_menu(ctx, session);
         // the grid size's keypad over the toolbar, while the kind has a grid
         if !matches!(g.kind, GuideType::Grid | GuideType::Isometric) {
             self.keypad = None;
         }
         if let Some(keypad) = self.keypad.as_mut()
-            && keypad.show(ctx, session)
+            && keypad.show(ctx, session, glass)
         {
             self.keypad = None;
         }
@@ -367,7 +377,7 @@ impl GuideEditor {
     fn toolbar(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, g: &GuideInfo, screen: Rect) {
         let wide = screen.width() > screen.height();
         let (w, h) = if wide { (screen.width() - 16.0, 137.0) } else { (652.0, 199.0) };
-        let rect = panel_rect(screen, w, h);
+        let rect = panel_rect(ctx, screen, w, h);
         let mut options_button = Rect::NOTHING;
         let set_look =
             |opacity: f32, thickness: f32, size: f32| _ = session.set_guide_look(opacity, thickness, size, g.hue);
@@ -379,6 +389,7 @@ impl GuideEditor {
             {
                 session.set_guide_kind(k.0);
                 self.symmetry_open = false;
+                self.node_menu = None;
             }
             let (slider_w, gap) = if wide { (257.0, 19.0) } else { (300.0, 20.0) };
             let row_top = if wide { rect.top() + 16.0 + 34.0 + 16.0 } else { rect.top() + 14.0 + 34.0 + 14.0 };
@@ -417,13 +428,13 @@ impl GuideEditor {
                         ui,
                         pos2(third, third_top),
                         slider_w,
-                        "Grid size",
-                        size_to_slider(g.size),
+                        tr("Grid size"),
+                        g.size_slider,
                         "",
                         false,
                         LABEL,
                     ) {
-                        set_look(g.opacity, g.thickness, slider_to_size(v));
+                        session.set_guide_size_slider(v);
                     }
                     if size_chip(ui, pos2(third, third_top), slider_w, &g.size_label) {
                         self.keypad = Some(SizeKeypad { typed: g.size_text.clone(), unit: g.unit });
@@ -436,7 +447,7 @@ impl GuideEditor {
                         ui.painter(),
                         options_button.center(),
                         Align2::CENTER_CENTER,
-                        "Options",
+                        tr("Options"),
                         15.0,
                         Weight::Regular,
                         argb(LABEL),
@@ -454,7 +465,7 @@ impl GuideEditor {
             crate::transform::switch(ui, switch_at, g.assisted, "assisted");
             let label_at = pos2(if wide { switch_at.x - 12.0 } else { third + slider_w + gap + 8.0 }, switch_y);
             let align = if wide { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-            text(ui.painter(), label_at, align, "Assisted Drawing", 15.0, Weight::Regular, argb(LABEL));
+            text(ui.painter(), label_at, align, tr("Assisted Drawing"), 15.0, Weight::Regular, argb(LABEL));
             let tap = Rect::from_min_size(switch_at, vec2(63.0, 28.0));
             if ui.interact(tap, ui.scope_id().with("assisted"), Sense::click()).clicked() {
                 session.set_guide_assisted(!g.assisted);
@@ -479,16 +490,17 @@ impl GuideEditor {
         let chosen = kinds.iter().position(|k| *k == g.symmetry).unwrap_or(0);
         let height = 44.0 * 4.0 + 3.0 + 14.0 + 40.0 * 2.0;
         let mut open = true;
-        options_menu(ctx, &mut open, button, "Guide Options", height, |ui, inner| {
+        options_menu(ctx, &mut open, button, tr("Guide Options"), height, |ui, inner| {
             let group = Rect::from_min_size(inner.min, vec2(inner.width(), 44.0 * 4.0 + 3.0));
-            let labels = ["Vertical", "Horizontal", "Quadrant", "Radial"];
+            let labels = [tr("Vertical"), tr("Horizontal"), tr("Quadrant"), tr("Radial")];
             if let Some(k) = options_choices(ui, look, group, 44.0, &labels, chosen)
                 && let Some(kind) = kinds.get(k)
             {
                 session.set_guide_symmetry(*kind, g.rotational);
             }
-            for (i, (label, on)) in
-                [("Rotational Symmetry", g.rotational), ("Assisted Drawing", g.assisted)].into_iter().enumerate()
+            for (i, (label, on)) in [(tr("Rotational Symmetry"), g.rotational), (tr("Assisted Drawing"), g.assisted)]
+                .into_iter()
+                .enumerate()
             {
                 let row = Rect::from_min_size(
                     pos2(inner.left(), group.bottom() + 14.0 + 40.0 * i as f32),
@@ -523,12 +535,13 @@ impl GuideEditor {
 /// slider chip: 12 either side of the words and 3 above and below, 8 right of and 4 above where a
 /// plain value sits. Returns whether it was tapped.
 fn size_chip(ui: &egui::Ui, at: Pos2, width: f32, label: &str) -> bool {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), Weight::Regular.font(16.0), argb(CHIP_INK));
+    let galley =
+        crate::look::layout_no_wrap(ui.painter(), label.to_owned(), Weight::Regular.font(16.0), argb(CHIP_INK));
     let right = at.x + width - 15.0 + 8.0;
     let top = at.y + 6.0 - 4.0;
     let chip = Rect::from_min_max(pos2(right - galley.size().x - 24.0, top), pos2(right, top + galley.size().y + 6.0));
     ui.painter().rect_filled(chip, 14.0, argb(CHIP));
-    ui.painter().galley(pos2(chip.left() + 12.0, chip.top() + 3.0), galley, argb(CHIP_INK));
+    crate::look::draw_layout(ui.painter(), pos2(chip.left() + 12.0, chip.top() + 3.0), galley, argb(CHIP_INK));
     ui.interact(chip, ui.scope_id().with("grid size chip"), Sense::click()).clicked()
 }
 

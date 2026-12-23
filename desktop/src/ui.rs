@@ -1,28 +1,30 @@
 //! The interface over the canvas: the bars (see [`crate::chrome`]), the popovers hanging from
 //! the top bar, and the keyboard's shortcuts.
 
+use procraft_core::{message, tr, trf};
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{Color32, Key, KeyboardShortcut, Modifiers, Rect, Stroke, Ui, vec2};
+use egui::{Color32, Key, Modifiers, Rect, Stroke, Ui, vec2};
 use procraft_core::{
-    Blocked, CanvasInfo, CanvasSession, GesturePurpose, KeyShortcut, ModeButton, ModeSwitch, Modes, QuickAction,
-    ToolKind, TouchCommand, Trigger, mode_switch,
+    Blocked, CanvasInfo, CanvasSession, GesturePurpose, KeyCombo, KeyShortcut, ModeButton, ModeSwitch, Modes,
+    ModifyTap, QuickAction, ToolKind, TouchCommand, Trigger, mode_switch, mode_switch_deselects,
 };
 
 use crate::actions::{Act, Actions};
 use crate::alert::{Alert, Answer, Asking};
 use crate::chrome::{BarButton, Lit, SideBar};
 use crate::colour_drop::{ColourDrop, Touch};
-use crate::colours::{Colours, srgb, to_hex};
+use crate::colours::{Colours, hsv_to_rgb, of_hex, srgb, take_rgb, to_hex};
 use crate::copy_paste::Choice;
 use crate::files::Format;
 use crate::input::Input;
 use crate::layers::Layers;
 use crate::library::Library;
 use crate::look::{Look, argb, pc};
-use crate::overlays::{Overlays, snapped_to};
+use crate::overlays::Overlays;
 use crate::system_clipboard::{Pasted, SystemClipboard};
 
 const POPOVER_FILL: Color32 = Color32::from_rgb(0x28, 0x2a, 0x2d);
@@ -41,14 +43,20 @@ fn is_picture(path: &std::path::Path) -> bool {
 /// Why layer or group `name`, which would hide a change, takes none, by what hides it (`by`).
 fn hidden_message(name: &str, by: Option<procraft_core::HiddenBy>) -> String {
     use procraft_core::HiddenBy as H;
-    let why = match by {
-        Some(H::MaskLayer) => "its layer is hidden",
-        Some(H::Group) => "its group is hidden",
-        Some(H::Inside) => "a layer in it is hidden",
-        Some(H::Solo) => "another layer is shown alone",
-        Some(H::Itself) | None => "it is hidden",
+    let message = match by {
+        Some(H::MaskLayer) => {
+            procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while its layer is hidden.")
+        }
+        Some(H::Group) => procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while its group is hidden."),
+        Some(H::Inside) => {
+            procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while a layer in it is hidden.")
+        }
+        Some(H::Solo) => {
+            procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while another layer is shown alone.")
+        }
+        Some(H::Itself) | None => procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while it is hidden."),
     };
-    format!("\u{201c}{name}\u{201d} can't be changed while {why}.")
+    procraft_core::trf(message, &[("0", &name)])
 }
 /// A video's frames come in at the animation's frame rate, or this one; this many at most.
 const VIDEO_FPS: u32 = 15;
@@ -65,6 +73,8 @@ pub enum Action {
     SaveAs,
     /// The artwork written as this format; a PDF keeps its pictures at this JPEG quality.
     Export(Format, u8),
+    /// The file a plugin makes of the artwork's layers (by its place among those offered).
+    PluginExport(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,6 +84,41 @@ enum Popover {
     Brushes,
     Layers,
     Colour,
+}
+
+/// The background's colour picked in the colour panel: as the panel shows it (hue, saturation,
+/// brightness), the colour last sent to the background (0xRRGGBB), and whether any was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BackgroundPick {
+    hsv: [f32; 3],
+    sent: u32,
+    changed: bool,
+}
+
+impl BackgroundPick {
+    /// Starts on the background's colour `rgb`, a grey taking the hue `hue`.
+    fn new(rgb: u32, hue: f32) -> BackgroundPick {
+        let mut hsv = [hue, 0.0, 0.0];
+        take_rgb(&mut hsv, rgb);
+        BackgroundPick { hsv, sent: rgb, changed: false }
+    }
+
+    /// What the panel shows now (`hsv`): the colour to send to the background while it is open, if
+    /// it differs from the last one sent.
+    fn follow(&mut self, hsv: [f32; 3]) -> Option<u32> {
+        self.hsv = hsv;
+        let rgb = to_hex(hsv_to_rgb(hsv));
+        (rgb != self.sent).then(|| {
+            self.sent = rgb;
+            self.changed = true;
+            rgb
+        })
+    }
+
+    /// The colour to keep as one undo step as the panel closes: the last sent, if any was.
+    fn kept(self) -> Option<u32> {
+        self.changed.then_some(self.sent)
+    }
 }
 
 pub struct Interface {
@@ -87,6 +132,8 @@ pub struct Interface {
     pub panel_lets_through: bool,
     /// The last press went to the canvas, which closes the panel in its own time.
     canvas_pressed: bool,
+    /// A plugin's action a press asked for, run on the next frame.
+    pressed_action: Option<String>,
     /// The file the artwork was last saved to (or opened from, if it saves back there).
     pub path: Option<PathBuf>,
     /// The artwork's edits when it was last saved: anything else is unsaved.
@@ -97,15 +144,34 @@ pub struct Interface {
     /// A Save As being written: where and at which edits, or why it couldn't be.
     pub saving: Option<std::sync::mpsc::Receiver<Result<(std::path::PathBuf, u64), String>>>,
     open: Option<Popover>,
+    /// The background's colour being picked, in the colour panel shown in the Layers panel's
+    /// place.
+    background_pick: Option<BackgroundPick>,
     pub(crate) colours: Colours,
     drop: ColourDrop,
     library: Library,
     overlays: Overlays,
+    /// The Layers panel and the brush library floating in windows of their own.
+    floating: crate::floating_panels::Floating,
+    /// The interface's bars as Edit layout moves them (the core's), and whether it is on (their
+    /// handles show).
+    bars: Arc<procraft_core::BarLayout>,
+    editing_layout: bool,
+    /// How far each bar is into its side (Collapse to edge; 0 showing, 1 gone), in
+    /// [`procraft_core::LayoutBar`]'s order, as the last frame had it.
+    bar_slides: [f32; 4],
+    /// Edit layout's named layouts (the core's), kept with the preferences.
+    named_layouts: Arc<procraft_core::NamedLayouts>,
     /// The interface is hidden (full screen).
     bars_hidden: bool,
+    /// Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they
+    /// stay), and when a stroke was last laid (the input's clock, seconds).
+    auto_hid_bars: bool,
+    last_laid: f64,
     /// A layer copied or cut, to paste.
     clipboard: Option<procraft_core::ThumbnailImage>,
-    /// What other apps copied, which Paste takes once it is the newer.
+    /// The system's clipboard: what is copied here goes on it for other apps, and what they copy
+    /// Paste takes once it is the newer.
     system_clipboard: SystemClipboard,
     /// Paste's button shows, the window in front (it is looked at again as that begins).
     paste_shown: bool,
@@ -114,6 +180,18 @@ pub struct Interface {
     /// Layer Select's list: where (points) and the layers drawn there, top first.
     layer_choice: Option<(egui::Pos2, Vec<u64>)>,
     actions_panel: Actions,
+    /// A plugin's panel's slider being moved: its row, and where it is.
+    plugin_panel_held: Option<(usize, f32)>,
+    /// A panel a plugin draws itself: its images and the touch on it.
+    drawn: crate::drawn::Drawn,
+    /// A plugin's web panel's page, while one shows.
+    web_view: crate::web_view::WebView,
+    /// A plugin's texture control's Textures sheet, while open (interface 15).
+    textures: Option<crate::textures::Textures>,
+    /// The list of filter layers the Layers panel's + opened, while open (interface 17).
+    filter_list: Option<crate::filter_list::FilterList>,
+    /// A plugin's panel took Space as the key press it asked for: let go, it is no tap.
+    space_to_panel: bool,
     layers: Layers,
     pub look: Look,
     side_bar: SideBar,
@@ -128,15 +206,24 @@ pub struct Interface {
     canvas_info: Option<crate::canvas_info::CanvasInfo>,
     /// The reference window.
     reference: crate::reference::Reference,
+    /// The Reference windows opened besides the artwork's own, while a plugin lets more be open.
+    more_references: Vec<crate::reference::Reference>,
     /// Crop and Resize.
     crop: crate::crop::Crop,
     /// The drawing guide's editor.
     guide_editor: crate::guide_editor::GuideEditor,
     /// The artwork's folder in the gallery.
     pub artwork_dir: Option<String>,
+    /// Layers lifted out of the layers panel, held by the pointer (across the gallery, into
+    /// another artwork) until let go; and where the top bar's Gallery is, which they open.
+    pub held: Option<crate::held_layers::Held>,
+    gallery_button: Option<Rect>,
     quick_menu: crate::quick_menu::QuickMenu,
     /// A pen button set to the eyedropper is held: its loupe follows the pen until it is let go.
     pen_picking: bool,
+    /// The pen's first and second buttons as held last frame: let go, one held to erase gives the
+    /// eraser back.
+    pen_held: [bool; 2],
     /// An open adjustment's bar, panel and tap menu; Gradient Map's library (kept between runs).
     adjustments: crate::adjustments::Adjustments,
     gradients: std::sync::Arc<procraft_core::Gradients>,
@@ -151,6 +238,12 @@ pub struct Interface {
     pdf_for: Option<Format>,
     /// A plugin file's one screen, and the file while it asks.
     plugin_alert: Alert,
+    /// Safe mode's question on this start, while it is up: the app ended in the foreground with
+    /// plugins running last time.
+    safe_alert: Alert,
+    safe_asked: bool,
+    /// The plugins were handed the app's platform (and told it is in the foreground).
+    plugins_platform: bool,
     plugin_file: Option<Vec<u8>>,
     /// An export under way, as its card shows it.
     pub export_card: crate::export_card::ExportCard,
@@ -204,42 +297,79 @@ pub struct Interface {
 
 impl Default for Interface {
     fn default() -> Interface {
+        Interface::with_prefs(crate::prefs::Prefs::kept())
+    }
+}
+
+impl Interface {
+    /// The GPU picked to draw with in the settings, if one was (see `Prefs::gpu`).
+    pub fn gpu_preference(&self) -> Option<(u32, u32)> {
+        self.prefs.gpu
+    }
+
+    /// The interface as it starts, with `prefs` (the ones kept, as the app runs).
+    fn with_prefs(prefs: crate::prefs::Prefs) -> Interface {
         Interface {
             actions: Vec::new(),
             canvas_rect: Rect::EVERYTHING,
             popover_open: false,
             panel_lets_through: false,
             canvas_pressed: false,
+            pressed_action: None,
             path: None,
             saved_edits: 0,
             saving: None,
             inserting: Vec::new(),
             open: None,
+            background_pick: None,
             colours: Colours::default(),
             drop: ColourDrop::default(),
             library: Library::default(),
             overlays: Overlays::default(),
+            floating: crate::floating_panels::Floating::kept(prefs.panel_layout.as_deref(), prefs.floating),
+            bars: crate::edit_layout::kept_bars(prefs.bar_layout.as_deref()),
+            named_layouts: {
+                let named = procraft_core::NamedLayouts::new();
+                if let Some(kept) = &prefs.named_layouts {
+                    named.read_kept(kept.clone());
+                }
+                named
+            },
+            editing_layout: false,
+            bar_slides: [0.0; 4],
             bars_hidden: false,
+            auto_hid_bars: false,
+            last_laid: 0.0,
             clipboard: None,
             system_clipboard: SystemClipboard::new(is_picture),
             paste_shown: false,
             copy_paste: false,
             layer_choice: None,
             actions_panel: Actions::default(),
+            plugin_panel_held: None,
+            drawn: crate::drawn::Drawn::default(),
+            web_view: crate::web_view::WebView::default(),
+            textures: None,
+            filter_list: None,
+            space_to_panel: false,
             layers: Layers::default(),
             look: Look::default(),
             side_bar: SideBar::default(),
             transform: crate::transform::Transform::default(),
-            selection: crate::selection::Selection::default(),
+            selection: crate::selection::Selection::with_color_fill(prefs.selection_color_fill),
             gestures: procraft_core::GestureSettings::new(crate::files::kept_gestures()),
             gesture_controls: crate::gesture_controls::GestureControls::default(),
             canvas_info: None,
             reference: crate::reference::Reference::default(),
+            more_references: Vec::new(),
             crop: crate::crop::Crop::default(),
             guide_editor: crate::guide_editor::GuideEditor::default(),
             artwork_dir: None,
+            held: None,
+            gallery_button: None,
             quick_menu: crate::quick_menu::QuickMenu::default(),
             pen_picking: false,
+            pen_held: [false; 2],
             adjustments: crate::adjustments::Adjustments::default(),
             gradients: procraft_core::Gradients::open(
                 crate::files::app_dir().join("gradients.json").to_string_lossy().into_owned(),
@@ -251,12 +381,15 @@ impl Default for Interface {
             pdf_alert: Alert::default(),
             pdf_for: None,
             plugin_alert: Alert::default(),
+            safe_alert: Alert::default(),
+            safe_asked: false,
+            plugins_platform: false,
             plugin_file: None,
             export_card: crate::export_card::ExportCard::default(),
             keep_brushes: false,
             tool_hold_acted: false,
             brushes_were_open: false,
-            prefs: crate::prefs::Prefs::kept(),
+            prefs,
             side_bar_shown: true,
             licences: false,
             shortcut_list: Default::default(),
@@ -292,53 +425,93 @@ impl Interface {
                 self.path = Some(path);
                 self.saved_edits = edits;
             }
-            Ok(Err(e)) => crate::files::tell("Can't save", &e),
+            Ok(Err(e)) => crate::files::tell(tr("Can't save"), &e),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
         }
         self.saving = None;
         false
     }
 
+    /// What a Reference window's top bar asked (by the window's index): another opened from it,
+    /// or it closed (one besides the artwork's own goes, its picture with it; those after it read
+    /// again, each taking the index before its own).
+    fn reference_asked(&mut self, session: &CanvasSession, asked: Option<(crate::reference::Asked, u32)>) {
+        match asked {
+            Some((crate::reference::Asked::Another, from)) => {
+                let state = if from == 0 {
+                    self.reference.another()
+                } else {
+                    let window = self.more_references.iter().find(|w| w.index == from);
+                    window.map_or_else(|| self.reference.another(), crate::reference::Reference::another)
+                };
+                if let Some(index) = session.add_reference_window(state) {
+                    self.more_references.push(crate::reference::Reference::at(session, index));
+                }
+            }
+            Some((crate::reference::Asked::Close, index)) if index > 0 => {
+                for window in &mut self.more_references {
+                    window.keep(session);
+                }
+                session.remove_reference_window(index);
+                self.more_references = (1..session.reference_window_count())
+                    .map(|i| crate::reference::Reference::at(session, i))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
     /// `session` is shown now (at `scale` window pixels a point): it paints in the colour chosen.
     pub fn opened(&mut self, session: &Arc<CanvasSession>, scale: f32) {
-        // each artwork its own Reference window, none if it never had one
+        // each artwork its own Reference windows, none if it never had one
         self.reference.restore(session);
+        self.more_references =
+            (1..session.reference_window_count()).map(|i| crate::reference::Reference::at(session, i)).collect();
         self.model = session.model_info().is_some();
         self.lighting.forget();
         // brush files given while no canvas was open
-        self.library.add_brushes(crate::files::take_pending_brushes(), true);
+        self.library.add_brushes(session, crate::files::take_pending_brushes(), true, &mut self.export_card);
         session.set_touch_layer_opacity(None);
         if self.model {
             crate::lighting::light_model(session);
             self.model_warnings(session);
         }
         self.layers.forget();
+        self.background_pick = None;
         self.text.forget();
         crate::text::prepare_fonts();
         self.transform.on = false;
         self.selection.on = false;
         self.drop.end_filling();
         session.use_colour_history(self.colours.history.clone());
-        session.set_touch_settings(self.gestures.touch_settings(self.prefs.rapid_undo_ms()));
+        session.set_touch_settings(self.prefs.touch_settings(&self.gestures));
         session.use_gradients(self.gradients.clone());
         self.prefs.apply(session);
         self.time_lapse.open(self.artwork_dir.as_deref(), session.edits());
         self.adjustments.menu_at = None;
         self.colours.send(session);
-        // as it was left, or fitted (Canvas Orientation Memory)
-        if !self.prefs.orientation_memory {
-            session.forget_saved_view();
-        }
         self.place_canvas(session, scale);
     }
 
     /// The artwork is put away (to the gallery, for another, or with the window): brushes coming
-    /// in from files are waited for, Recolor ends keeping what it filled, and Layer Opacity ends.
+    /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
+    /// the selection tool closes (Color Fill filling what is selected).
     pub fn closing(&mut self, session: &CanvasSession) {
+        // a plugin's panel goes with the artwork it was open over
+        self.prefs.plugins.close_panel();
+        self.plugin_panel_held = None;
         self.reference.keep(session);
+        for window in &mut self.more_references {
+            window.keep(session);
+        }
+        self.end_background_pick(session);
         self.library.finish_importing(session);
         self.end_recolor(session);
         session.set_touch_layer_opacity(None);
+        self.selection.close(session);
+        // a picker plugin's square drew from this artwork's session: kept, the session (and all
+        // the artwork's memory) would stay until another artwork showed the colour panel
+        self.colours.set_picker(None);
     }
 
     /// A new artwork just started: without time-lapse if that is turned off.
@@ -362,9 +535,20 @@ impl Interface {
         crate::files::DRAG_FORMATS.get(self.prefs.drag_format).copied().unwrap_or(crate::files::Format::Procraft)
     }
 
+    /// Lets go of the pictures the interface keeps only to be quicker: the brush library's sample
+    /// strokes (the GPU short of memory). Between frames only.
+    pub fn let_go_of_kept(&mut self) {
+        self.library.let_go_of_previews();
+    }
+
     /// The plugins, which say how big the interface shows.
     pub fn plugins(&self) -> &procraft_core::Plugins {
         &self.prefs.plugins
+    }
+
+    /// The plugins, to keep: what opens a plugin's artwork holds them.
+    pub fn plugins_shared(&self) -> Arc<procraft_core::Plugins> {
+        Arc::clone(&self.prefs.plugins)
     }
 
     /// Tap Assistance is on (Advanced settings).
@@ -384,14 +568,22 @@ impl Interface {
 
     /// Fitting the canvas keeps it clear of the bar.
     pub fn place_canvas(&self, session: &CanvasSession, scale: f32) {
-        // with Fit Canvas Inside Interface, clear of the top bar and the side bar (on its side)
+        // what the panels docked against the window's edges take from the drawing area, while a
+        // plugin says they make room
+        let room = self.floating.layout.canvas_insets();
+        session.set_room_insets(room.left * scale, room.top * scale, room.right * scale, room.bottom * scale);
+        // with Fit Canvas Inside Interface, clear of the top bar and the side bar (on its side), as
+        // they show
         if !self.prefs.fit_inside {
             session.set_fit_insets(0.0, 0.0, 0.0, 0.0);
             return;
         }
-        let side = if self.side_bar_shown { (pc::SIDE_BAR_WIDTH + crate::panel::POPOVER_GAP) * scale } else { 0.0 };
+        let part = |p: procraft_core::InterfacePart| self.prefs.plugins.interface_part_scale(p);
+        let side_bar = pc::SIDE_BAR_WIDTH * part(procraft_core::InterfacePart::SideBar);
+        let side = if self.side_bar_shown { (side_bar + crate::panel::POPOVER_GAP) * scale } else { 0.0 };
         let (left, right) = if self.prefs.right_handed { (0.0, side) } else { (side, 0.0) };
-        session.set_fit_insets(left, pc::BAR_HEIGHT * scale, right, 0.0);
+        let bar = pc::BAR_HEIGHT * part(procraft_core::InterfacePart::TopBar);
+        session.set_fit_insets(left, bar * scale, right, 0.0);
     }
 
     /// The app's fonts and look, set the first time anything shows.
@@ -406,9 +598,21 @@ impl Interface {
     /// page sees to it, taking it with [`escape`]); one nothing took turns the canvas back upright,
     /// unless it only let go of a field (egui drops the field's keys as the frame begins).
     pub fn show(&mut self, ui: &mut Ui, session: &std::sync::Arc<CanvasSession>, input: &mut Input) {
+        // the moves heard since the last frame go to the canvas together, before anything looks at
+        // what the touches asked
+        input.flush(session);
         let typing = self.typing;
+        self.gallery_button = None;
         self.show_frame(ui, session, input);
+        let ctx = ui.ctx().clone();
+        self.plugin_commands(&ctx, session);
+        // the colour as it now is kept (written only as it changes)
+        self.colours.keep();
+        // the library closed this frame lets go of what draws its strokes
+        self.library.after_frame(session);
         let ctx = ui.ctx();
+        self.follow_held(ctx, session);
+        self.follow_auto_bars(ctx, session);
         if !typing && escape_untaken(ctx) && self.canvas_shown() && input.idle() {
             session.settle_upright();
         }
@@ -419,20 +623,29 @@ impl Interface {
     fn show_frame(&mut self, ui: &mut Ui, session: &std::sync::Arc<CanvasSession>, input: &mut Input) {
         let ctx = ui.ctx().clone();
         self.style_once(&ctx);
+        // how big each part of the interface shows, as the plugins on say, before any of it draws
+        crate::panel::set_part_scales(&ctx, &self.prefs.plugins);
+        // and which notices show, and which panels float
+        self.overlays.follow_plugins(&self.prefs.plugins);
+        self.floating.follow(&self.prefs.plugins);
+        self.floating.place(&ctx);
+        crate::panel::set_panels_fold(&ctx, self.floating.layout.look().fold);
+        crate::panel::set_panels_solid(&ctx, self.floating.layout.look().on);
         self.ended_export = None;
         self.canvas_pressed = std::mem::take(&mut input.canvas_pressed);
         // looked at again soon while an insert is read, or brushes made
         let brushes_coming = self.brushes_added(session);
-        // the autosave told of when it fails (once until a save works again), the palettes too
-        if let Some(why) = session.take_save_failure() {
-            self.overlays.notice(procraft_core::save_failure_said(why), true);
+        // the autosave told of when it fails (once until a save works again; the storage full once
+        // until there is room, whichever meets it first), the palettes too
+        if let Some(said) = session.take_save_failure().and_then(procraft_core::save_failure_to_tell) {
+            self.overlays.notice(said, true);
         }
         // a crop or a smudge the GPU had no memory for
         if let Some(why) = session.take_failure() {
             self.overlays.notice(why, true);
         }
         if self.colours.palettes.take_failure().is_some() {
-            self.overlays.notice("The palettes couldn't be kept.", true);
+            self.overlays.notice(tr("The palettes couldn't be kept."), true);
         }
         // a mask current paints with masks' own colour
         let on_mask = session.layers().iter().any(|l| l.current && l.kind == procraft_core::LayerType::Mask);
@@ -447,9 +660,10 @@ impl Interface {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         // the pen's barrel buttons: what Gesture controls set Pen button and Pen second button to
-        // do (the first, set to nothing, the eraser and back), where the pointer is; one set to
-        // the eyedropper picks while it is held, where the pen hovers, and lets go to take it;
-        // with the canvas out of sight they do nothing, then or later: the tool would change unseen
+        // do (the first, set to nothing, the eraser and back; set to erase, the eraser while it is
+        // held), where the pointer is; one set to the eyedropper picks while it is held, where the
+        // pen hovers, and lets go to take it; with the canvas out of sight they do nothing, then
+        // or later: the tool would change unseen (and one held to erase is let go)
         let covered = self.studio.open || self.time_lapse.replaying();
         let presses = crate::pen::take_button_presses().map(|n| if covered { 0 } else { n });
         let held = crate::pen::buttons_held().map(|h| h && !covered);
@@ -462,18 +676,24 @@ impl Interface {
                     self.pen_picking = true;
                     ctx.request_repaint();
                 }
-                continue;
+            } else {
+                for _ in 0..pressed {
+                    input.commands.extend(session.touch_pen_button(button == 1, x, y));
+                    self.library.tool_changed();
+                }
             }
-            for _ in 0..pressed {
-                input.commands.extend(session.touch_pen_button(button == 1, x, y));
+            // let go since the last frame (or pressed and let go within this one)
+            let was_held = self.pen_held.get(button).copied().unwrap_or(false);
+            if !is_held && (was_held || pressed > 0) && session.touch_pen_button_up(button == 1) {
                 self.library.tool_changed();
             }
         }
+        self.pen_held = held;
         let eyedropper_held = held.iter().zip(&purposes).any(|(h, p)| *h && *p == Some(GesturePurpose::Eyedropper));
         if self.pen_picking && !eyedropper_held {
             self.pen_picking = false;
             if let Some(rgb) = self.overlays.finish_pick() {
-                self.colours.set_rgb(session, rgb);
+                self.colours.picked(session, rgb);
             }
         }
         self.commands(&ctx, session, input);
@@ -499,12 +719,13 @@ impl Interface {
         });
         self.recolor_frame(&ctx, session);
         if let Some(opacity) = session.touch_layer_opacity().filter(|_| !self.bars_hidden) {
-            crate::adjustments::layer_opacity_bar(&ctx, opacity, pc::BAR_HEIGHT);
+            crate::adjustments::layer_opacity_bar(&ctx, opacity, crate::panel::bar_shown(&ctx));
         }
         let lit = Lit {
             actions: self.open == Some(Popover::Actions),
             transform: self.transform.on,
-            selection: self.selection.on,
+            // while the selection tool is open, or while something is selected
+            selection: self.selection.on || session.has_selection(),
             adjustments: self.open == Some(Popover::Adjustments)
                 || session.adjustment_shown().adjustment.is_some()
                 || session.recolor_on()
@@ -516,7 +737,18 @@ impl Interface {
         self.time_lapse.record(&ctx, session, input.idle());
         // the brush studio over everything (the library stays open under it)
         if let Some(new) = self.library.studio.take() {
-            self.studio.begin(&ctx, session, new);
+            // a brush a plugin's brush engine draws opens in that plugin's own studio
+            match session.brush_studio_action().filter(|_| new.is_none()) {
+                Some(key) => self.run_plugin_action(&ctx, session, key),
+                None => {
+                    self.studio.plugin_rows = crate::studio::plugin_rows(&self.prefs.plugins);
+                    self.studio.begin(&ctx, session, new);
+                }
+            }
+        }
+        // a plugin changed a brush (its own studio's): read again and kept
+        if session.take_brushes_changed() {
+            self.library.library_changed();
         }
         if self.studio.open {
             self.canvas_rect = Rect::NOTHING;
@@ -534,8 +766,8 @@ impl Interface {
         if self.time_lapse.replaying() {
             self.canvas_rect = Rect::NOTHING;
             self.animation.reset(session);
-            if let Some(said) = self.time_lapse.show(&ctx, &mut self.look, &session.name()) {
-                crate::files::tell("Time-lapse", said);
+            if let Some(said) = self.time_lapse.show(&ctx, &mut self.look, &session.name(), &self.prefs.plugins) {
+                crate::files::tell(tr("Time-lapse"), said);
             }
             session.set_backdrops(Vec::new());
             self.popover_open = false;
@@ -549,7 +781,7 @@ impl Interface {
             if let Some(ended) = ended {
                 self.ended_export = self.animated_export.take();
                 if matches!(ended, crate::animated_export::Ended::Failed) {
-                    crate::files::tell("Share", "The animation could not be exported.");
+                    crate::files::tell(tr("Share"), tr("The animation could not be exported."));
                 }
                 if std::mem::take(&mut self.exporting_from_gallery) {
                     self.actions.push(Action::Gallery);
@@ -582,9 +814,11 @@ impl Interface {
         if self.guide_editor.open {
             self.canvas_rect = Rect::EVERYTHING;
             guide_lines(ui.painter(), session);
-            self.guide_editor.show(&ctx, &mut self.look, session);
-            session.set_backdrops(Vec::new());
-            self.popover_open = false;
+            let mut glass = Vec::new();
+            self.guide_editor.show(&ctx, &mut self.look, session, &mut glass);
+            session.set_backdrops(glass);
+            // a handle's menu takes a press on the canvas, to close
+            self.popover_open = self.guide_editor.menu_open();
             return;
         }
         // the drawing guide over the canvas, under the bars (and shown full screen too)
@@ -611,7 +845,56 @@ impl Interface {
             self.popover_open = self.text.editing();
             return;
         }
-        let bar = crate::chrome::top_bar(ui, &mut self.look, info.tool, colour, self.colours.hsv[2], &lit);
+        // the top bar, or its halves where Edit layout moved them (or as they slide into a side)
+        let [left_slid, right_slid, ..] = self.bar_slides;
+        let sliding = [left_slid > 0.0, right_slid > 0.0];
+        let mut moved = crate::edit_layout::place_bars(
+            &ctx,
+            &self.bars,
+            &self.floating.layout.look(),
+            self.prefs.right_handed,
+            self.prefs.side_bar_centre,
+            sliding,
+        );
+        let [left_slide, right_slide, side_slide, _] = self.bar_slides(&ctx);
+        let mut halves_glass = Vec::new();
+        // (each square only on its sides against the window's edges)
+        let edges = |bar| self.bars.touching(bar).unwrap_or_default();
+        let half_edges = [edges(procraft_core::LayoutBar::TopLeft), edges(procraft_core::LayoutBar::TopRight)];
+        // the side bar sliding into its side or out: drawn where it is on the way
+        let side_home = moved.side_bar.is_none();
+        if let Some((offset, _)) = side_slide.filter(|(_, gone)| !gone)
+            && let Some(r) = self.bars.rect(procraft_core::LayoutBar::SideBar)
+            && offset != egui::Vec2::ZERO
+        {
+            moved.side_bar = Some(egui::pos2(r.x, r.y) + offset);
+        }
+        let side_gone = side_slide.is_some_and(|(_, gone)| gone);
+        let side_edges = moved.side_bar.map(|_| edges(procraft_core::LayoutBar::SideBar));
+        let bar = match moved.halves {
+            Some(places) => crate::chrome::top_bar_halves(
+                &ctx,
+                &mut self.look,
+                info.tool,
+                colour,
+                self.colours.hsv[2],
+                &lit,
+                {
+                    let [left, right] = places;
+                    [(left, left_slide), (right, right_slide)].map(|(p, slide)| {
+                        let off = slide.map_or(egui::Vec2::ZERO, |(o, _)| o);
+                        procraft_core::BarPlace { x: p.x + off.x, y: p.y + off.y, ..p }
+                    })
+                },
+                half_edges,
+                [left_slide, right_slide].map(|s| s.is_some_and(|(_, gone)| gone)),
+                &mut halves_glass,
+            ),
+            None => crate::chrome::top_bar(ui, &mut self.look, info.tool, colour, self.colours.hsv[2], &lit),
+        };
+        self.side_bar.moved = moved.side_bar;
+        self.side_bar.edges = side_edges;
+        self.gallery_button = bar.rect(BarButton::Gallery);
         let held = self.tool_hold(&ctx, session, &bar);
         match bar.pressed.filter(|_| !held) {
             Some(BarButton::Gallery) => self.actions.push(Action::Gallery),
@@ -638,18 +921,24 @@ impl Interface {
             Some(BarButton::Adjustments) => self.adjustments_pressed(session),
             Some(BarButton::Colour) | None => {}
         }
+        // the colour panel opened or closed: closed on another colour, the one it opened on is
+        // the previous colour
+        self.colours.panel_shown(self.open == Some(Popover::Colour));
+        // what a plugin's action or panel set of its own controls: kept as the card keeps them, and
+        // the artwork follows the plugins again
+        if !self.prefs.plugins.take_controls_set().is_empty() {
+            self.prefs.keep();
+            self.prefs.apply(session);
+        }
         // the colour button: tapped it opens the colours, held it goes back to the previous
-        // colour, and dragged out its colour fills where it is let go (ColorDrop)
+        // colour (held again, comes back), and dragged out its colour fills where it is let go
+        // (ColorDrop)
         if let Some(rect) = bar.rect(BarButton::Colour) {
             let id = ui.scope_id().with("colour button");
             let rgb = to_hex(self.colours.rgb());
-            match self.drop.source(ui, session, id, rect, rgb, false, true, None) {
+            match self.drop.source(ui, session, id, rect, rgb, false, None) {
                 Some(Touch::Tap) => self.toggle(session, Popover::Colour),
-                Some(Touch::Hold) => {
-                    if self.colours.previous(session) {
-                        self.overlays.notice("Previous colour", false);
-                    }
-                }
+                Some(Touch::Hold) => self.previous_colour(session),
                 Some(Touch::Dragged) => self.open = None,
                 None => {}
             }
@@ -657,45 +946,73 @@ impl Interface {
         self.canvas_rect = ui.available_rect_before_wrap();
         // the bars are glass over the canvas: the top bar's frost, the side bar's and its tracks'
         let (mut backdrops, mut windows) = (Vec::new(), Vec::new());
-        let top_bar = ctx.content_rect().with_max_y(ctx.content_rect().top() + crate::look::pc::BAR_HEIGHT);
-        crate::chrome::frost(&mut backdrops, top_bar, 0.0, ctx.pixels_per_point());
+        if moved.halves.is_some() {
+            backdrops.extend(halves_glass);
+        } else {
+            let top_bar = ctx.content_rect().with_max_y(ctx.content_rect().top() + crate::panel::bar_shown(&ctx));
+            crate::chrome::frost(&mut backdrops, top_bar, 0.0, ctx.pixels_per_point());
+        }
         // a mode taking the screen puts the side bar away
         let adjusting = session.adjustment_shown();
         let side_bar = self.side_bar_shown
+            && !side_gone
             && !self.transform.on
             && !self.selection.on
             && session.touch_layer_opacity().is_none()
             && !self.text.editing()
             && (adjusting.adjustment.is_none() || adjusting.pencil);
-        crate::panel::side_bar_at(&ctx, self.side_bar_shown, self.prefs.right_handed);
+        let side_bar_centre = self.prefs.side_bar_centre;
+        // (moved off its edge by Edit layout, the panels keep clear of no side bar)
+        let at_edge = side_home && !side_gone;
+        crate::panel::side_bar_at(&ctx, self.side_bar_shown && at_edge, self.prefs.right_handed, side_bar_centre);
         let taps = if side_bar {
-            let modify_lit = session.pick_next();
+            let modify_lit =
+                procraft_core::modify_lit(self.gestures.modify_tap(), session.pick_next(), session.guide().assisted);
             let right = self.prefs.right_handed;
-            self.side_bar.show(ui, &mut self.look, session, &info, modify_lit, right, &mut backdrops, &mut windows)
+            // its tracks as the plugins have them look
+            self.side_bar.slider_look = self.prefs.plugins.slider_look();
+            let (look, centre) = (&mut self.look, side_bar_centre);
+            self.side_bar.show(ui, look, session, &info, modify_lit, right, centre, &mut backdrops, &mut windows)
         } else {
             crate::chrome::SideTaps::default()
         };
         self.keep_brushes |= taps.brush_changed;
-        if taps.undo {
-            self.undo(session);
+        // the side bar moved by its modify button: kept where it was let go
+        if let Some(centre) = taps.centre {
+            self.prefs.side_bar_centre = centre;
+            self.prefs.keep();
         }
-        if taps.redo {
-            self.redo(session);
+        for _ in 0..taps.undo {
+            self.undo_by_person(session);
+        }
+        for _ in 0..taps.redo {
+            self.redo_by_person(session);
         }
         // the modify button tapped does what Tap □ is set to (opens or closes the eyedropper at
         // first); held, touches do what □ + Touch and □ + Pen are set to (unless one did, its tap
         // then does nothing)
         // Alt held is the button held; tapped it does nothing, being in the system's own shortcuts
         let used = session.set_modify_held(taps.modify_down || input.modify_key());
-        // Space tapped, not moving the canvas, opens or closes the QuickMenu
-        if std::mem::take(&mut input.space_tapped) && !self.keys_taken() {
-            self.quick_menu.toggle(ctx.content_rect().center());
+        // Space tapped, not moving the canvas, opens or closes the QuickMenu (or does what a plugin
+        // rebinding keys takes it as)
+        let space_tapped = std::mem::take(&mut input.space_tapped);
+        let to_panel = std::mem::take(&mut self.space_to_panel);
+        self.space_to_panel = to_panel && !space_tapped && input.moving_view();
+        if space_tapped && !to_panel && !self.keys_taken() {
+            let space = KeyCombo { key: "space".into(), command: false, shift: false, alt: false };
+            if let Some(press) = self.prefs.plugins.key_press(space) {
+                self.press(&ctx, session, &info, &press);
+            }
         }
         if taps.modify_tapped && !used {
             self.tap_modify(&ctx, session);
         }
+        // a plugin's action a press asked for
+        if let Some(key) = self.pressed_action.take() {
+            self.run_plugin_action(&ctx, session, key);
+        }
         self.hover_cursor(&ctx, session, &info, input);
-        self.selection_pointer(&ctx, input);
+        self.selection_pointer(&ctx, session, input);
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
             self.overlays.shape = session.quickshape_choose(kind).or(self.overlays.shape.take());
         }
@@ -711,7 +1028,6 @@ impl Interface {
             ToolKind::Smudge => BarButton::Smudge,
             ToolKind::Erase => BarButton::Erase,
             ToolKind::Paint => BarButton::Paint,
-            ToolKind::Blur => BarButton::Smudge,
         };
         let anchor = |p: Popover| match p {
             Popover::Actions => bar.rect(BarButton::Actions),
@@ -725,10 +1041,88 @@ impl Interface {
             self.adjustments.showing_filters = false;
         }
         if let Some(open) = self.open {
-            self.popover(&ctx, session, open, anchor(open), info.tool, &mut backdrops);
+            self.popover(&ctx, session, open, anchor(open), &mut backdrops);
         }
-        // the colour panel dragged out by its grabber: a window over the canvas until closed
+        // its rows not showing, held layers find none to drop on
+        let layers_floating = self.floating.shown(procraft_core::FloatingPanel::Layers).is_some();
+        if (self.open != Some(Popover::Layers) || self.background_pick.is_some()) && !layers_floating {
+            self.layers.closed(session);
+        }
+        // the background's colour is kept, however its panel closed
+        if self.open != Some(Popover::Layers) {
+            self.end_background_pick(session);
+        }
+        // the colour panel dragged out by its grabber: a window over the canvas until closed, its
+        // Classic as the plugins on now draw it
+        if self.colours.floating.is_some() {
+            self.colours.set_triangle(self.prefs.plugins.colour_triangle());
+            self.colours.steps = self.prefs.plugins.colour_steps();
+            self.colours.before_shown = self.prefs.plugins.colour_before();
+            let picker = self.prefs.plugins.picker_on().then(|| (Arc::clone(&self.prefs.plugins), Arc::clone(session)));
+            self.colours.set_picker(picker);
+        }
+        self.colours.set_floating_look(&self.prefs.plugins);
+        // where the layout has it, while a plugin lays the panels out
+        self.colours.layout = self.floating.layout.look().on.then(|| Arc::clone(&self.floating.layout));
         self.colours.show_floating(&ctx, &mut self.look, session, &mut backdrops);
+        self.floating.changed |= std::mem::take(&mut self.colours.layout_changed);
+        // the Layers panel and the brush library torn off into windows of their own, likewise
+        self.floating_panels(&ctx, session, &mut backdrops);
+        // Edit layout: a handle on each bar, Reset and Done
+        if self.editing_layout {
+            let hidden = !self.floating.layout.hidden_pieces().is_empty();
+            let belt = self.floating.layout.belt_shown().is_some();
+            let collapse = self.floating.layout.look().collapse.then(|| self.any_collapsed());
+            match crate::edit_layout::handles(&ctx, &self.bars, hidden, &self.named_layouts, belt, collapse) {
+                Some(crate::edit_layout::Done::CollapseAll(collapsed)) => self.collapse_all(collapsed),
+                Some(crate::edit_layout::Done::ShowHidden) => {
+                    self.floating.layout.show_hidden();
+                    self.keep_floating();
+                }
+                Some(crate::edit_layout::Done::Choose(name)) => {
+                    if self.named_layouts.choose(name, Arc::clone(&self.bars), Arc::clone(&self.floating.layout)) {
+                        self.prefs.bar_layout = Some(self.bars.kept());
+                        self.keep_named();
+                        self.keep_floating();
+                    }
+                }
+                Some(crate::edit_layout::Done::Save(name)) => {
+                    if self
+                        .named_layouts
+                        .save(name, Arc::clone(&self.bars), Arc::clone(&self.floating.layout))
+                        .is_some()
+                    {
+                        self.keep_named();
+                    }
+                }
+                Some(crate::edit_layout::Done::Rename(from, to)) => {
+                    if self.named_layouts.rename(from, to).is_some() {
+                        self.keep_named();
+                    }
+                }
+                Some(crate::edit_layout::Done::Delete(name)) => {
+                    if self.named_layouts.delete(name) {
+                        self.keep_named();
+                    }
+                }
+                Some(crate::edit_layout::Done::Kept) => {
+                    self.prefs.bar_layout = Some(self.bars.kept());
+                    self.prefs.keep();
+                }
+                Some(crate::edit_layout::Done::Ended) => {
+                    self.editing_layout = false;
+                    self.bars.set_editing(false);
+                    self.prefs.bar_layout = Some(self.bars.kept());
+                    self.prefs.keep();
+                }
+                None => {}
+            }
+        }
+        // no handles once no plugin lets the bars move
+        if self.editing_layout && !self.floating.layout.look().edit {
+            self.editing_layout = false;
+            self.bars.set_editing(false);
+        }
         // the colour model chosen on the panel, kept; the panel works in the one kept
         if let Some(model) = self.colours.model_chosen.take() {
             self.prefs.colour_model = model;
@@ -738,48 +1132,122 @@ impl Interface {
         if self.open != Some(Popover::Actions) {
             self.actions_panel.closed();
         }
+        crate::panel::drawing_bottom(
+            &ctx,
+            Some((procraft_core::LayoutPiece::Transform, self.bottom_at(&ctx, procraft_core::LayoutPiece::Transform))),
+        );
         self.transform.show(&ctx, &mut self.look, session, &mut backdrops);
+        crate::panel::drawing_bottom(&ctx, None);
+        self.plugin_panel(&ctx, session, &mut backdrops);
+        // a texture control's sheet, over everything: what it changed kept as the card's would be
+        if let Some(key) = self.actions_panel.take_textures_asked() {
+            self.textures = crate::textures::Textures::open(&ctx, &self.prefs.plugins, &key);
+        }
+        if let Some(sheet) = self.textures.as_mut() {
+            let (closed, changed) = sheet.show(&ctx, &self.prefs.plugins);
+            if closed {
+                self.textures = None;
+            }
+            if changed {
+                self.prefs.apply(session);
+                self.prefs.keep();
+            }
+        }
+        // the filter layers' list, over everything: one picked is added, and its settings open
+        if let Some(sheet) = self.filter_list.as_mut() {
+            match sheet.show(&ctx) {
+                crate::filter_list::Picked::Open => {}
+                crate::filter_list::Picked::Cancelled => self.filter_list = None,
+                crate::filter_list::Picked::Filter(id) => {
+                    self.filter_list = None;
+                    if session.add_filter_layer(id) == 0 {
+                        crate::files::no_room(session);
+                    } else {
+                        self.start_filter_layer_settings(session);
+                    }
+                }
+            }
+        }
         crate::model_picture::show(&ctx, &mut self.look, session);
-        if let Some(on) = self.selection.show(&ctx, &mut self.look, session, pc::BAR_HEIGHT, self.model) {
+        // the bars and panels that hang from the top bar hang from where it ends as it shows
+        let bar_bottom = crate::panel::bar_shown(&ctx);
+        crate::panel::drawing_bottom(
+            &ctx,
+            Some((procraft_core::LayoutPiece::Selection, self.bottom_at(&ctx, procraft_core::LayoutPiece::Selection))),
+        );
+        let selection = self.selection.show(&ctx, &mut self.look, session, bar_bottom, self.model);
+        crate::panel::drawing_bottom(&ctx, None);
+        if let Some(on) = selection {
             self.prefs.selection_x_ray = on;
             self.prefs.keep();
         }
-        if let Some(asked) = self.adjustments.show(
+        // Color Fill is kept between launches
+        if self.selection.color_fill() != self.prefs.selection_color_fill {
+            self.prefs.selection_color_fill = self.selection.color_fill();
+            self.prefs.keep();
+        }
+        // Liquify's panel a piece of its own, the other adjustments' controls another
+        let adjusting = if session.adjustment_shown().adjustment == Some(procraft_core::Adjustment::Liquify) {
+            procraft_core::LayoutPiece::Liquify
+        } else {
+            procraft_core::LayoutPiece::Adjusting
+        };
+        crate::panel::drawing_bottom(&ctx, Some((adjusting, self.bottom_at(&ctx, adjusting))));
+        let asked = self.adjustments.show(
             &ctx,
             &mut self.look,
             session,
-            pc::BAR_HEIGHT,
+            bar_bottom,
             &self.gradients,
             &self.colours,
             &mut backdrops,
-        ) {
+        );
+        crate::panel::drawing_bottom(&ctx, None);
+        if let Some(asked) = asked {
             self.adjustment_asked(session, asked);
         }
         let hold = std::time::Duration::from_secs_f32(self.gestures.delay(GesturePurpose::Eyedropper).max(0.0));
-        let picked = self.reference.show(&ctx, &mut self.look, session, hold);
+        // + on each while a plugin lets more be open than are
+        let allowed = self.prefs.plugins.reference_windows() as usize;
+        let can_add = 1 + self.more_references.len() < allowed;
+        self.reference.can_add = can_add;
+        let mut picked = self.reference.show(&ctx, &mut self.look, session, hold);
         // kept with the artwork as it changes, a toggle elsewhere last frame included
         self.reference.keep(session);
+        let mut asked = self.reference.asked.take().map(|a| (a, 0));
+        for window in &mut self.more_references {
+            window.can_add = can_add;
+            picked = window.show(&ctx, &mut self.look, session, hold).or(picked);
+            window.keep(session);
+            asked = window.asked.take().map(|a| (a, window.index)).or(asked);
+        }
+        self.reference_asked(session, asked);
         match picked {
             Some(crate::reference::Picked::Moving { at, side, rgba, rgb }) => {
                 self.overlays.pick_reference(&ctx, at, side, &rgba, rgb);
             }
             Some(crate::reference::Picked::Done) => {
                 if let Some(rgb) = self.overlays.finish_pick() {
-                    self.colours.set_rgb(session, rgb);
+                    self.colours.picked(session, rgb);
                 }
             }
             None => {}
         }
         // a full-screen page covers the timeline, as it covers the canvas
         if self.canvas_info.is_none() && !self.gesture_controls.open {
+            self.animation.tweens = self.prefs.plugins.tweens();
+            self.animation.frame_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Frame);
             let said = self.animation.show(&ctx, &mut self.look, session, &self.colours.palettes, self.colours.harmony);
+            if let Some(key) = self.animation.run_action.take() {
+                self.run_plugin_action(&ctx, session, key);
+            }
             if let Some(crate::animation::Said::NoRoom) = said {
                 crate::files::no_room(session);
             }
         } else {
             self.animation.reset(session);
         }
-        self.drop.show(&ctx, session, to_hex(self.colours.rgb()), pc::BAR_HEIGHT);
+        self.drop.show(&ctx, session, to_hex(self.colours.rgb()), bar_bottom);
         self.copy_paste_panel(&ctx, session);
         self.layer_choice(&ctx, session);
         self.quick_menu(&ctx, session);
@@ -791,7 +1259,7 @@ impl Interface {
         self.text_editor(&ctx, session);
         // a gesture setting changed: the touches follow it, and it is kept
         if self.gesture_controls.show(&ctx, &mut self.look, &self.gestures) {
-            session.set_touch_settings(self.gestures.touch_settings(self.prefs.rapid_undo_ms()));
+            session.set_touch_settings(self.prefs.touch_settings(&self.gestures));
             crate::files::keep_gestures(&self.gestures.kept());
         }
         if let Some(info) = self.canvas_info.as_mut() {
@@ -813,8 +1281,8 @@ impl Interface {
                 None => {}
             }
         }
-        if let Some(said) = self.time_lapse.show(&ctx, &mut self.look, &session.name()) {
-            crate::files::tell("Time-lapse", said);
+        if let Some(said) = self.time_lapse.show(&ctx, &mut self.look, &session.name(), &self.prefs.plugins) {
+            crate::files::tell(tr("Time-lapse"), said);
         }
         self.touch_companion(&ctx, session);
         self.advanced_settings(&ctx, session);
@@ -822,7 +1290,7 @@ impl Interface {
             self.licences = false;
         }
         let keys_to_canvas = self.canvas_shown() && !ctx.egui_wants_keyboard_input() && !self.keys_taken();
-        self.shortcut_list.show(&ctx, keys_to_canvas);
+        self.shortcut_list.show(&ctx, keys_to_canvas, &self.prefs.plugins);
         self.name_colour(&ctx);
         self.place_canvas(session, ctx.pixels_per_point());
         session.set_glass(backdrops, windows);
@@ -915,9 +1383,12 @@ impl Interface {
             session.recolor_colour(r, g, b);
         }
         crate::recolor::reticle(ctx, session, rgb);
-        if !self.bars_hidden
-            && let Some(t) = crate::adjust_panels::recolor_toolbar(ctx, threshold)
-        {
+        // Recolor's toolbar floats as an adjustment's controls do
+        let at = self.bottom_at(ctx, procraft_core::LayoutPiece::Adjusting);
+        crate::panel::drawing_bottom(ctx, Some((procraft_core::LayoutPiece::Adjusting, at)));
+        let threshold = if self.bars_hidden { None } else { crate::adjust_panels::recolor_toolbar(ctx, threshold) };
+        crate::panel::drawing_bottom(ctx, None);
+        if let Some(t) = threshold {
             self.prefs.recolor_threshold = t;
             session.recolor_threshold(t);
         }
@@ -983,7 +1454,7 @@ impl Interface {
     fn text_editor(&mut self, ctx: &egui::Context, session: &CanvasSession) {
         use crate::text::Said;
         match self.text.show(ctx, &mut self.look, session) {
-            Some(Said::Notice(text, warning)) => self.overlays.notice(text, warning),
+            Some(Said::Notice(text, warning)) => self.overlays.done(text, warning),
             Some(Said::Undo) => self.undo(session),
             Some(Said::Redo) => self.redo(session),
             None => {}
@@ -998,34 +1469,29 @@ impl Interface {
         }
     }
 
-    /// While selecting, the pointer over the canvas shows how: a fine cross where it points and
-    /// the selection's kind beside it (wand, lasso, rectangle, ellipse), in place of the system's
-    /// pointer. The desktop's own, as a mouse is used (the tablet shows none).
-    fn selection_pointer(&mut self, ctx: &egui::Context, input: &Input) {
-        if !self.selection.on || self.popover_open || !input.inside() {
-            return;
-        }
+    /// While selecting, the pointer over the canvas shows the selection tool's mark where it points
+    /// (four short bars round a gap, as the pen's hover shows it), in place of the system's pointer,
+    /// and an open lasso's next side is pulled to it. Nothing beside it: the bottom bar shows the
+    /// selection's kind.
+    fn selection_pointer(&mut self, ctx: &egui::Context, session: &CanvasSession, input: &Input) {
         let ppp = ctx.pixels_per_point();
-        let Some(at) = input.cursor().map(|(x, y)| egui::pos2(x, y) / ppp) else { return };
-        if !self.canvas_rect.contains(at) || ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background) {
-            return;
-        }
+        let at = input.cursor().map(|(x, y)| egui::pos2(x, y) / ppp).filter(|&at| {
+            self.selection.on
+                && !self.popover_open
+                && input.inside()
+                && !input.pressing()
+                && self.canvas_rect.contains(at)
+                && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background)
+        });
+        // (the desktop reads the lasso's path each frame)
+        session.set_select_hover(at.map_or(0.0, |a| a.x * ppp), at.map_or(0.0, |a| a.y * ppp), at.is_some());
+        let Some(at) = at else { return };
         ctx.set_cursor_icon(egui::CursorIcon::None);
-        let icon = self.selection.kind_icon();
-        let look = &mut self.look;
         egui::Area::new(egui::Id::unique("selection pointer"))
             .order(egui::Order::Tooltip)
             .interactable(false)
             .fixed_pos(at)
-            .show(ctx, |ui| {
-                fine_cross(ui.painter(), at);
-                // the kind below right of it, dark in a light halo (seen on any colour)
-                let beside = at + egui::vec2(20.0, 20.0);
-                for nudge in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
-                    look.icon(ui, icon, beside + egui::vec2(nudge.0, nudge.1), 26.0, Color32::WHITE);
-                }
-                look.icon(ui, icon, beside, 26.0, Color32::from_gray(0x20));
-            });
+            .show(ctx, |ui| select_mark(ui.painter(), at));
         ctx.request_repaint();
     }
 
@@ -1055,6 +1521,12 @@ impl Interface {
             return;
         }
         if !input.idle() {
+            // the view moved (the middle button, Space, R, or Space and Ctrl held): the outline
+            // goes, nothing being painted where it was; hovering again, it comes back where the
+            // pointer is
+            if input.moving_view() && !input.pressing() {
+                self.overlays.hover(session, info, ctx.pixels_per_point(), None);
+            }
             if painting
                 && input.pressing()
                 && let Some(at) = ctx.pointer_latest_pos().filter(|at| on_canvas(*at))
@@ -1070,38 +1542,54 @@ impl Interface {
         input.hover_shown = painting;
         let ppp = ctx.pixels_per_point();
         let at = input.hovering().filter(|_| painting).map(|(x, y)| egui::pos2(x, y) / ppp).filter(|at| on_canvas(*at));
+        // the system's pointer shows them where it can, so they go with it at once however long a
+        // frame takes (a pen the app reads itself, on Wayland, has a pointer of its own)
+        let room = (!crate::pen::pen_near()).then(|| (self.canvas_rect, pointer_scale(ctx)));
+        self.overlays.pointer_room = room;
         self.overlays.hover(session, info, ppp, at.filter(|_| self.prefs.cursor_shown(true)));
         if let Some(at) = at.filter(|_| !self.overlays.outline_shown()) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
-            hover_cross(ctx, at);
+            let reach = |scale| crate::brush_pointer::Look::cross(scale).reach();
+            match room
+                .filter(|&(canvas, scale)| crate::brush_pointer::clear_of_interface(ctx, canvas, at, reach(scale)))
+            {
+                Some(_) => self.overlays.cross = Some(at),
+                None => hover_cross(ctx, at),
+            }
         }
+    }
+
+    /// What the system's pointer shows after this frame in place of the interface's, if anything.
+    pub fn hover_pointer(&self) -> Option<&crate::brush_pointer::Look> {
+        self.overlays.pointer()
     }
 
     /// The modify button tapped: what Tap □ is set to do, as the Android app does it.
     fn tap_modify(&mut self, ctx: &egui::Context, session: &CanvasSession) {
-        match self.gestures.purpose_of(Trigger::TapModify) {
-            Some(GesturePurpose::Eyedropper) => session.set_pick_next(!session.pick_next()),
-            Some(GesturePurpose::Quickmenu) => self.quick_menu.toggle(ctx.content_rect().center()),
-            Some(GesturePurpose::CopyPaste) => self.copy_paste = true,
-            Some(GesturePurpose::Quickshape) => {
+        match self.gestures.modify_tap() {
+            ModifyTap::Eyedropper => session.set_pick_next(!session.pick_next()),
+            ModifyTap::Assist => self.overlays.notice(session.toggle_layer_assist(), false),
+            ModifyTap::QuickMenu => self.quick_menu.toggle(ctx.content_rect().center()),
+            ModifyTap::CopyPaste => self.copy_paste = true,
+            ModifyTap::QuickShape => {
                 if let Some(info) = session.quickshape_last() {
                     self.snapped(info);
                 }
             }
-            _ => {}
+            ModifyTap::Nothing => {}
         }
     }
 
     /// Does what the touches asked.
-    fn commands(&mut self, ctx: &egui::Context, session: &CanvasSession, input: &mut Input) {
+    fn commands(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, input: &mut Input) {
         let mut slid = None;
         let mut sliding = None;
         let mut stroke_ended = false;
         for command in std::mem::take(&mut input.commands) {
             stroke_ended |= command == TouchCommand::StrokeEnded;
             match command {
-                TouchCommand::Undo => self.undo(session),
-                TouchCommand::Redo => self.redo(session),
+                TouchCommand::Undo => self.undo_by_person(session),
+                TouchCommand::Redo => self.redo_by_person(session),
                 TouchCommand::ClearLayer => self.clear_layer(session),
                 TouchCommand::ToggleBars => self.toggle_bars(session),
                 TouchCommand::Fit => session.settle_to_fit(),
@@ -1113,7 +1601,7 @@ impl Interface {
                 TouchCommand::Pick { x, y } => self.overlays.pick(ctx, session, x, y),
                 TouchCommand::PickDone => {
                     if let Some(rgb) = self.overlays.finish_pick() {
-                        self.colours.set_rgb(session, rgb);
+                        self.colours.picked(session, rgb);
                     }
                 }
                 TouchCommand::PickCancel => self.overlays.picking = None,
@@ -1133,8 +1621,11 @@ impl Interface {
                     self.overlays.shape_editing = false;
                 }
                 // (from afar it shows however it is set to, the hand not being on the stroke)
+                // (a finger's waits a moment: it may yet be a pinch's first)
                 TouchCommand::Cursor { x, y }
-                    if self.prefs.cursor_shown(false) || (self.prefs.brush_cursor && input.pressing_from_afar()) =>
+                    if session.painting_outline_shows()
+                        && (self.prefs.cursor_shown(false)
+                            || (self.prefs.brush_cursor && input.pressing_from_afar())) =>
                 {
                     self.overlays.cursor(ctx, session, Some((x, y)));
                 }
@@ -1142,9 +1633,25 @@ impl Interface {
                 // (else it stays there, left behind)
                 TouchCommand::Cursor { .. } => self.overlays.cursor(ctx, session, None),
                 TouchCommand::CursorGone => self.overlays.cursor(ctx, session, None),
+                // a pen touching at no pressure before it presses: shown as it hovering there
+                TouchCommand::PenHovers { x, y } if self.prefs.cursor_shown(true) => {
+                    self.overlays.cursor(ctx, session, Some((x, y)));
+                }
+                TouchCommand::PenHovers { .. } => self.overlays.cursor(ctx, session, None),
                 TouchCommand::FillThreshold { threshold } => {
                     self.drop.slid(threshold);
                     slid = Some(threshold);
+                }
+                // Continue filling's touch fills where it landed, and its fill ends (a threshold slid
+                // just before it is redone first, if it is kept): here, at once
+                TouchCommand::PourAt { x, y, fill } => {
+                    session.pour_begin(x, y, fill.r, fill.g, fill.b, fill.threshold);
+                }
+                TouchCommand::PourEnd { keep } => {
+                    if let Some(threshold) = slid.take().filter(|_| keep) {
+                        session.pour_threshold(threshold);
+                    }
+                    session.pour_end(keep, None);
                 }
                 TouchCommand::Filled => {
                     self.drop.filled();
@@ -1180,16 +1687,53 @@ impl Interface {
                 TouchCommand::CopyPaste => self.copy_paste = true,
                 TouchCommand::LayerSelect { x, y } => self.layer_select(ctx, session, x, y),
                 TouchCommand::QuickMenu { x, y } => self.quick_menu.toggle(egui::pos2(x, y) / ctx.pixels_per_point()),
+                // the touch that opened it aims at its buttons, and lifted taps the one it aims at
+                TouchCommand::QuickMenuAim { x, y } => self.quick_menu.aim(egui::pos2(x, y) / ctx.pixels_per_point()),
+                TouchCommand::QuickMenuLetGo { x, y, run } => {
+                    self.quick_menu.let_go(session, egui::pos2(x, y) / ctx.pixels_per_point(), run);
+                    ctx.request_repaint();
+                }
+                // a pen button set to a QuickMenu action in Pen buttons
+                TouchCommand::Run { action, x, y } => {
+                    self.run_quick_by_person(ctx, session, action, egui::pos2(x, y) / ctx.pixels_per_point());
+                }
+                // one set to a plugin's action, run where the pen is
+                TouchCommand::RunPlugin { key, x, y } => self.run_plugin_action_at(ctx, session, key, Some((x, y))),
                 // what a pen's own settings ask its button to show
                 TouchCommand::ShowColours => self.toggle(session, Popover::Colour),
                 TouchCommand::ShowBrushes => self.toggle(session, Popover::Brushes),
                 // a press on the canvas with a panel open: dragged or held, it goes on; a tap only
                 // closes the panel
                 TouchCommand::PanelFades | TouchCommand::PanelTapped => self.open = None,
-                // a stroke or a fill on a text layer: it takes them once rasterized
+                // a fill on a text layer: it takes one once rasterized
                 TouchCommand::TextLayer => self.text.ask_rasterize(),
+                // a stroke or tap on a text layer lifted on text: that text is edited, its layer
+                // made current
+                TouchCommand::TextTouched { edit: Some(id) } => {
+                    session.select_layer(id);
+                    self.open = None;
+                    self.text.edit(session, id);
+                }
+                // elsewhere: it takes paint once rasterized (or a locked or hidden layer says why
+                // it takes nothing)
+                TouchCommand::TextTouched { edit: None } => {
+                    if self.takes_changes(session) {
+                        self.text.ask_rasterize();
+                    }
+                }
                 // (the pen's hover, which sets the brush with a finger, isn't the desktop's)
-                TouchCommand::ViewMoved | TouchCommand::BrushChanged => {}
+                // (the view moving on its own is drawn as it goes)
+                TouchCommand::ViewMoved | TouchCommand::ViewSettles | TouchCommand::BrushChanged => {}
+                // (the top bar reads the tool each frame)
+                TouchCommand::ToolChanged => self.library.tool_changed(),
+                // the guide editor: a touch on the canvas closes its options; the guide is read each frame
+                TouchCommand::GuideTouched => self.guide_editor.touched(),
+                TouchCommand::GuideChanged => {}
+                TouchCommand::GuideNodeTapped { point, x, y } => {
+                    self.guide_editor.node_tapped(ctx, point, egui::pos2(x, y) / ctx.pixels_per_point());
+                }
+                // (the crop's frame is read each frame)
+                TouchCommand::CropChanged => {}
             }
         }
         // a slid threshold redoes the whole fill: once a frame, at the last
@@ -1211,7 +1755,7 @@ impl Interface {
 
     /// A stroke snapped to a shape: its bar shows, and the notice says what it is.
     fn snapped(&mut self, info: procraft_core::QuickShapeInfo) {
-        self.overlays.notice(snapped_to(info.kind), false);
+        self.overlays.done(procraft_core::quickshape_snapped_notice(info.kind), false);
         self.overlays.shape = Some(info);
         self.overlays.shape_editing = false;
     }
@@ -1225,6 +1769,11 @@ impl Interface {
     /// Undo (recoloring, the core takes back the open fill first).
     fn undo(&mut self, session: &CanvasSession) {
         self.feedback();
+        // transforming, the transform's last change goes back, the box with it
+        if self.transform.on {
+            self.transform.moved(session.transform_apply(procraft_core::TransformAction::Undo));
+            return;
+        }
         // a finished text's step goes back to editing that text first, as a step of its own
         if !self.text.editing()
             && !self.transform.on
@@ -1238,7 +1787,7 @@ impl Interface {
             && let Some(name) = session.text_box_undo()
         {
             self.text.reread(session);
-            self.overlays.notice(format!("Undo {name}"), false);
+            self.step_notice(session, true, Some(name));
             return;
         }
         // undoing while editing text otherwise undoes the whole edit
@@ -1246,20 +1795,31 @@ impl Interface {
         let could = session.info().can_undo;
         let name = session.undo();
         if could || name.is_some() {
-            self.overlays.notice(name.map_or("Undo".into(), |n| format!("Undo {n}")), false);
+            self.step_notice(session, true, name);
         }
         self.follow_shape(session);
         // a model's tile chosen before comes back, with its channel's colour
         self.layers.follow_channel(session, &mut self.colours);
     }
 
+    /// The notice an undo (`undo`) or a redo of the step `name` shows, unless a plugin hides it.
+    fn step_notice(&mut self, session: &CanvasSession, undo: bool, name: Option<String>) {
+        if let Some(text) = session.step_notice(undo, name) {
+            self.overlays.notice(text, false);
+        }
+    }
+
     fn redo(&mut self, session: &CanvasSession) {
         self.feedback();
+        // transforming, nothing is redone until it ends
+        if self.transform.on {
+            return;
+        }
         if self.text.editing()
             && let Some(name) = session.text_box_redo()
         {
             self.text.reread(session);
-            self.overlays.notice(format!("Redo {name}"), false);
+            self.step_notice(session, false, Some(name));
             return;
         }
         // text being edited is kept first
@@ -1270,7 +1830,7 @@ impl Interface {
         let text = if editing { None } else { session.text_redo_layer() };
         let name = session.redo();
         if could {
-            self.overlays.notice(name.map_or("Redo".into(), |n| format!("Redo {n}")), false);
+            self.step_notice(session, false, name);
         }
         self.follow_shape(session);
         self.layers.follow_channel(session, &mut self.colours);
@@ -1282,7 +1842,7 @@ impl Interface {
     fn clear_layer(&mut self, session: &CanvasSession) {
         if self.takes_changes(session) {
             session.clear_layer();
-            self.overlays.notice("Layer cleared", false);
+            self.overlays.done(tr("Layer cleared"), false);
         }
     }
 
@@ -1293,13 +1853,13 @@ impl Interface {
         if self.model && !session.model_flat() {
             if let Some(said) = session.pick_submesh_at(x, y) {
                 self.layers.follow_picked_mesh(session);
-                self.overlays.notice(said, false);
+                self.overlays.done(said, false);
             }
             return;
         }
         let ids = session.layers_at(x, y);
         let Some(&top) = ids.first() else {
-            crate::files::say("Nothing is drawn there.");
+            crate::files::say(tr("Nothing is drawn there."));
             return;
         };
         session.select_layer(top);
@@ -1309,13 +1869,49 @@ impl Interface {
     /// The QuickMenu, while it shows: what a button does is done.
     fn quick_menu(&mut self, ctx: &egui::Context, session: &CanvasSession) {
         match self.quick_menu.show(ctx, &mut self.look, session, &mut self.keep_brushes) {
-            Some(crate::quick_menu::Ran::Action(action, at)) => self.run_quick(ctx, session, action, at),
+            Some(crate::quick_menu::Ran::Action(action, at)) => self.run_quick_by_person(ctx, session, action, at),
             // a button set to a brush gives it to the current tool
             Some(crate::quick_menu::Ran::Brush(b)) if session.select_brush(b.set, b.index) => {
                 self.keep_brushes = true;
                 self.library.library_changed();
             }
             _ => {}
+        }
+    }
+
+    /// Does `action` as a person asked for it (a QuickMenu button, a pen's button) at `at`: through
+    /// the plugins stepping in on the app's commands (one replaced comes back with the plugins'
+    /// commands if it goes ahead after all).
+    fn run_quick_by_person(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        action: QuickAction,
+        at: egui::Pos2,
+    ) {
+        let command = procraft_core::AppCommand::Quick { action, x: at.x, y: at.y };
+        if self.prefs.plugins.dispatch(command.clone()) {
+            self.run_quick(ctx, session, action, at);
+            self.prefs.plugins.command_done(command);
+        }
+    }
+
+    /// Undo as a person asked for it (a two-finger tap, a button): through the plugins stepping in
+    /// on the app's commands, as Undo's QuickMenu button.
+    fn undo_by_person(&mut self, session: &CanvasSession) {
+        let command = procraft_core::AppCommand::Quick { action: QuickAction::Undo, x: 0.0, y: 0.0 };
+        if self.prefs.plugins.dispatch(command.clone()) {
+            self.undo(session);
+            self.prefs.plugins.command_done(command);
+        }
+    }
+
+    /// Redo as a person asked for it (a three-finger tap, a button), as Undo is.
+    fn redo_by_person(&mut self, session: &CanvasSession) {
+        let command = procraft_core::AppCommand::Quick { action: QuickAction::Redo, x: 0.0, y: 0.0 };
+        if self.prefs.plugins.dispatch(command.clone()) {
+            self.redo(session);
+            self.prefs.plugins.command_done(command);
         }
     }
 
@@ -1422,7 +2018,7 @@ impl Interface {
             QuickAction::LayerVisibility => _ = current.map(|l| session.tap_visibility(l.id)),
             QuickAction::Solo => {
                 if let Some(said) = id.and_then(|id| session.hold_visibility(id)) {
-                    self.overlays.notice(said, false);
+                    self.overlays.done(said, false);
                 }
             }
             QuickAction::Copy => self.copy_layer(session),
@@ -1445,11 +2041,7 @@ impl Interface {
                 self.library.tool_changed();
             }
             QuickAction::Eyedropper => session.set_pick_next(true),
-            QuickAction::SwapColors => {
-                if self.colours.previous(session) {
-                    self.overlays.notice("Previous colour", false);
-                }
-            }
+            QuickAction::SwapColors => self.previous_colour(session),
             QuickAction::Selection => self.toggle_selection(session),
             QuickAction::Transform => self.toggle_transform(session),
             QuickAction::Colors => self.toggle(session, Popover::Colour),
@@ -1466,7 +2058,7 @@ impl Interface {
             QuickAction::QuickshapeOn => {
                 let on = self.gestures.is_on(GesturePurpose::Quickshape, "DRAW_HOLD".into());
                 self.gestures.set(GesturePurpose::Quickshape, "DRAW_HOLD".into(), !on);
-                session.set_touch_settings(self.gestures.touch_settings(self.prefs.rapid_undo_ms()));
+                session.set_touch_settings(self.prefs.touch_settings(&self.gestures));
                 crate::files::keep_gestures(&self.gestures.kept());
             }
             QuickAction::AddText => self.add_text(ctx, session),
@@ -1493,10 +2085,10 @@ impl Interface {
     /// frames each on a layer of its own, for the timeline), as Insert a file and Insert a photo
     /// do.
     fn insert_picture(&mut self, session: &Arc<CanvasSession>, photo: bool, private: bool) {
-        let title = if photo { "Insert a photo" } else { "Insert a file" };
-        let Some(path) = rfd::FileDialog::new()
+        let title = if photo { tr("Insert a photo") } else { tr("Insert a file") };
+        let Some(path) = crate::files::dialog()
             .set_title(title)
-            .add_filter("Pictures and videos", &[&PICTURES[..], &VIDEOS[..]].concat())
+            .add_filter(tr("Pictures and videos"), &[&PICTURES[..], &VIDEOS[..]].concat())
             .pick_file()
         else {
             return;
@@ -1513,14 +2105,13 @@ impl Interface {
             let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             if PICTURES.contains(&extension.as_str()) || VIDEOS.contains(&extension.as_str()) {
                 pictures.push(path.clone());
-            } else if crate::files::is_brush_file(path)
-                && let Ok(bytes) = std::fs::read(path)
-            {
+            } else if crate::files::is_brush_file(path) {
+                // read where it is, a brush at a time: a big set is never held whole
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                brushes.push((bytes, name));
+                brushes.push(crate::library::BrushFileIn { path: path.clone(), name, taken: false });
             }
         }
-        self.library.add_brushes(brushes, true);
+        self.library.add_brushes(session, brushes, true, &mut self.export_card);
         if !pictures.is_empty() {
             self.open = None;
             self.insert_files(session, pictures, false);
@@ -1530,12 +2121,37 @@ impl Interface {
     /// Brushes read from files meanwhile added to the library and told of (when asked to), the
     /// library kept. True while more are being read or wait to be added.
     fn brushes_added(&mut self, session: &CanvasSession) -> bool {
-        for (any, tell) in self.library.added(session, self.studio.open) {
-            if tell {
-                let said = if any { "Brushes added to the library." } else { "This file has no brushes in it." };
+        // what the library has to say (Combine refused)
+        if let Some(text) = self.library.notice.take() {
+            self.overlays.notice(text, true);
+        }
+        // a file picked from the library's "+"
+        if let Some((path, name, tell)) = self.library.take_picked_file() {
+            let file = crate::library::BrushFileIn { path, name, taken: false };
+            self.library.add_brushes(session, vec![file], tell, &mut self.export_card);
+        }
+        let added = self.library.added(session, self.studio.open);
+        // brushes from a file are on disk once they show in the library, not later on a thread
+        // of its own: the app stopping right after (closed, or crashing) still has them
+        if added.iter().any(|a| a.any) {
+            crate::files::keep_brushes(session);
+        }
+        for crate::library::Added { any, tell, notices } in added {
+            // what a plugin's brush engine said (what came in, or what it couldn't do, with an OK),
+            // in place of the app's own word
+            if !notices.is_empty() {
+                for (title, text) in notices {
+                    match title {
+                        Some(title) => self.plugin_alert.tell(&title, &text, None),
+                        None => self.overlays.notice(text, false),
+                    }
+                }
+            } else if tell {
+                let said =
+                    if any { tr("Brushes added to the library.") } else { tr("This file has no brushes in it.") };
                 self.overlays.notice(said, false);
             } else if !any {
-                crate::files::say("This file has no brushes in it.");
+                crate::files::say(tr("This file has no brushes in it."));
             }
         }
         self.keep_brushes |= std::mem::take(&mut self.library.changed);
@@ -1587,16 +2203,88 @@ impl Interface {
                         session.set_animation_assist(true);
                     }
                     if added > 0 {
-                        self.overlays.notice("Frames saved to timeline", false);
+                        self.overlays.done(tr("Frames saved to timeline"), false);
                     }
                     if full {
                         crate::files::no_room(session);
                     }
                 }
-                Inserted::Failed(what) => crate::files::tell("Can't insert it", what),
+                Inserted::Failed(what) => crate::files::tell(tr("Can't insert it"), tr(what)),
             }
         }
         !self.inserting.is_empty()
+    }
+
+    /// Row `id` dragged out of the layers panel: it, with what a drag of it takes along, lifted out
+    /// to be held by the pointer, held where it was taken hold of.
+    fn lift_layers(&mut self, ctx: &egui::Context, session: &CanvasSession, id: u64) {
+        if self.held.is_some() || session.model_info().is_some() {
+            return;
+        }
+        let Some(bundle) = session.lift_layers(id) else { return };
+        let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        let (thumbnail, row) = self.layers.row_look(id);
+        let grab =
+            row.map_or(egui::vec2(180.0, 34.5), |r| egui::vec2((at.x - r.left()).clamp(0.0, 360.0), r.height() / 2.0));
+        self.held = Some(crate::held_layers::Held::new(bundle, id, self.artwork_dir.clone(), thumbnail, grab));
+    }
+
+    /// The layers held, followed: held a moment over the top bar's Gallery, it goes there; let go,
+    /// they drop where the pointer is.
+    fn follow_held(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
+        let Some(held) = self.held.as_mut() else { return };
+        let at = ctx.input(|i| i.pointer.latest_pos());
+        let over_gallery = at.zip(self.gallery_button).is_some_and(|(at, b)| b.contains(at));
+        let lands = session.model_info().is_none() && !over_gallery;
+        match held.frame(ctx, over_gallery.then_some(crate::held_layers::Spring::Gallery), lands) {
+            crate::held_layers::Outcome::Holding => {}
+            crate::held_layers::Outcome::Open(_) => self.actions.push(Action::Gallery),
+            crate::held_layers::Outcome::Gone => self.held = None,
+            crate::held_layers::Outcome::Dropped(at) => {
+                if let Some(held) = self.held.take()
+                    && lands
+                {
+                    self.drop_held(session, &held, at);
+                }
+            }
+        }
+    }
+
+    /// `held` let go at window point `at`: over a row of the layers panel next to it (back among
+    /// their own rows, moved there); over another artwork's canvas above its current layer, one
+    /// ready to transform as a picture brought in is; over the canvas they came from, copied to
+    /// the top. Brought into another artwork, the import card shows the top one's name with its
+    /// check as they land.
+    fn drop_held(&mut self, session: &CanvasSession, held: &crate::held_layers::Held, at: egui::Pos2) {
+        let same = held.from.is_some() && held.from == self.artwork_dir;
+        if same && let Some(place) = self.layers.drop_at(session, Some(held.layer), at) {
+            session.drop_row(held.layer, place);
+            return;
+        }
+        let place = match self.layers.drop_at(session, None, at) {
+            Some(place) => procraft_core::LayerDrop::Row { place },
+            None if same => procraft_core::LayerDrop::Top,
+            None => procraft_core::LayerDrop::AboveCurrent,
+        };
+        if self.transform.on {
+            self.transform.end(session, true);
+            self.selection.changed(session);
+        }
+        if session.drop_layers(Arc::clone(&held.bundle), place).is_none() {
+            crate::files::no_room(session);
+            return;
+        }
+        if !same && !self.export_card.busy() {
+            // in already: the pie full with its check at once
+            let name = held.bundle.name();
+            let card = self
+                .export_card
+                .start_importing(|| 1.0, Box::new(move || Some((procraft_core::tr("Importing"), name.clone()))));
+            card.ended(true);
+        }
+        if place == procraft_core::LayerDrop::AboveCurrent && held.items == 1 {
+            self.toggle_transform(session);
+        }
     }
 
     fn toggle_transform(&mut self, session: &CanvasSession) {
@@ -1617,7 +2305,8 @@ impl Interface {
 
     /// Opens adjustment `a` on the current layer (anything else open ends first).
     fn start_adjustment(&mut self, session: &CanvasSession, a: procraft_core::Adjustment) {
-        if !self.takes_changes(session) {
+        let why = session.why_not_adjusted(a);
+        if !self.say_blocked(session, why) {
             return;
         }
         self.switch_modes(session, ModeButton::Adjustment);
@@ -1628,6 +2317,96 @@ impl Interface {
 
     /// Opens the plugin's filter `id` on the current layer, as [`Self::start_adjustment`] does. The
     /// artwork is saved first, the first time in a session.
+    /// The panel a plugin's action showed, while it is open: a touch on it told to the plugin on a
+    /// thread of its own (it may take seconds), Done closing it.
+    fn plugin_panel(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, backdrops: &mut Vec<f32>) {
+        let Some(panel) = self.prefs.plugins.panel() else {
+            self.plugin_panel_held = None;
+            // a panel a plugin draws itself, where its panels of rows float
+            let plugins = Arc::clone(&self.prefs.plugins);
+            // a panel of a plugin's page in the system's web view (a card saying it needs one where
+            // none starts)
+            let web = crate::drawn::web_card(ctx, &mut self.look, &plugins, backdrops, &mut self.web_view);
+            if self.drawn.show(ctx, &mut self.look, &plugins, backdrops) || web {
+                plugins.close_panel();
+            }
+            return;
+        };
+        // a panel of rows in its place: a web panel's view goes
+        self.web_view.hide();
+        // its brushes' sample strokes, as the library draws them
+        let brushes: Vec<((u32, u32), String)> = panel
+            .rows
+            .iter()
+            .flat_map(|row| match row {
+                procraft_core::PanelRow::Brushes { brushes, .. } => brushes.as_slice(),
+                _ => &[],
+            })
+            .map(|b| ((b.set, b.index), b.name.clone()))
+            .collect();
+        let strokes = if brushes.is_empty() {
+            crate::actions::Strokes::new()
+        } else {
+            self.library.panel_strokes(ctx, session, &brushes)
+        };
+        let asked = if panel.ring {
+            crate::actions::plugin_ring(ctx, &panel, &strokes)
+        } else {
+            let plugins = Arc::clone(&self.prefs.plugins);
+            crate::actions::plugin_panel(
+                ctx,
+                &mut self.look,
+                &plugins,
+                &panel,
+                &mut self.plugin_panel_held,
+                backdrops,
+                &strokes,
+            )
+        };
+        match asked {
+            Some(crate::actions::PanelTouch::Touch(row, value)) => {
+                let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
+                std::thread::spawn(move || {
+                    plugins.panel_touched(row, value, session);
+                    ctx.request_repaint();
+                });
+            }
+            Some(crate::actions::PanelTouch::Textures(key)) => {
+                self.textures = crate::textures::Textures::open(ctx, &self.prefs.plugins, &key);
+            }
+            Some(crate::actions::PanelTouch::Close) => self.prefs.plugins.close_panel(),
+            None => {}
+        }
+    }
+
+    /// A plugin's action `key` run on the artwork, on a thread of its own (it may take seconds): the
+    /// panel closes so what it does shows; anything it says, or its stopping, is told as a failure
+    /// is.
+    fn run_plugin_action(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, key: String) {
+        self.run_plugin_action_at(ctx, session, key, None);
+    }
+
+    /// A plugin's action `key` run as [`Self::run_plugin_action`] runs it, come from window pixel
+    /// `at` (where the pen was whose button ran it): a ring it shows opens there.
+    fn run_plugin_action_at(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        key: String,
+        at: Option<(f32, f32)>,
+    ) {
+        // (what it may paint on, it checks: not a locked layer)
+        self.open = None;
+        let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
+        std::thread::spawn(move || {
+            match at {
+                Some((x, y)) => plugins.run_action_at(key, session, x, y),
+                None => plugins.run_action(key, session),
+            };
+            ctx.request_repaint();
+        });
+    }
+
     fn start_plugin_filter(&mut self, session: &CanvasSession, id: String) {
         if !self.takes_changes(session) {
             return;
@@ -1641,11 +2420,19 @@ impl Interface {
         }
     }
 
+    /// The current filter layer's settings, in its filter's panel, as an adjustment is open.
+    fn start_filter_layer_settings(&mut self, session: &CanvasSession) {
+        self.switch_modes(session, ModeButton::Adjustment);
+        self.open = None;
+        session.set_pick_next(false);
+        session.filter_layer_settings();
+    }
+
     /// Ends the open adjustment: `commit` keeps it (and says so), otherwise the layer goes back.
     fn end_adjustment(&mut self, session: &CanvasSession, commit: bool) {
         self.adjustments.menu_at = None;
         if session.adjustment_end(commit) && commit {
-            self.overlays.notice("Adjustment applied", false);
+            self.overlays.done(tr("Adjustment applied"), false);
         }
     }
 
@@ -1662,10 +2449,9 @@ impl Interface {
         match asked {
             Asked::Apply => {
                 session.adjustment_apply();
-                self.overlays.notice("Adjustment applied", false);
+                self.overlays.done(tr("Adjustment applied"), false);
             }
             Asked::Undo => session.adjustment_undo(),
-            Asked::Preview => session.adjustment_preview(!session.adjustment_shown().preview),
             Asked::Cancel => self.end_adjustment(session, false),
             Asked::Reset => session.adjustment_reset(),
         }
@@ -1696,10 +2482,10 @@ impl Interface {
             Choice::Copy => self.copy_layer(session),
             Choice::CopyAll => self.copy_canvas(session),
             Choice::Duplicate => self.duplicate_current(session),
-            // nothing cut (a locked layer, an empty one): what is on the clipboard stays there
+            // straight back as a new layer: what is on the clipboard stays there
             Choice::CutAndPaste => {
-                if self.layer_cut(session) {
-                    self.paste_own(session, false);
+                if let Some(cut) = self.layer_cut(session) {
+                    self.paste_selection(session, cut);
                 }
             }
             Choice::Paste => self.paste(ctx, false),
@@ -1708,40 +2494,58 @@ impl Interface {
 
     /// The current layer (or what is selected of it) cut, to paste.
     fn cut_layer(&mut self, session: &CanvasSession) {
-        self.layer_cut(session);
+        if let Some(cut) = self.layer_cut(session) {
+            self.keep_copy(session, cut);
+        }
     }
 
-    /// As [`Self::cut_layer`]; whether anything was.
-    fn layer_cut(&mut self, session: &CanvasSession) -> bool {
+    /// The current layer (or what is selected of it) cut; none if nothing was.
+    fn layer_cut(&mut self, session: &CanvasSession) -> Option<procraft_core::ThumbnailImage> {
         self.open = None;
-        if !self.takes_changes(session) {
-            return false;
+        // one layer at a time: a group current or several chosen say so
+        let why = session.why_not_copied(true);
+        if !self.say_blocked(session, why) {
+            return None;
         }
-        let Some(cut) = session.cut_layer() else { return false };
-        self.clipboard = Some(cut);
-        self.system_clipboard.copied_here();
-        self.overlays.notice("Layer cut", false);
-        true
+        let cut = session.cut_layer()?;
+        self.overlays.done(tr("Layer cut"), false);
+        Some(cut)
     }
 
     /// The current layer (or what is selected of it) copied, to paste.
     fn copy_layer(&mut self, session: &CanvasSession) {
-        self.open = None;
-        if let Some(copied) = session.copy_layer() {
-            self.clipboard = Some(copied);
-            self.system_clipboard.copied_here();
-            self.overlays.notice("Layer copied", false);
+        if let Some(copied) = self.layer_copied(session) {
+            self.keep_copy(session, copied);
         }
+    }
+
+    /// The current layer (or what is selected of it) copied; none if nothing was.
+    fn layer_copied(&mut self, session: &CanvasSession) -> Option<procraft_core::ThumbnailImage> {
+        self.open = None;
+        // one layer at a time: a group current or several chosen say so
+        let why = session.why_not_copied(false);
+        if !self.say_blocked(session, why) {
+            return None;
+        }
+        let copied = session.copy_layer()?;
+        self.overlays.done(tr("Layer copied"), false);
+        Some(copied)
     }
 
     /// The whole picture (or what is selected of it) copied, to paste.
     fn copy_canvas(&mut self, session: &CanvasSession) {
         self.open = None;
         if let Some(copied) = session.copy_canvas() {
-            self.clipboard = Some(copied);
-            self.system_clipboard.copied_here();
-            self.overlays.notice("Canvas copied", false);
+            self.keep_copy(session, copied);
+            self.overlays.done(tr("Canvas copied"), false);
         }
+    }
+
+    /// What was cut or copied (`copy`), kept to paste in place of what was before: here as it is,
+    /// and on the system's clipboard as a picture for other apps.
+    fn keep_copy(&mut self, session: &CanvasSession, copy: procraft_core::ThumbnailImage) {
+        self.system_clipboard.copied_here(&copy, session.copy_profile());
+        self.clipboard = Some(copy);
     }
 
     /// Whether there is anything for Paste to take, as far as is known.
@@ -1782,7 +2586,8 @@ impl Interface {
         self.system_clipboard.busy()
     }
 
-    /// What was copied or cut here, pasted as a new layer (a private one, if `private`).
+    /// What was copied or cut here, pasted as a new layer (a private one, if `private`), ready to
+    /// move as a picture brought in is (Transform on).
     fn paste_own(&mut self, session: &CanvasSession, private: bool) {
         self.open = None;
         let Some(image) = self.clipboard.clone() else { return };
@@ -1792,17 +2597,43 @@ impl Interface {
             }
             return;
         }
+        // a move under way is kept first: the new layer is what moves next
+        if self.transform.on {
+            self.transform.end(session, true);
+            self.selection.changed(session);
+        }
+        // (pasted into the current mask by a plugin: nothing new to move)
+        let into_mask = !private && session.pastes_into_mask();
         let pasted = if private { session.paste_private(image) } else { session.paste(image) };
-        if pasted.is_none() {
+        match pasted {
+            Some(_) if !into_mask => self.toggle_transform(session),
+            Some(_) => {}
+            None => crate::files::no_room(session),
+        }
+    }
+
+    /// A copy of what is selected (`image`) put back at once as a new layer named for it (Cut &
+    /// Paste, Duplicate), placed where it was.
+    fn paste_selection(&mut self, session: &CanvasSession, image: procraft_core::ThumbnailImage) {
+        self.open = None;
+        if self.model && !session.model_flat() {
+            if !session.model_picture_begin(image, false) {
+                crate::files::no_room(session);
+            }
+            return;
+        }
+        if session.paste_from_selection(image).is_none() {
             crate::files::no_room(session);
         }
     }
 
-    /// What is selected copied and pasted as a new layer; nothing selected, the layer duplicated.
+    /// What is selected copied and pasted as a new layer (what is on the clipboard stays there);
+    /// nothing selected, the layer duplicated.
     fn duplicate_current(&mut self, session: &CanvasSession) {
         if session.has_selection() {
-            self.copy_layer(session);
-            self.paste_own(session, false);
+            if let Some(copied) = self.layer_copied(session) {
+                self.paste_selection(session, copied);
+            }
         } else if let Some(current) = session.layers().into_iter().find(|l| l.current)
             && session.duplicate_layer(current.id).is_none()
         {
@@ -1820,56 +2651,72 @@ impl Interface {
     /// As [`Self::takes_changes`], for why the current layer took nothing (`why`, if anything).
     fn say_blocked(&mut self, session: &CanvasSession, why: Option<Blocked>) -> bool {
         let Some(why) = why else { return true };
-        let Some(l) = session.layers().into_iter().find(|l| l.current) else { return true };
+        // Liquify's alert is about the layer chosen whose alpha is locked
+        let layers = session.layers();
+        let alpha_locked = (why == Blocked::AlphaLocked).then(|| session.alpha_locked_chosen()).flatten();
+        let shown = layers.iter().find(|l| Some(l.id) == alpha_locked).or_else(|| layers.iter().find(|l| l.current));
+        let Some(l) = shown.cloned() else { return true };
         let (title, message, icon, extra) = match why {
             Blocked::Locked => (
-                "Layer is locked",
-                format!("\u{201c}{}\u{201d} can't be changed while it is locked.", l.name),
+                tr("Layer is locked"),
+                trf("\u{201c}{0}\u{201d} can't be changed while it is locked.", &[("0", &l.name)]),
                 &crate::icons::PAGE_LOCKED,
-                Some("Unlock"),
+                Some(tr("Unlock")),
             ),
             Blocked::Hidden | Blocked::GroupHidden => (
-                if why == Blocked::Hidden { "Layer is hidden" } else { "Group is hidden" },
+                if why == Blocked::Hidden { tr("Layer is hidden") } else { tr("Group is hidden") },
                 hidden_message(&l.name, session.hidden_by()),
                 &crate::icons::EYE_STRUCK,
-                Some("Show"),
+                Some(tr("Show")),
             ),
             Blocked::Group => (
-                "Group is selected",
-                format!("\u{201c}{}\u{201d} is a group: choose one of its layers to paint on.", l.name),
+                tr("Group is selected"),
+                trf("\u{201c}{0}\u{201d} is a group: choose one of the layers in it.", &[("0", &l.name)]),
+                &crate::icons::FOLDER,
+                None,
+            ),
+            Blocked::Several => (
+                tr("Several layers are chosen"),
+                tr("This works on one layer at a time: choose just one.").to_owned(),
                 &crate::icons::FOLDER,
                 None,
             ),
             Blocked::EmptyGroup => (
-                "Group is empty",
-                format!("\u{201c}{}\u{201d} holds no layers to change.", l.name),
+                tr("Group is empty"),
+                trf("\u{201c}{0}\u{201d} holds no layers to change.", &[("0", &l.name)]),
                 &crate::icons::FOLDER,
                 None,
             ),
             Blocked::MeshHidden => (
-                "Mesh is hidden",
-                format!(
-                    "\u{201c}{}\u{201d} can't be painted while it is hidden.",
-                    session.meant_mesh_name().unwrap_or_default()
+                tr("Mesh is hidden"),
+                trf(
+                    "\u{201c}{0}\u{201d} can't be painted while it is hidden.",
+                    &[("0", &session.meant_mesh_name().unwrap_or_default())],
                 ),
                 &crate::icons::EYE_STRUCK,
-                Some("Show"),
+                Some(tr("Show")),
+            ),
+            Blocked::AlphaLocked => (
+                tr("Alpha Lock is on"),
+                trf("\u{201c}{0}\u{201d} can't be liquified while its alpha is locked.", &[("0", &l.name)]),
+                &crate::icons::PAGE_LOCKED,
+                Some(tr("Turn Off")),
             ),
             Blocked::MeshLocked => (
-                "Mesh is locked",
-                format!(
-                    "\u{201c}{}\u{201d} can't be painted while it is locked.",
-                    session.meant_mesh_name().unwrap_or_default()
+                tr("Mesh is locked"),
+                trf(
+                    "\u{201c}{0}\u{201d} can't be painted while it is locked.",
+                    &[("0", &session.meant_mesh_name().unwrap_or_default())],
                 ),
                 &crate::icons::PAGE_LOCKED,
-                Some("Unlock"),
+                Some(tr("Unlock")),
             ),
         };
         self.blocked = Some((why, l.id));
         self.blocked_alert.ask(Asking {
             title: title.into(),
             message,
-            action: "Open Layers".into(),
+            action: tr("Open Layers").into(),
             icon: Some(icon),
             destructive: false,
             extra: extra.map(Into::into),
@@ -1892,9 +2739,9 @@ impl Interface {
     /// Asks whether to import the plugin file at `path`: nothing in it runs, and nothing is kept
     /// until the answer comes. What can't be imported says why.
     pub fn offer_plugin_file(&mut self, path: &std::path::Path) {
-        let cant = "Can't import this plugin";
+        let cant = tr("Can't import this plugin");
         let Some(bytes) = procraft_core::read_plugin_file(path) else {
-            self.plugin_alert.tell(cant, "This file can't be read.", None);
+            self.plugin_alert.tell(cant, tr("This file can't be read."), None);
             return;
         };
         let offer = self.prefs.plugins.inspect(bytes.clone());
@@ -1906,7 +2753,7 @@ impl Interface {
         self.plugin_alert.ask(Asking {
             title: offer.name,
             message: offer.message,
-            action: "Import".to_owned(),
+            action: tr("Import").to_owned(),
             icon: None,
             destructive: false,
             extra: None,
@@ -1918,15 +2765,86 @@ impl Interface {
     /// A plugin file's screen, while it shows: answered, the file is imported, or it was only
     /// being told something.
     pub fn plugin_alert(&mut self, ctx: &egui::Context) {
+        // version 2 plugins run on threads of their own: a repaint reads what they changed
+        if !std::mem::replace(&mut self.plugins_platform, true) {
+            self.prefs.plugins.use_platform(Arc::new(crate::plugin_platform::DesktopPlatform(ctx.clone())));
+            self.prefs.plugins.set_foreground(true);
+        }
+        self.safe_mode_alert(ctx);
+        self.plugin_folder_asks();
         if let Some(said) = self.prefs.plugins.take_moved_notice() {
-            self.plugin_alert.tell("Now a plugin", &said, None);
+            self.plugin_alert.tell(tr("Now a plugin"), &said, None);
         }
         let Some(answer) = self.plugin_alert.show(ctx, &mut self.look) else { return };
         let Some(bytes) = self.plugin_file.take().filter(|_| answer == Answer::Action) else { return };
         match self.prefs.plugins.install(bytes) {
-            Some(why) => self.plugin_alert.tell("Can't import this plugin", &why, None),
+            Some(why) => self.plugin_alert.tell(tr("Can't import this plugin"), &why, None),
             None => self.prefs.keep(),
         }
+    }
+
+    /// The folders version 2 plugins asked for (`files.pick_folder`): the folder picker shown for
+    /// each, titled with the plugin's name, and what was picked (or nothing) handed back to it.
+    fn plugin_folder_asks(&mut self) {
+        for (plugin, request) in crate::plugin_platform::take_folder_asks() {
+            let name = self.prefs.plugins.plugins().into_iter().find(|p| p.id == plugin).map(|p| p.name);
+            let title = name.map_or_else(
+                || procraft_core::tr("Choose a Folder").to_owned(),
+                |n| procraft_core::trf("Choose a Folder for {0}", &[("0", &n)]),
+            );
+            let (location, label) =
+                crate::files::pick_plugin_folder(&title).map_or((None, String::new()), |(l, n)| (Some(l), n));
+            self.prefs.plugins.folder_picked(plugin, request, location, label);
+        }
+    }
+
+    /// Safe mode's question, once on this start if the app last ended in the foreground with plugins
+    /// running: Turn Them Off keeps those off (written down as their cards keep it), Keep Them On
+    /// (or a tap beside it) starts them.
+    fn safe_mode_alert(&mut self, ctx: &egui::Context) {
+        if !std::mem::replace(&mut self.safe_asked, true)
+            && let Some(offer) = self.prefs.plugins.safe_mode_offer()
+        {
+            self.safe_alert.ask(Asking {
+                title: procraft_core::tr("Start with plugins off?").to_owned(),
+                message: offer.message,
+                action: procraft_core::tr("Turn Them Off").to_owned(),
+                icon: None,
+                destructive: false,
+                extra: None,
+                first: Some(procraft_core::tr("Keep Them On").to_owned()),
+                alone: false,
+            });
+        }
+        match self.safe_alert.show(ctx, &mut self.look) {
+            Some(Answer::Action) => {
+                self.prefs.plugins.answer_safe_mode(true);
+                self.prefs.keep();
+            }
+            Some(_) => {
+                self.prefs.plugins.answer_safe_mode(false);
+            }
+            None => {}
+        }
+    }
+
+    /// The app's commands version 2 plugins ran, done as the QuickMenu's buttons and the keyboard's
+    /// shortcuts do them.
+    fn plugin_commands(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let commands = self.prefs.plugins.take_commands();
+        if commands.is_empty() {
+            return;
+        }
+        let info = session.info();
+        for command in commands {
+            match command {
+                procraft_core::AppCommand::Quick { action, x, y } => {
+                    self.run_quick(ctx, session, action, egui::pos2(x, y))
+                }
+                procraft_core::AppCommand::Key { shortcut } => self.key_shortcut(ctx, session, &info, shortcut),
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// Says what a model newly opened may not paint well with.
@@ -1937,9 +2855,9 @@ impl Interface {
         }
         let names: Vec<String> = warnings.into_iter().map(procraft_core::model_warning_name).collect();
         self.model_warning_alert.ask(Asking {
-            title: "Unsupported model features".into(),
-            message: format!("Painting on this model may not go as expected because of:\n{}", names.join("\n")),
-            action: "OK".into(),
+            title: tr("Unsupported model features").into(),
+            message: trf("Painting on this model may not go as expected because of:\n{0}", &[("0", &names.join("\n"))]),
+            action: tr("OK").into(),
             icon: None,
             destructive: false,
             extra: None,
@@ -1954,10 +2872,11 @@ impl Interface {
         let Some((why, id)) = self.blocked.take() else { return };
         match answer {
             Answer::Extra if why == Blocked::Locked => _ = session.set_layer_locked(id, false),
+            Answer::Extra if why == Blocked::AlphaLocked => _ = session.set_layer_alpha_lock(id, false),
             // its own box ticked (what else hides it stays)
             Answer::Extra if matches!(why, Blocked::Hidden | Blocked::GroupHidden) => {
                 if let Some(said) = session.show_layer(id) {
-                    self.overlays.notice(said, false);
+                    self.overlays.done(said, false);
                 }
             }
             Answer::Extra if matches!(why, Blocked::MeshHidden | Blocked::MeshLocked) => session.free_meant_meshes(),
@@ -2008,13 +2927,12 @@ impl Interface {
         if self.open == Some(Popover::Brushes) {
             self.open = None;
         }
-        let doing = match target {
-            ToolKind::Paint => "Painting",
-            ToolKind::Smudge => "Smudging",
-            ToolKind::Erase => "Erasing",
-            ToolKind::Blur => "Blurring",
+        let said = match target {
+            ToolKind::Paint => tr("Painting with the current brush"),
+            ToolKind::Smudge => tr("Smudging with the current brush"),
+            ToolKind::Erase => tr("Erasing with the current brush"),
         };
-        self.overlays.notice(format!("{doing} with the current brush"), false);
+        self.overlays.done(said.to_owned(), false);
     }
 
     /// With the interface hidden, a button in the top left (44 square, 20 in) that brings it
@@ -2040,12 +2958,67 @@ impl Interface {
             return;
         }
         self.bars_hidden = !self.bars_hidden;
+        self.auto_hid_bars = false;
         if self.bars_hidden {
             self.open = None;
         }
     }
 
+    /// Automatic Full Screen, each frame: while a stroke is laid the bars step aside if they cover
+    /// any of the canvas; once none has been laid for the delay set they come back (the shared core
+    /// decides: [`procraft_core::auto_bars_step`]).
+    fn follow_auto_bars(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        use procraft_core::{BarsStep, GesturePurpose};
+        if !self.bars_hidden {
+            self.auto_hid_bars = false;
+        }
+        let on = self.gestures.is_on(GesturePurpose::FullScreen, "AUTO".into());
+        if !on && !self.auto_hid_bars {
+            return;
+        }
+        let painting = session.laying_stroke();
+        let now = ctx.input(|i| i.time);
+        if painting {
+            self.last_laid = now;
+        }
+        let delay = f64::from(self.gestures.delay(GesturePurpose::FullScreen));
+        let shown = !self.bars_hidden;
+        let cover = painting && shown && bars_cover_canvas(ctx, session);
+        match procraft_core::auto_bars_step(on, painting, shown, self.auto_hid_bars, cover, now - self.last_laid, delay)
+        {
+            BarsStep::Hide => {
+                self.bars_hidden = true;
+                self.auto_hid_bars = true;
+            }
+            BarsStep::Show => {
+                self.bars_hidden = false;
+                self.auto_hid_bars = false;
+            }
+            BarsStep::Stay => {}
+        }
+        // let go: looked at again once the delay has gone
+        if self.auto_hid_bars && !painting {
+            let left = (delay - (now - self.last_laid)).max(0.0) + 0.001;
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+
     /// A panel's button: the panel opens (or closes), what works on the canvas ending first.
+    /// The colour and the previous one trade places (the colour button held, or the quick menu's
+    /// Previous colour): as there, the paint tool is the tool then and the panels close.
+    fn previous_colour(&mut self, session: &CanvasSession) {
+        if !self.colours.previous(session) {
+            return;
+        }
+        self.open = None;
+        if session.info().tool != ToolKind::Paint {
+            self.end_recolor(session);
+            session.set_tool(ToolKind::Paint);
+            self.library.tool_changed();
+        }
+        self.overlays.done(tr("Previous colour"), false);
+    }
+
     fn toggle(&mut self, session: &CanvasSession, popover: Popover) {
         self.feedback();
         self.switch_modes(session, ModeButton::Panel { colour: popover == Popover::Colour });
@@ -2053,7 +3026,30 @@ impl Interface {
         if popover == Popover::Colour && self.colours.floating.take().is_some() {
             self.open = None;
         }
+        // a panel's button with its window hidden shows the window again
+        let piece = match popover {
+            Popover::Layers => Some(procraft_core::LayoutPiece::Layers),
+            Popover::Brushes => Some(procraft_core::LayoutPiece::Brushes),
+            Popover::Actions => Some(procraft_core::LayoutPiece::Actions),
+            Popover::Adjustments => Some(procraft_core::LayoutPiece::Adjustments),
+            Popover::Colour => None,
+        };
+        let layout = &self.floating.layout;
+        if let Some(piece) = piece.filter(|&p| layout.may_float(p) && layout.is_open(p) && layout.is_hidden(p)) {
+            layout.set_hidden(piece, false);
+            self.keep_floating();
+            return;
+        }
+        // as do the Layers and the brush library's with theirs floating, and the others' with theirs
+        if let Some(piece) = piece.filter(|&p| self.floating.layout.shown(p).is_some()) {
+            self.floating.layout.close(piece);
+            self.keep_floating();
+            self.open = None;
+        }
         self.open = if self.open == Some(popover) { None } else { Some(popover) };
+        if self.open == Some(Popover::Brushes) {
+            self.library.opens(session);
+        }
     }
 
     /// The modes open now, as the core's [`mode_switch`] takes them.
@@ -2069,10 +3065,15 @@ impl Interface {
         }
     }
 
-    /// `button` pressed: the modes it leaves behind end first (keeping what they made), as the
-    /// core says; true if it goes on to do what it does.
+    /// `button` pressed: the modes it leaves behind end first (keeping what they made, but for
+    /// the selection its own button lets go of), as the core says; true if it goes on to do what
+    /// it does.
     fn switch_modes(&mut self, session: &CanvasSession, button: ModeButton) -> bool {
-        let ModeSwitch { end, goes_on } = mode_switch(button, self.open_modes(session));
+        let open = self.open_modes(session);
+        let ModeSwitch { end, goes_on } = mode_switch(button, open);
+        if mode_switch_deselects(button, open, self.selection.color_fill()) {
+            self.selection.clear(session);
+        }
         if end.quickshape {
             session.quickshape_done();
             self.overlays.shape = None;
@@ -2088,7 +3089,9 @@ impl Interface {
             session.set_touch_layer_opacity(None);
         }
         if end.transform {
+            // kept, it ends the selection too
             self.transform.end(session, true);
+            self.selection.changed(session);
         }
         if end.selection {
             self.selection.close(session);
@@ -2099,6 +3102,58 @@ impl Interface {
         goes_on
     }
 
+    /// The colour panel picking the background's colour, hanging from the Layers button: what is
+    /// picked goes to the background as it changes, the brush keeping its colour; its tick closes
+    /// it. Returns where it is.
+    fn background_panel(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        button: Rect,
+        backdrops: &mut Vec<f32>,
+    ) -> Rect {
+        let Some(pick) = self.background_pick.as_mut() else { return Rect::NOTHING };
+        self.colours.set_triangle(self.prefs.plugins.colour_triangle());
+        self.colours.steps = self.prefs.plugins.colour_steps();
+        self.colours.before_shown = self.prefs.plugins.colour_before();
+        let picker = self.prefs.plugins.picker_on().then(|| (Arc::clone(&self.prefs.plugins), Arc::clone(session)));
+        self.colours.set_picker(picker);
+        let brush = std::mem::replace(&mut self.colours.hsv, pick.hsv);
+        self.colours.background = true;
+        let history = self.prefs.colour_history_shown;
+        let shown = self.colours.show(
+            ctx,
+            &mut self.look,
+            session,
+            &mut self.drop,
+            button,
+            &mut self.prefs.colour_history_shown,
+            backdrops,
+        );
+        if self.prefs.colour_history_shown != history {
+            self.prefs.keep();
+        }
+        self.colours.background = false;
+        let picked = std::mem::replace(&mut self.colours.hsv, brush);
+        if let Some(rgb) = pick.follow(picked) {
+            let [r, g, b] = of_hex(rgb);
+            session.set_background_color(r, g, b, false);
+        }
+        if std::mem::take(&mut self.colours.background_done) {
+            self.open = None;
+        }
+        shown
+    }
+
+    /// The background's colour picked is kept, as one undo step (if it changed), and the panel
+    /// goes back to the brush's.
+    fn end_background_pick(&mut self, session: &CanvasSession) {
+        if let Some(rgb) = self.background_pick.take().and_then(BackgroundPick::kept) {
+            let [r, g, b] = of_hex(rgb);
+            session.set_background_color(r, g, b, true);
+        }
+    }
+
     /// The open panel, hanging from its button; a press anywhere else, or Escape, closes it.
     fn popover(
         &mut self,
@@ -2106,7 +3161,6 @@ impl Interface {
         session: &Arc<CanvasSession>,
         which: Popover,
         button: Option<Rect>,
-        tool: ToolKind,
         backdrops: &mut Vec<f32>,
     ) {
         let Some(button) = button else {
@@ -2115,39 +3169,78 @@ impl Interface {
         };
         // while one of the panel's menus is open, a press elsewhere only closes the menu
         let modal = self.modal(which);
+        // laid out in the panels' own space, hanging from where the button shows, and shown at the
+        // size a plugin gives the panels
+        let k = crate::panel::part_scale(ctx, procraft_core::InterfacePart::Panels);
+        let space = crate::panel::PanelSpace::new(ctx.content_rect(), crate::panel::bar_shown(ctx), k);
+        crate::panel::drawing_panel(ctx, Some(space));
+        // from a button of a half of the top bar Edit layout moved: under it, over it or beside it
+        let half = match which {
+            Popover::Actions | Popover::Adjustments => procraft_core::LayoutBar::TopLeft,
+            _ => procraft_core::LayoutBar::TopRight,
+        };
+        let moved = self.floating.layout.look().edit && self.bars.is_moved(half);
+        crate::panel::hang_from(ctx, moved.then(|| (Arc::clone(&self.bars), half, button.center())));
+        // the Actions panel and the Adjustments menu tear off by a grabber, while a plugin lets them float
+        let tearing = match which {
+            Popover::Actions => Some(procraft_core::LayoutPiece::Actions),
+            Popover::Adjustments => Some(procraft_core::LayoutPiece::Adjustments),
+            _ => None,
+        }
+        .filter(|&piece| self.floating.layout.may_float(piece));
+        crate::panel::tearing(ctx, tearing.is_some());
+        let (on_window, button) = (button, space.to_window.inverse().mul_rect(button));
         let shown = match which {
             Popover::Brushes => {
-                let shown = self.library.show(ctx, &mut self.look, session, tool, button, backdrops);
+                self.library.floats = self.floating.allowed(procraft_core::FloatingPanel::Brushes);
+                let shown =
+                    self.library.show(ctx, &mut self.look, session, crate::panel::Hang::Button(button), backdrops);
                 // what was done in the library is kept
                 self.keep_brushes |= std::mem::take(&mut self.library.changed);
+                // its grabber dragged out: it floats instead
+                if let Some((from, to)) = self.library.undock.take()
+                    && self.floating.undock(procraft_core::FloatingPanel::Brushes, from, to)
+                {
+                    self.open = None;
+                }
                 shown
             }
+            Popover::Layers if self.background_pick.is_some() => self.background_panel(ctx, session, button, backdrops),
             Popover::Layers => {
-                let shown = self.layers.show(ctx, &mut self.look, session, &mut self.colours, button, backdrops);
-                if let Some((text, warning)) = self.layers.notice.take() {
-                    self.overlays.notice(text, warning);
-                }
-                if let Some(copied) = self.layers.copied.take() {
-                    self.clipboard = Some(copied);
-                    self.system_clipboard.copied_here();
-                }
-                if std::mem::take(&mut self.layers.share) {
-                    self.actions.push(Action::Export(Format::ChosenLayerPngs, 100));
-                }
-                if let Some(id) = self.layers.edit_text.take() {
+                self.layers.plugin_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layer);
+                self.layers.panel_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layers);
+                self.layers.layer_kinds = self.prefs.plugins.layer_kinds();
+                self.layers.layer_filters = self.prefs.plugins.layer_filters();
+                self.layers.floats = self.floating.allowed(procraft_core::FloatingPanel::Layers);
+                let hang = crate::panel::Hang::Button(button);
+                let shown = self.layers.show(ctx, &mut self.look, session, &mut self.colours, hang, backdrops);
+                self.layers_asked(ctx, session);
+                // its grabber dragged out: it floats instead
+                if let Some((from, to)) = self.layers.undock.take()
+                    && self.floating.undock(procraft_core::FloatingPanel::Layers, from, to)
+                {
                     self.open = None;
-                    self.text.edit(session, id);
-                }
-                if std::mem::take(&mut self.layers.layer_opacity) {
-                    self.start_layer_opacity(session);
                 }
                 shown
             }
             Popover::Colour => {
+                self.colours.set_classic_menu(self.prefs.plugins.menu_choices(procraft_core::PluginMenuPlace::Classic));
+                self.colours.set_triangle(self.prefs.plugins.colour_triangle());
+                self.colours.steps = self.prefs.plugins.colour_steps();
+                self.colours.before_shown = self.prefs.plugins.colour_before();
+                let picker =
+                    self.prefs.plugins.picker_on().then(|| (Arc::clone(&self.prefs.plugins), Arc::clone(session)));
+                self.colours.set_picker(picker);
                 let shown = self.prefs.colour_history_shown;
                 let history = &mut self.prefs.colour_history_shown;
                 let rect = self.colours.show(ctx, &mut self.look, session, &mut self.drop, button, history, backdrops);
                 if self.prefs.colour_history_shown != shown {
+                    self.prefs.keep();
+                }
+                // a choice picked from a plugin's menu at Classic's corner: the controls it set, kept
+                if let Some(key) = self.colours.classic_chosen.take()
+                    && !self.prefs.plugins.choose(key).is_empty()
+                {
                     self.prefs.keep();
                 }
                 // dragged out, it floats instead
@@ -2156,167 +3249,736 @@ impl Interface {
                 }
                 rect
             }
-            Popover::Adjustments => {
-                use crate::adjustments::MenuRow;
-                let filters = self.prefs.plugins.filters();
-                let turned = self.adjustments.showing_filters && !filters.is_empty();
-                let (shown, tapped) =
-                    crate::adjustments::menu(ctx, &mut self.look, button, backdrops, &filters, turned);
-                match tapped {
-                    Some(MenuRow::Open(a)) => self.start_adjustment(session, a),
-                    Some(MenuRow::Plugins) => self.adjustments.showing_filters = true,
-                    Some(MenuRow::Back) => self.adjustments.showing_filters = false,
-                    Some(MenuRow::Filter(id)) => {
-                        self.adjustments.showing_filters = false;
-                        self.start_plugin_filter(session, id);
-                    }
-                    None => {}
-                }
-                shown
-            }
-            Popover::Actions => {
-                let assist = session.animation_settings();
-                let showing = crate::actions::Showing {
-                    can_paste: self.can_paste(),
-                    animation: assist.as_ref().is_some_and(|a| !a.pages),
-                    pages: assist.as_ref().is_some_and(|a| a.pages),
-                    time_lapse: self.time_lapse.recording(),
-                    time_lapse_recorded: self.time_lapse.recorded(),
-                    reference: self.reference.on,
-                    guide: session.guide().on,
-                    side_bar: self.side_bar_shown,
-                    model: self.model,
-                    model_flat: self.model && session.model_flat(),
-                    paint_through: self.model && session.paint_through(),
-                };
-                let (shown, act) =
-                    self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
-                match act {
-                    Some(Act::ImportPlugin) => {
-                        if let Some(path) = crate::files::pick_plugin() {
-                            self.offer_plugin_file(&path);
-                        }
-                    }
-                    Some(Act::Prefs) => {
-                        self.prefs.apply(session);
-                        session.set_touch_settings(self.gestures.touch_settings(self.prefs.rapid_undo_ms()));
-                        self.prefs.keep();
-                    }
-                    Some(Act::SideBar) => self.side_bar_shown = !self.side_bar_shown,
-                    Some(Act::TimeLapseReplay) => {
-                        self.open = None;
-                        self.time_lapse.replay();
-                    }
-                    Some(Act::TimeLapseRecording) => self.time_lapse.set_recording(!self.time_lapse.recording()),
-                    Some(Act::ExportTimeLapse) => {
-                        self.open = None;
-                        self.time_lapse.ask_length();
-                    }
-                    Some(Act::AnimatedExport(format)) => {
-                        self.open = None;
-                        self.animated_export = Some(crate::animated_export::AnimatedExport::new(format));
-                    }
-                    Some(act @ (Act::AnimationAssist | Act::PageAssist)) => {
-                        self.animation.reset(session);
-                        let pages = act == Act::PageAssist;
-                        let on = session.animation_settings().is_some_and(|a| a.pages == pages);
-                        if pages {
-                            session.set_page_assist(!on);
-                        } else {
-                            session.set_animation_assist(!on);
-                        }
-                    }
-                    Some(Act::Licences) => self.licences = true,
-                    Some(Act::Shortcuts) => {
-                        self.open = None;
-                        self.shortcut_list.open = true;
-                    }
-                    Some(Act::ModelFlat) => session.set_model_flat(!session.model_flat()),
-                    Some(Act::ModelAnimated(format)) => {
-                        self.open = None;
-                        self.animated_export = Some(crate::animated_export::AnimatedExport::model(format));
-                    }
-                    Some(Act::PaintThrough) => session.set_paint_through(!session.paint_through()),
-                    Some(Act::LightingStudio) => {
-                        self.open = None;
-                        self.lighting.begin(session);
-                    }
-                    Some(Act::AdvancedSettings) => {
-                        self.open = None;
-                        self.settings = true;
-                    }
-                    Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
-                    Some(Act::AddText) => self.add_text(ctx, session),
-                    Some(
-                        act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto),
-                    ) => {
-                        self.open = None;
-                        let photo = matches!(act, Act::InsertPhoto | Act::InsertPrivatePhoto);
-                        let private = matches!(act, Act::InsertPrivateFile | Act::InsertPrivatePhoto);
-                        self.insert_picture(session, photo, private);
-                    }
-                    Some(Act::Share(format @ (Format::Pdf | Format::LayersPdf))) => {
-                        // how well it keeps its pictures, asked first
-                        self.pdf_for = Some(format);
-                        self.pdf_alert.ask(crate::alert::pdf_quality());
-                    }
-                    Some(Act::Share(format)) => {
-                        self.actions.push(Action::Export(format, 100));
-                        self.open = None;
-                    }
-                    Some(Act::About) => crate::files::about(),
-                    Some(Act::GestureControls) => {
-                        self.open = None;
-                        self.gesture_controls.open = true;
-                    }
-                    Some(Act::Reference) => self.reference.on = !self.reference.on,
-                    Some(Act::DrawingGuide) => _ = session.set_guide_on(!session.guide().on),
-                    Some(Act::EditGuide) => {
-                        self.open = None;
-                        self.guide_editor.begin(ctx, session);
-                    }
-                    Some(Act::Crop) => {
-                        self.open = None;
-                        self.crop.begin(session);
-                    }
-                    Some(Act::CanvasInfo) => {
-                        self.open = None;
-                        self.canvas_info = Some(crate::canvas_info::CanvasInfo::new(
-                            session,
-                            self.artwork_dir.clone(),
-                            self.time_lapse.info(),
-                            self.time_lapse.settings(),
-                        ));
-                    }
-                    Some(Act::Cut) => self.cut_layer(session),
-                    Some(Act::Copy) => self.copy_layer(session),
-                    Some(Act::CopyCanvas) => self.copy_canvas(session),
-                    Some(Act::Paste) => self.paste(ctx, false),
-                    Some(Act::PastePrivate) => self.paste(ctx, true),
-                    // the panel does these itself
-                    Some(
-                        Act::Page(_)
-                        | Act::ScalingMenu
-                        | Act::TipAttachment
-                        | Act::LightInterface
-                        | Act::RightHanded
-                        | Act::BrushCursor
-                        | Act::ProjectCanvas
-                        | Act::ResetInput,
-                    )
-                    | None => {}
-                }
-                shown
-            }
+            Popover::Adjustments => self.adjustments_menu(ctx, session, button, backdrops),
+            Popover::Actions => self.actions_menu(ctx, session, button, backdrops),
         };
+        crate::panel::drawing_panel(ctx, None);
+        crate::panel::hang_from(ctx, None);
+        // its grabber dragged out past its start: it floats, following the pointer until let go
+        let torn = crate::panel::torn(ctx);
+        crate::panel::tearing(ctx, false);
+        if let (Some(piece), Some((from, to))) = (tearing, torn)
+            && to.distance(from) > 30.0
+            && self.floating.layout.open_at(piece, to.x, to.y, 12.0).is_some()
+        {
+            self.open = None;
+            self.floating.changed = true;
+            return;
+        }
         if !modal {
-            self.close_outside(ctx, shown, button);
+            self.close_outside(ctx, space.to_window.mul_rect(shown), on_window);
+        }
+    }
+
+    /// What the Layers panel asked of the app as it showed (hanging or floating): a plugin's action
+    /// run, a notice, layers lifted out, a layer copied, sharing, text edited, a layer's opacity,
+    /// the background's colour.
+    fn layers_asked(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
+        if let Some(key) = self.layers.run_action.take() {
+            self.run_plugin_action(ctx, session, key);
+        }
+        if let Some((text, warning, kind)) = self.layers.notice.take() {
+            self.overlays.notice_of(text, warning, kind);
+        }
+        if let Some(id) = self.layers.lifted.take() {
+            self.lift_layers(ctx, session, id);
+        }
+        if let Some(copied) = self.layers.copied.take() {
+            self.keep_copy(session, copied);
+        }
+        if std::mem::take(&mut self.layers.share) {
+            self.actions.push(Action::Export(Format::ChosenLayerPngs, 100));
+        }
+        if let Some(id) = self.layers.edit_text.take() {
+            self.open = None;
+            self.text.edit(session, id);
+        }
+        if std::mem::take(&mut self.layers.layer_opacity) {
+            self.start_layer_opacity(session);
+        }
+        if std::mem::take(&mut self.layers.filter_list) {
+            self.filter_list = Some(crate::filter_list::FilterList::new(self.layers.layer_filters.clone()));
+        }
+        if std::mem::take(&mut self.layers.filter_settings) {
+            self.start_filter_layer_settings(session);
+        }
+        // its background row tapped: the colour panel in its place (hanging from the Layers
+        // button, from a floating one too), on the background's
+        if std::mem::take(&mut self.layers.pick_background) {
+            let b = session.background();
+            self.background_pick = Some(BackgroundPick::new(to_hex([b.r, b.g, b.b]), self.colours.hsv[0]));
+            self.open = Some(Popover::Layers);
+        }
+    }
+
+    /// The Layers panel and the brush library, each in its window while it floats: where it was
+    /// left, at the floating windows' size, under the panels hanging from the bar. A window's strip
+    /// moves it and its corner sizes it, with the pointer until let go; its Close closes it.
+    fn floating_panels(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, backdrops: &mut Vec<f32>) {
+        use crate::floating_panels::Floating;
+        use procraft_core::{FloatingPanel, LayoutPiece};
+        self.floating.follow_pointer(ctx);
+        let order = self.floating.layout.order();
+        for &piece in &order {
+            let panel = match piece {
+                LayoutPiece::Layers => Some(FloatingPanel::Layers),
+                LayoutPiece::Brushes => Some(FloatingPanel::Brushes),
+                LayoutPiece::Actions | LayoutPiece::Adjustments => None,
+                // (the colour panel, the toolbars and an adjustment's controls float where they are drawn)
+                _ => continue,
+            };
+            let Some(window) = self.floating.layout.shown(piece) else { continue };
+            // sliding into its side or out of it (Collapse to edge): where it is on the way; gone, its
+            // tab instead (see Interface::collapse_tabs)
+            let window = match self.window_slide(ctx, piece) {
+                Some((_, true)) => continue,
+                Some((offset, false)) => {
+                    procraft_core::PieceShown { x: window.x + offset.x, y: window.y + offset.y, ..window }
+                }
+                None => window,
+            };
+            let collapses = self.floating.layout.look().collapse;
+            let edge = self.floating.layout.piece_collapse_edge(piece);
+            crate::panel::window_collapse(ctx, edge, collapses.then(|| self.any_collapsed()));
+            // folded, its tab
+            if window.folded {
+                let touch = crate::floating_panels::tab(ctx, &mut self.look, window, piece_title(piece), backdrops);
+                if touch.unfold {
+                    self.floating.fold(piece, false);
+                } else if touch.pressed
+                    && let Some(from) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    self.floating.hold(piece, false, from);
+                }
+                continue;
+            }
+            let (rect, space) = Floating::space(ctx, window);
+            crate::panel::drawing_panel(ctx, Some(space));
+            crate::panel::window_pinned(ctx, self.floating.layout.is_pinned(piece));
+            let tabs =
+                self.floating.layout.tabs_of(piece).into_iter().map(|p| (p, piece_title(p), p == piece)).collect();
+            crate::panel::window_tabs(ctx, tabs);
+            let hang = crate::panel::Hang::Floating(rect);
+            let chrome = match panel {
+                None => {
+                    // its own panel drawn as the window (see crate::panel::floating_in)
+                    let sizable = procraft_core::piece_sizes(piece).sizable;
+                    crate::panel::floating_in(ctx, Some((rect, sizable)));
+                    if piece == LayoutPiece::Actions {
+                        self.actions_menu(ctx, session, rect, backdrops);
+                    } else {
+                        self.adjustments_menu(ctx, session, rect, backdrops);
+                    }
+                    let chrome = crate::panel::float_chrome(ctx);
+                    // one that isn't sized: as tall as its rows want, under its strip
+                    if let Some(wants) = crate::panel::float_wants(ctx)
+                        && !sizable
+                    {
+                        let height = wants - crate::panel::ARROW_HEIGHT + crate::panel::FLOATING_TOP;
+                        self.floating.layout.set_size(piece, window.width, height);
+                    }
+                    crate::panel::floating_in(ctx, None);
+                    chrome
+                }
+                Some(FloatingPanel::Layers) => {
+                    self.layers.plugin_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layer);
+                    self.layers.panel_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layers);
+                    self.layers.layer_kinds = self.prefs.plugins.layer_kinds();
+                    self.layers.layer_filters = self.prefs.plugins.layer_filters();
+                    self.layers.show(ctx, &mut self.look, session, &mut self.colours, hang, backdrops);
+                    self.layers_asked(ctx, session);
+                    std::mem::take(&mut self.layers.chrome)
+                }
+                Some(FloatingPanel::Brushes) => {
+                    self.library.show(ctx, &mut self.look, session, hang, backdrops);
+                    self.keep_brushes |= std::mem::take(&mut self.library.changed);
+                    std::mem::take(&mut self.library.chrome)
+                }
+            };
+            crate::panel::drawing_panel(ctx, None);
+            crate::panel::window_tabs(ctx, Vec::new());
+            crate::panel::window_collapse(ctx, None, None);
+            self.window_chrome(ctx, piece, chrome);
+        }
+        // the Tool Belt, while a plugin says so
+        self.tool_belt(ctx);
+        // the collapse buttons of the bars against a side, and the tabs of all that went in
+        self.collapse_tabs(ctx);
+        // the windows over one another as the layout orders them
+        for &piece in &order {
+            let id = match piece {
+                LayoutPiece::Layers => egui::Id::unique("floating layers"),
+                LayoutPiece::Brushes => egui::Id::unique("floating brush library"),
+                LayoutPiece::Actions => egui::Id::unique("actions panel"),
+                LayoutPiece::Adjustments => egui::Id::unique("adjustments menu"),
+                _ => continue,
+            };
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        }
+        // the toolbars and an adjustment's controls: their strips, or their grabbers where they always are
+        for piece in [LayoutPiece::Transform, LayoutPiece::Selection, LayoutPiece::Adjusting, LayoutPiece::Liquify] {
+            self.bottom_chrome(ctx, piece);
+        }
+        if std::mem::take(&mut self.floating.changed) {
+            self.keep_floating();
+        }
+    }
+
+    /// The Adjustments menu, hanging from `button` or floating (see [`crate::panel::floating_in`]):
+    /// where it shows.
+    fn adjustments_menu(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        button: Rect,
+        backdrops: &mut Vec<f32>,
+    ) -> Rect {
+        use crate::adjustments::MenuRow;
+        let filters = self.prefs.plugins.filters();
+        let actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Adjustments);
+        let turned = self.adjustments.showing_filters && (!filters.is_empty() || !actions.is_empty());
+        let (shown, tapped) =
+            crate::adjustments::menu(ctx, &mut self.look, button, backdrops, &filters, &actions, turned);
+        match tapped {
+            Some(MenuRow::Open(a)) => self.start_adjustment(session, a),
+            Some(MenuRow::Plugins) => self.adjustments.showing_filters = true,
+            Some(MenuRow::Back) => self.adjustments.showing_filters = false,
+            Some(MenuRow::Filter(id)) => {
+                self.adjustments.showing_filters = false;
+                self.start_plugin_filter(session, id);
+            }
+            Some(MenuRow::Action(key)) => {
+                self.adjustments.showing_filters = false;
+                self.run_plugin_action(ctx, session, key);
+            }
+            None => {}
+        }
+        shown
+    }
+
+    /// The Actions panel, hanging from `button` or floating (see [`crate::panel::floating_in`]):
+    /// where it shows.
+    fn actions_menu(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        button: Rect,
+        backdrops: &mut Vec<f32>,
+    ) -> Rect {
+        let assist = session.animation_settings();
+        let showing = crate::actions::Showing {
+            can_paste: self.can_paste(),
+            animation: assist.as_ref().is_some_and(|a| !a.pages),
+            pages: assist.as_ref().is_some_and(|a| a.pages),
+            time_lapse: self.time_lapse.recording(),
+            time_lapse_recorded: self.time_lapse.recorded(),
+            reference: self.reference.on,
+            guide: session.guide().on,
+            side_bar: self.side_bar_shown,
+            model: self.model,
+            model_flat: self.model && session.model_flat(),
+            paint_through: self.model && session.paint_through(),
+            svg: session.exports_svg(),
+            plugin_exports: session.plugin_exports().into_iter().map(|e| e.label).collect(),
+            plugin_controls: self.prefs.plugins.controls_in(procraft_core::PluginPlace::Canvas),
+            plugin_actions: self.prefs.plugins.actions_in(procraft_core::PluginPlace::Canvas),
+            edit_layout: self.floating.layout.look().edit,
+        };
+        let (shown, act) = self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
+        match act {
+            Some(Act::ImportPlugin) => {
+                if let Some(path) = crate::files::pick_plugin() {
+                    self.offer_plugin_file(&path);
+                }
+            }
+            Some(Act::PluginAction) => {
+                if let Some(key) = self.actions_panel.take_plugin_action() {
+                    self.run_plugin_action(ctx, session, key);
+                }
+            }
+            Some(Act::Prefs) => {
+                self.prefs.apply(session);
+                session.set_touch_settings(self.prefs.touch_settings(&self.gestures));
+                self.prefs.keep();
+            }
+            Some(Act::SideBar) => self.side_bar_shown = !self.side_bar_shown,
+            Some(Act::EditLayout) => {
+                self.open = None;
+                self.editing_layout = true;
+                self.bars.set_editing(true);
+            }
+            Some(Act::TimeLapseReplay) => {
+                self.open = None;
+                self.time_lapse.replay();
+            }
+            Some(Act::TimeLapseRecording) => self.time_lapse.set_recording(!self.time_lapse.recording()),
+            Some(Act::ExportTimeLapse) => {
+                self.open = None;
+                self.time_lapse.ask_length();
+            }
+            Some(Act::AnimatedExport(format)) => {
+                self.open = None;
+                self.animated_export = Some(crate::animated_export::AnimatedExport::new(format));
+            }
+            Some(act @ (Act::AnimationAssist | Act::PageAssist)) => {
+                self.animation.reset(session);
+                let pages = act == Act::PageAssist;
+                let on = session.animation_settings().is_some_and(|a| a.pages == pages);
+                if pages {
+                    session.set_page_assist(!on);
+                } else {
+                    session.set_animation_assist(!on);
+                }
+            }
+            Some(Act::Licences) => self.licences = true,
+            Some(Act::Shortcuts) => {
+                self.open = None;
+                self.shortcut_list.open = true;
+            }
+            Some(Act::ModelFlat) => session.set_model_flat(!session.model_flat()),
+            Some(Act::ModelAnimated(format)) => {
+                self.open = None;
+                self.animated_export = Some(crate::animated_export::AnimatedExport::model(format));
+            }
+            Some(Act::PaintThrough) => session.set_paint_through(!session.paint_through()),
+            Some(Act::LightingStudio) => {
+                self.open = None;
+                self.lighting.begin(session);
+            }
+            Some(Act::AdvancedSettings) => {
+                self.open = None;
+                self.settings = true;
+            }
+            Some(Act::ShareLog) => {
+                self.open = None;
+                crate::files::share_log();
+            }
+            Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
+            Some(Act::AddText) => self.add_text(ctx, session),
+            Some(act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto)) => {
+                self.open = None;
+                let photo = matches!(act, Act::InsertPhoto | Act::InsertPrivatePhoto);
+                let private = matches!(act, Act::InsertPrivateFile | Act::InsertPrivatePhoto);
+                self.insert_picture(session, photo, private);
+            }
+            Some(Act::Share(format @ (Format::Pdf | Format::LayersPdf))) => {
+                // how well it keeps its pictures, asked first
+                self.pdf_for = Some(format);
+                self.pdf_alert.ask(crate::alert::pdf_quality());
+            }
+            Some(Act::Share(format)) => {
+                self.actions.push(Action::Export(format, 100));
+                self.open = None;
+            }
+            // (the panel does these itself: a setting changed, or an action, says so)
+            Some(Act::PluginPlaced(_)) => {}
+            Some(Act::PluginExport(i)) => {
+                self.actions.push(Action::PluginExport(i));
+                self.open = None;
+            }
+            Some(Act::About) => crate::files::about(),
+            Some(Act::GestureControls) => {
+                self.open = None;
+                self.gesture_controls.open = true;
+            }
+            Some(Act::Reference) => self.reference.on = !self.reference.on,
+            Some(Act::DrawingGuide) => _ = session.set_guide_on(!session.guide().on),
+            Some(Act::EditGuide) => {
+                self.open = None;
+                self.guide_editor.begin(session);
+            }
+            Some(Act::Crop) => {
+                self.open = None;
+                self.crop.begin(session);
+            }
+            Some(Act::CanvasInfo) => {
+                self.open = None;
+                self.canvas_info = Some(crate::canvas_info::CanvasInfo::new(
+                    session,
+                    self.artwork_dir.clone(),
+                    self.time_lapse.info(),
+                    self.time_lapse.settings(),
+                ));
+            }
+            Some(Act::Cut) => self.cut_layer(session),
+            Some(Act::Copy) => self.copy_layer(session),
+            Some(Act::CopyCanvas) => self.copy_canvas(session),
+            Some(Act::Paste) => self.paste(ctx, false),
+            Some(Act::PastePrivate) => self.paste(ctx, true),
+            // the panel does these itself
+            Some(
+                Act::Page(_)
+                | Act::ScalingMenu
+                | Act::TipAttachment
+                | Act::LightInterface
+                | Act::RightHanded
+                | Act::BrushCursor
+                | Act::ProjectCanvas
+                | Act::ResetInput,
+            )
+            | None => {}
+        }
+        shown
+    }
+
+    /// What was done to `piece`'s window strips this frame: closed, folded, moved or sized from the
+    /// press, or what its menu chose.
+    fn window_chrome(
+        &mut self,
+        ctx: &egui::Context,
+        piece: procraft_core::LayoutPiece,
+        chrome: crate::panel::FloatingChrome,
+    ) {
+        use crate::panel::WindowAct;
+        let layout = &self.floating.layout;
+        if chrome.closed {
+            layout.close(piece);
+            self.floating.changed = true;
+        } else if chrome.folded {
+            self.floating.fold(piece, true);
+        } else if chrome.collapse {
+            if layout.set_piece_collapsed(piece, true) {
+                self.floating.changed = true;
+            }
+        } else if let Some(tab) = chrome.pick {
+            layout.set_active_tab(tab);
+            self.floating.changed = true;
+        } else if let Some((tab, at)) = chrome.tear {
+            // torn out of its window, it follows the pointer until let go (one at a time: nothing
+            // else is torn out as the drag goes on)
+            if layout.holding().is_none() {
+                layout.tear_tab(tab, at.x, at.y, 12.0);
+                self.floating.changed = true;
+            }
+        } else if let Some(act) = chrome.act {
+            match act {
+                WindowAct::Fold => layout.set_folded(piece, true),
+                WindowAct::Hide => layout.set_hidden(piece, true),
+                WindowAct::Pin => layout.set_pinned(piece, !layout.is_pinned(piece)),
+                WindowAct::Reset => {
+                    layout.reset_place(piece);
+                }
+                WindowAct::CollapseAll => {
+                    let any = self.any_collapsed();
+                    self.collapse_all(!any);
+                }
+            }
+            self.floating.changed = true;
+        } else if (chrome.moving || chrome.sizing)
+            && let Some(from) = ctx.input(|i| i.pointer.press_origin())
+        {
+            self.floating.hold(piece, chrome.sizing, from);
+        }
+    }
+
+    /// Whether Edit Layout is moving the bars (the canvas takes no press meanwhile).
+    pub fn editing_layout(&self) -> bool {
+        self.editing_layout
+    }
+
+    /// How far each bar is into its side this frame (Collapse to edge), kept for the next: for each,
+    /// while it can go in, how far it is moved on its way and whether it is gone (all the way in).
+    fn bar_slides(&mut self, ctx: &egui::Context) -> [Option<(egui::Vec2, bool)>; 4] {
+        use procraft_core::LayoutBar;
+        let bars = [LayoutBar::TopLeft, LayoutBar::TopRight, LayoutBar::SideBar, LayoutBar::Belt];
+        let mut slides = [None; 4];
+        for (i, bar) in bars.into_iter().enumerate() {
+            let collapsed = self.bars.collapsed(bar).is_some();
+            let slid = crate::collapse::slid(ctx, egui::Id::unique("bar slide").with(bar), collapsed);
+            if let Some(s) = self.bar_slides.get_mut(i) {
+                *s = slid;
+            }
+            if let Some(place) = self.bars.collapse_place(bar)
+                && let Some(slot) = slides.get_mut(i)
+            {
+                *slot = Some((crate::collapse::offset(&place, slid), collapsed && slid >= 1.0));
+            }
+        }
+        slides
+    }
+
+    /// How far `piece`'s window is into its side this frame (Collapse to edge): how far it is moved
+    /// on its way and whether it is gone; none while it can't go in.
+    fn window_slide(&self, ctx: &egui::Context, piece: procraft_core::LayoutPiece) -> Option<(egui::Vec2, bool)> {
+        let layout = &self.floating.layout;
+        let collapsed = layout.piece_collapsed(piece).is_some();
+        let slid = crate::collapse::slid(ctx, egui::Id::unique("window slide").with(piece), collapsed);
+        let place = layout.piece_collapse_place(piece)?;
+        Some((crate::collapse::offset(&place, slid), collapsed && slid >= 1.0))
+    }
+
+    /// Whether any bar or window is collapsed into its side.
+    fn any_collapsed(&self) -> bool {
+        self.bars.any_collapsed() || self.floating.layout.any_collapsed()
+    }
+
+    /// Collapse All (`collapsed`) or Open All: every bar and window against a side, kept.
+    fn collapse_all(&mut self, collapsed: bool) {
+        if self.bars.set_all_collapsed(collapsed) {
+            self.prefs.bar_layout = Some(self.bars.kept());
+            self.prefs.keep();
+        }
+        if self.floating.layout.set_all_collapsed(collapsed) {
+            self.keep_floating();
+        }
+    }
+
+    /// Collapse to edge's buttons and tabs: a button by each bar against a side (none while Edit
+    /// Layout moves them), and the tab of each bar and window collapsed into a side; a tap on a tab, or
+    /// a drag out of the side, brings it back.
+    fn collapse_tabs(&mut self, ctx: &egui::Context) {
+        use procraft_core::{LayoutBar, LayoutPiece};
+        if !self.floating.layout.look().collapse {
+            return;
+        }
+        let belt = self.floating.layout.belt_shown().is_some();
+        let mut bars_changed = false;
+        for (i, bar) in
+            [LayoutBar::TopLeft, LayoutBar::TopRight, LayoutBar::SideBar, LayoutBar::Belt].into_iter().enumerate()
+        {
+            if (bar == LayoutBar::Belt && !belt) || (bar == LayoutBar::SideBar && !self.side_bar_shown) {
+                continue;
+            }
+            let slid = self.bar_slides.get(i).copied().unwrap_or(0.0);
+            let id = egui::Id::unique("bar collapse").with(bar);
+            match self.bars.collapsed(bar) {
+                Some(c) => {
+                    let touch = crate::collapse::tab(ctx, id, &c, slid);
+                    if touch.tapped {
+                        bars_changed |= self.bars.set_collapsed(bar, false);
+                    } else if let Some(d) = touch.pulled {
+                        bars_changed |= self.bars.pull_tab(bar, d.x, d.y);
+                    }
+                }
+                None if !self.editing_layout && slid <= 0.0 => {
+                    let (Some(at), Some(place)) = (self.bars.collapse_button(bar), self.bars.collapse_place(bar))
+                    else {
+                        continue;
+                    };
+                    if crate::collapse::button(ctx, id, crate::collapse::rect(at), place.edge) {
+                        bars_changed |= self.bars.set_collapsed(bar, true);
+                    }
+                }
+                None => {}
+            }
+        }
+        if bars_changed {
+            self.prefs.bar_layout = Some(self.bars.kept());
+            self.prefs.keep();
+        }
+        let layout = Arc::clone(&self.floating.layout);
+        let mut windows_changed = false;
+        for piece in [LayoutPiece::Layers, LayoutPiece::Brushes, LayoutPiece::Actions, LayoutPiece::Adjustments] {
+            let Some(c) = layout.piece_collapsed(piece) else { continue };
+            let slid = crate::collapse::slid(ctx, egui::Id::unique("window slide").with(piece), true);
+            let touch = crate::collapse::tab(ctx, egui::Id::unique("window collapse").with(piece), &c, slid);
+            if touch.tapped {
+                windows_changed |= layout.set_piece_collapsed(piece, false);
+            } else if let Some(d) = touch.pulled {
+                windows_changed |= layout.pull_piece_tab(piece, d.x, d.y);
+            }
+        }
+        if windows_changed {
+            self.keep_floating();
+        }
+    }
+
+    /// Where `piece` (a toolbar or an adjustment's controls) shows while it floats, for it to be drawn
+    /// there: its top-left under its strip (the window's points). The layout is told how big it is.
+    fn bottom_at(&self, ctx: &egui::Context, piece: procraft_core::LayoutPiece) -> Option<egui::Pos2> {
+        let shown = self.floating.layout.shown(piece)?;
+        if let Some(home) = crate::panel::bottom_home(ctx, piece) {
+            let k = shown.scale;
+            self.floating.layout.set_size(piece, home.width() / k, (home.height() + crate::panel::FLOATING_TOP) / k);
+        }
+        (!shown.folded).then(|| egui::pos2(shown.x, shown.y + crate::panel::FLOATING_TOP))
+    }
+
+    /// `piece`'s strip over it while it floats (its grabber, menu, fold and Close), or, where it
+    /// always is, its grabber over it while a plugin lets it float; folded, its tab. Only while it
+    /// was drawn this frame.
+    fn bottom_chrome(&mut self, ctx: &egui::Context, piece: procraft_core::LayoutPiece) {
+        let Some(home) = crate::panel::bottom_home(ctx, piece) else { return };
+        let layout = Arc::clone(&self.floating.layout);
+        match layout.shown(piece) {
+            Some(shown) if shown.folded => {
+                let mut backdrops = Vec::new();
+                let touch = crate::floating_panels::tab(ctx, &mut self.look, shown, piece_title(piece), &mut backdrops);
+                if touch.unfold {
+                    self.floating.fold(piece, false);
+                } else if touch.pressed
+                    && let Some(from) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    self.floating.hold(piece, false, from);
+                }
+            }
+            Some(shown) => {
+                let strip = egui::Rect::from_min_size(
+                    egui::pos2(shown.x, shown.y),
+                    egui::vec2(home.width(), crate::panel::FLOATING_TOP + 20.0),
+                );
+                crate::panel::window_pinned(ctx, layout.is_pinned(piece));
+                let mut chrome = crate::panel::FloatingChrome::default();
+                egui::Area::new(egui::Id::unique("bottom strip").with(piece))
+                    .fixed_pos(strip.min)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        crate::screen::claim(ui, strip);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(strip.min, egui::vec2(strip.width(), crate::panel::FLOATING_TOP)),
+                            egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 },
+                            crate::look::argb(crate::look::pc::BAR),
+                        );
+                        chrome = crate::panel::strip_chrome(ui, strip);
+                    });
+                self.window_chrome(ctx, piece, chrome);
+            }
+            None if layout.may_float(piece) => {
+                // its grabber over where it always is
+                let handle = egui::Rect::from_center_size(
+                    egui::pos2(home.center().x, home.top() - 15.0),
+                    egui::vec2(100.0, 30.0),
+                );
+                egui::Area::new(egui::Id::unique("bottom grabber").with(piece))
+                    .fixed_pos(handle.min)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        let pill = egui::Rect::from_center_size(
+                            egui::pos2(handle.center().x, handle.top() + 6.0),
+                            egui::vec2(40.0, 4.0),
+                        );
+                        ui.painter().rect_filled(pill, 2, crate::look::argb(crate::panel::grabber_ink()));
+                        crate::screen::claim(ui, handle);
+                        let held = ui.interact(handle, ui.scope_id().with("tear"), egui::Sense::drag());
+                        if held.dragged()
+                            && let (Some(p), Some(from)) =
+                                (held.interact_pointer_pos(), ctx.input(|i| i.pointer.press_origin()))
+                            && p.distance(from) > 30.0
+                            && layout.holding() != Some(piece)
+                        {
+                            layout.open_at(piece, p.x, p.y, crate::panel::FLOATING_TOP / 2.0);
+                        }
+                    });
+            }
+            None => {}
+        }
+    }
+
+    /// The Tool Belt: a chip for each panel parked on it, at the floating windows' size; a click puts
+    /// one back where it was, and one dragged off floats under the pointer until let go.
+    fn tool_belt(&mut self, ctx: &egui::Context) {
+        let layout = Arc::clone(&self.floating.layout);
+        let Some(belt) = layout.belt_shown() else { return };
+        let k = belt.scale;
+        // where it shows: moved in Edit Layout (a bar), upright against a side; told to the layout
+        let (length, thickness) = (belt.width * k, belt.height * k);
+        let own = procraft_core::BarPlace { x: belt.x, y: belt.y, vertical: false };
+        self.bars.set_bar(procraft_core::LayoutBar::Belt, own, length, thickness);
+        let place = self.bars.shown(procraft_core::LayoutBar::Belt).unwrap_or(own);
+        // sliding into its side or out (Collapse to edge); gone, its tab instead
+        let slide = self.bar_slides.get(3).copied().unwrap_or(0.0);
+        let into = self.bars.collapse_place(procraft_core::LayoutBar::Belt);
+        let gone = slide >= 1.0 && self.bars.collapsed(procraft_core::LayoutBar::Belt).is_some();
+        let off = into.map_or(egui::Vec2::ZERO, |c| crate::collapse::offset(&c, slide));
+        let place = procraft_core::BarPlace { x: place.x + off.x, y: place.y + off.y, ..place };
+        let upright = place.vertical;
+        let size = if upright { egui::vec2(thickness, length) } else { egui::vec2(length, thickness) };
+        let rect = egui::Rect::from_min_size(egui::pos2(place.x, place.y), size);
+        layout.set_belt_place(Some(procraft_core::LayoutRect {
+            x: rect.left() - off.x,
+            y: rect.top() - off.y,
+            width: rect.width(),
+            height: rect.height(),
+        }));
+        if gone {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("tool belt")).fixed_pos(rect.min).order(egui::Order::Middle).show(ctx, |ui| {
+            // round, but square on its sides against the window's edges
+            let sides = self.bars.touching(procraft_core::LayoutBar::Belt).unwrap_or_default();
+            let corners = crate::chrome::bar_corners(ctx, egui::Id::unique("tool belt corners"), sides, 18.0 * k);
+            ui.painter().rect_filled(
+                rect,
+                crate::chrome::corner_radius(corners),
+                crate::look::argb(crate::panel::POPOVER_FROST),
+            );
+            crate::screen::claim(ui, rect);
+            let ink = crate::look::argb(crate::panel::PANEL_TITLE);
+            // a word along the belt, turned to read up it while it stands upright
+            let word = |at: egui::Pos2, word: &str, ink: egui::Color32| {
+                let galley = crate::look::layout_no_wrap(
+                    ui.painter(),
+                    word.to_owned(),
+                    egui::FontId::proportional(13.0 * k),
+                    ink,
+                );
+                let half = galley.size() / 2.0;
+                if upright {
+                    crate::look::draw_layout_rotated(
+                        ui.painter(),
+                        at + egui::vec2(-half.y, half.x),
+                        galley,
+                        ink,
+                        -std::f32::consts::FRAC_PI_2,
+                    );
+                } else {
+                    crate::look::draw_layout(ui.painter(), at - half, galley, ink);
+                }
+            };
+            if belt.pieces.is_empty() {
+                word(rect.center(), tr("Tool Belt"), ink.gamma_multiply(0.5));
+            }
+            for (i, &piece) in belt.pieces.iter().enumerate() {
+                let along = 120.0 * k * i as f32;
+                let chip = if upright {
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), rect.top() + along),
+                        egui::vec2(rect.width(), 120.0 * k),
+                    )
+                } else {
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + along, rect.top()),
+                        egui::vec2(120.0 * k, rect.height()),
+                    )
+                };
+                word(chip.center(), piece_title(piece), ink);
+                let touched = ui.interact(chip, ui.scope_id().with(("belt chip", i)), egui::Sense::click_and_drag());
+                if touched.clicked() {
+                    layout.unpark(piece);
+                    self.floating.changed = true;
+                } else if touched.dragged()
+                    && let (Some(p), Some(from)) =
+                        (touched.interact_pointer_pos(), ctx.input(|i| i.pointer.press_origin()))
+                    && p.distance(from) > 26.0
+                    && layout.holding() != Some(piece)
+                {
+                    layout.unpark_at(piece, p.x, p.y, 12.0);
+                    self.floating.changed = true;
+                }
+            }
+        });
+    }
+
+    /// The named layouts kept with the preferences, as they are now.
+    fn keep_named(&mut self) {
+        self.prefs.named_layouts = Some(self.named_layouts.kept());
+        self.prefs.keep();
+    }
+
+    /// The floating panels' windows kept with the preferences, as they are now.
+    fn keep_floating(&mut self) {
+        self.floating.changed = false;
+        let kept = self.floating.layout.kept();
+        if self.prefs.panel_layout.as_deref() != Some(kept.as_str()) {
+            self.prefs.panel_layout = Some(kept);
+            self.prefs.keep();
         }
     }
 
     /// One of the menus of popover `which` is open.
     fn modal(&self, which: Popover) -> bool {
         match which {
+            Popover::Layers if self.background_pick.is_some() => self.colours.modal(),
             Popover::Layers => self.layers.modal(),
             Popover::Brushes => self.library.modal(),
             Popover::Colour => self.colours.modal(),
@@ -2341,7 +4003,10 @@ impl Interface {
     /// A hex keypad, or text being edited, takes the keys (a text field's are egui's own).
     fn keys_taken(&self) -> bool {
         self.text.editing()
-            || ((self.open == Some(Popover::Colour) || self.colours.floating.is_some()) && self.colours.takes_keys())
+            || ((self.open == Some(Popover::Colour)
+                || self.colours.floating.is_some()
+                || self.background_pick.is_some())
+                && self.colours.takes_keys())
             || self.animation.takes_keys()
     }
 
@@ -2358,70 +4023,134 @@ impl Interface {
             || self.settings)
     }
 
-    /// A hardware keyboard's shortcuts: the core's (keys.rs), and the desktop's files: Ctrl (⌘)
-    /// with N, O, S (and Shift).
-    fn shortcuts(&mut self, ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo) {
+    /// A hardware keyboard's shortcuts: the core's (keys.rs), and the desktop's own: Ctrl (⌘) with
+    /// N, O, S (and Shift) for its files, with +, - and 0 for its view. A plugin rebinding keys takes
+    /// each press as it says first; a plugin's panel asking for a key press takes the next.
+    fn shortcuts(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, info: &CanvasInfo) {
         // a text field, or the hex keypad, takes the keys; text being edited takes them all
         if ctx.egui_wants_keyboard_input() || self.keys_taken() {
             return;
         }
-        let pressed = |modifiers: Modifiers, key: Key| {
-            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(modifiers, key)))
-        };
-        let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        // with Shift first: the shortcut without it would take it too
-        if pressed(command_shift, Key::S) {
-            self.actions.push(Action::SaveAs);
-        } else if pressed(Modifiers::COMMAND, Key::S) {
-            self.actions.push(Action::Save);
-        }
-        if pressed(Modifiers::COMMAND, Key::N) {
-            self.actions.push(Action::New);
-        }
-        if pressed(Modifiers::COMMAND, Key::O) {
-            self.actions.push(Action::Open);
-        }
-        let keys: Vec<(Key, Modifiers)> = ctx.input(|i| {
+        let keys: Vec<(Key, Modifiers, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                    egui::Event::Key { key, pressed: true, modifiers, repeat, .. } => Some((*key, *modifiers, *repeat)),
                     _ => None,
                 })
                 .collect()
         });
-        for (key, modifiers) in keys {
-            // R tapped turns the canvas a step, held it turns it by dragging: the window's input
-            // sees to it (input.rs)
-            if key == Key::R && !modifiers.command && !modifiers.alt {
-                ctx.input_mut(|i| i.consume_key(modifiers, key));
-                continue;
-            }
-            // Ctrl (⌘) with + or = zooms in about the window's middle, with - out, with 0 fits the
-            // canvas (the desktop's own, as the R key's turn)
-            if modifiers.command && matches!(key, Key::Plus | Key::Equals | Key::Minus | Key::Num0) {
-                let middle = ctx.content_rect().center() * ctx.pixels_per_point();
-                match key {
-                    Key::Num0 => session.settle_to_fit(),
-                    Key::Minus => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / KEY_ZOOM, 0.0),
-                    _ => session.view_gesture(middle.x, middle.y, 0.0, 0.0, KEY_ZOOM, 0.0),
+        let mut asking = self.prefs.plugins.panel().is_some_and(|panel| panel.key_press);
+        for (key, modifiers, repeat) in keys {
+            let Some(name) = key_name(key) else { continue };
+            let press =
+                KeyCombo { key: name.into(), command: modifiers.command, shift: modifiers.shift, alt: modifiers.alt };
+            if asking {
+                if !repeat {
+                    // the one press it asked for, told on a thread of its own (it may take a while)
+                    asking = false;
+                    match key {
+                        Key::Escape => _ = escape(ctx),
+                        Key::Space => self.space_to_panel = true,
+                        _ => {}
+                    }
+                    let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
+                    std::thread::spawn(move || {
+                        plugins.panel_key(press, session);
+                        ctx.request_repaint();
+                    });
                 }
                 ctx.input_mut(|i| i.consume_key(modifiers, key));
                 continue;
             }
-            let Some(name) = key_name(key) else { continue };
-            let transforming = self.transform.on;
-            let Some(shortcut) = procraft_core::key_shortcut(
-                name.into(),
-                modifiers.command,
-                modifiers.shift,
-                modifiers.alt,
-                transforming,
-            ) else {
+            // R tapped turns the canvas a step, held it turns it by dragging, and Space tapped opens
+            // the QuickMenu, held it moves the canvas: the window's input sees to them (input.rs),
+            // as to Escape and F11 elsewhere
+            if key == Key::R && !modifiers.command && !modifiers.alt {
+                ctx.input_mut(|i| i.consume_key(modifiers, key));
                 continue;
+            }
+            if matches!(key, Key::Space | Key::Escape | Key::F11) {
+                continue;
+            }
+            let did = match self.prefs.plugins.key_press(press) {
+                Some(press) => self.press(ctx, session, info, &press),
+                // a key a plugin took away does nothing
+                None => true,
             };
-            ctx.input_mut(|i| i.consume_key(modifiers, key));
+            if did {
+                ctx.input_mut(|i| i.consume_key(modifiers, key));
+            }
+        }
+    }
+
+    /// Does what `press` does (as a plugin rebinding keys took it): the desktop's own, else the
+    /// core's shortcut on it. True if it did something.
+    fn press(&mut self, ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo, press: &KeyCombo) -> bool {
+        if press.command {
+            // Ctrl (⌘) with + or = zooms in about the window's middle, with - out, with 0 fits the
+            // canvas (the desktop's own, as the R key's turn)
+            let middle = ctx.content_rect().center() * ctx.pixels_per_point();
+            match press.key.as_str() {
+                "s" => self.actions.push(if press.shift { Action::SaveAs } else { Action::Save }),
+                "n" => self.actions.push(Action::New),
+                "o" => self.actions.push(Action::Open),
+                "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, procraft_core::KEY_ZOOM, 0.0),
+                "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / procraft_core::KEY_ZOOM, 0.0),
+                "0" => session.settle_to_fit(),
+                _ => {
+                    return self.canvas_press(ctx, session, info, press);
+                }
+            }
+            return true;
+        }
+        self.canvas_press(ctx, session, info, press)
+    }
+
+    /// Does the core's shortcut on `press`, if it has one; true if it did.
+    fn canvas_press(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        info: &CanvasInfo,
+        press: &KeyCombo,
+    ) -> bool {
+        // a plugin's press with Alt before the app's shortcut taking the key alone
+        if self.prefs.plugins.plugin_press_first(press.clone()) {
+            return self.plugin_press(ctx, session, press);
+        }
+        let shortcut = procraft_core::key_shortcut(
+            press.key.clone(),
+            press.command,
+            press.shift,
+            press.alt,
+            self.transform.on || self.selection.nudges(),
+        );
+        let Some(shortcut) = shortcut else { return self.plugin_press(ctx, session, press) };
+        let command = procraft_core::AppCommand::Key { shortcut };
+        if self.prefs.plugins.dispatch(command.clone()) {
             self.key_shortcut(ctx, session, info, shortcut);
+            self.prefs.plugins.command_done(command);
+        }
+        true
+    }
+
+    /// A press none of the app's shortcuts take, as a plugin gives it one of its switches (flipped,
+    /// kept as the card keeps it) or actions (run as its row runs it); false if no plugin's.
+    fn plugin_press(&mut self, ctx: &egui::Context, session: &CanvasSession, press: &KeyCombo) -> bool {
+        match self.prefs.plugins.plugin_press(press.clone()) {
+            Some(procraft_core::PluginPressed::Switched { .. }) => {
+                self.prefs.apply(session);
+                self.prefs.keep();
+                true
+            }
+            Some(procraft_core::PluginPressed::Action { key }) => {
+                // run where the frame has the artwork to hand it
+                self.pressed_action = Some(key);
+                ctx.request_repaint();
+                true
+            }
+            None => false,
         }
     }
 
@@ -2434,8 +4163,8 @@ impl Interface {
             KeyShortcut::CopyLayer => self.copy_layer(session),
             KeyShortcut::CutLayer => self.cut_layer(session),
             KeyShortcut::Paste => self.paste(ctx, false),
-            KeyShortcut::Paint => self.choose_tool(session, ToolKind::Paint),
-            KeyShortcut::Erase => self.choose_tool(session, ToolKind::Erase),
+            KeyShortcut::Paint => self.tool_key(session, ToolKind::Paint),
+            KeyShortcut::Erase => self.tool_key(session, ToolKind::Erase),
             KeyShortcut::Eyedropper => session.set_pick_next(!session.pick_next()),
             KeyShortcut::Selection => self.toggle_selection(session),
             KeyShortcut::Transform => self.toggle_transform(session),
@@ -2454,8 +4183,25 @@ impl Interface {
             KeyShortcut::QuickMenu => self.quick_menu.toggle(middle),
             KeyShortcut::GreyView => session.set_grey_view(!session.grey_view()),
             KeyShortcut::BrushSize { by } => session.set_brush_size((info.size + by).clamp(0.0, 1.0)),
-            KeyShortcut::Nudge { dx, dy } => self.transform.moved(session.transform_arrow(dx, dy)),
+            KeyShortcut::Nudge { dx, dy } if self.transform.on => self.transform.moved(session.transform_arrow(dx, dy)),
+            // the strokes the selection takes, and the selection with them
+            KeyShortcut::Nudge { dx, dy } => {
+                session.nudge_plugin_items(dx, dy);
+            }
+            // the view's own moves a plugin took a press as
+            KeyShortcut::ZoomView { .. }
+            | KeyShortcut::TurnView { .. }
+            | KeyShortcut::PanView { .. }
+            | KeyShortcut::FitView => {
+                session.key_view(shortcut);
+            }
         }
+    }
+
+    /// A tool's key: whatever mode is open ends, keeping what it made, as for the tool's button.
+    fn tool_key(&mut self, session: &CanvasSession, tool: ToolKind) {
+        self.switch_modes(session, ModeButton::Tool);
+        self.choose_tool(session, tool);
     }
 
     /// A tool chosen (as its button does when it isn't the current one).
@@ -2466,9 +4212,6 @@ impl Interface {
         self.library.tool_changed();
     }
 }
-
-/// How far Ctrl with + or - zooms the canvas each time.
-const KEY_ZOOM: f32 = 1.25;
 
 /// Whether Escape was pressed this frame, for what is open to close: it counts as taken, so it
 /// doesn't also turn the canvas upright ([`Interface::show`]).
@@ -2491,7 +4234,8 @@ fn escape_id() -> egui::Id {
     egui::Id::unique("escape taken")
 }
 
-/// The name the core's shortcuts know `key` by (keys.rs), if it has one.
+/// The name the core's shortcuts know `key` by (keys.rs, as a plugin is told a press), if it has
+/// one.
 fn key_name(key: Key) -> Option<&'static str> {
     Some(match key {
         Key::OpenBracket | Key::OpenCurlyBracket => "[",
@@ -2503,6 +4247,29 @@ fn key_name(key: Key) -> Option<&'static str> {
         Key::ArrowRight => "right",
         Key::ArrowUp => "up",
         Key::ArrowDown => "down",
+        Key::Space => "space",
+        Key::Escape => "escape",
+        Key::Minus => "-",
+        Key::Equals => "=",
+        Key::Plus => "plus",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::Quote => "'",
+        Key::Backtick => "`",
+        Key::F1 => "f1",
+        Key::F2 => "f2",
+        Key::F3 => "f3",
+        Key::F4 => "f4",
+        Key::F5 => "f5",
+        Key::F6 => "f6",
+        Key::F7 => "f7",
+        Key::F8 => "f8",
+        Key::F9 => "f9",
+        Key::F10 => "f10",
+        Key::F11 => "f11",
+        Key::F12 => "f12",
         // the letters and digits by their names ("A", "0")
         _ => Some(key.name()).filter(|n| n.len() == 1)?,
     })
@@ -2538,6 +4305,11 @@ fn guide_lines(painter: &egui::Painter, session: &CanvasSession) {
 }
 
 /// The fine cross over the canvas at `at` (points), above all else.
+/// The system pointer's pictures' pixels a point: a Mac's are in its own points.
+fn pointer_scale(ctx: &egui::Context) -> f32 {
+    if cfg!(target_os = "macos") { ctx.zoom_factor() } else { ctx.pixels_per_point() }
+}
+
 fn hover_cross(ctx: &egui::Context, at: egui::Pos2) {
     egui::Area::new(egui::Id::unique("hover cross"))
         .order(egui::Order::Tooltip)
@@ -2561,6 +4333,18 @@ fn hover_ring(ctx: &egui::Context, at: egui::Pos2, radius: f32) {
 
 /// The desktop's pointer over the canvas where no outline shows: a fine cross at `at` (points),
 /// dark on a light edge, seen on any colour.
+/// The selection tool's mark at `at`: four short bars round a gap, as the core lays them out, a
+/// thin dark line over a light edge so it shows on any colour.
+fn select_mark(painter: &egui::Painter, at: egui::Pos2) {
+    let bars = procraft_core::select_mark_segments();
+    for (width, colour) in [(2.5, Color32::from_white_alpha(140)), (1.0, Color32::from_black_alpha(140))] {
+        for bar in bars.as_chunks::<4>().0 {
+            let [x0, y0, x1, y1] = *bar;
+            painter.line_segment([at + vec2(x0, y0), at + vec2(x1, y1)], Stroke::new(width, colour));
+        }
+    }
+}
+
 fn fine_cross(painter: &egui::Painter, at: egui::Pos2) {
     for (width, colour) in [(3.0, Color32::WHITE), (1.0, Color32::BLACK)] {
         let stroke = Stroke::new(width, colour);
@@ -2613,7 +4397,7 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
             let at = at - *start.get_or_insert(at);
             while !full && added < MOST_VIDEO_FRAMES && at + 0.5 / fps + 1e-3 >= f64::from(added) / fps {
                 let image = procraft_core::ThumbnailImage { width, height, rgba: rgba.to_vec() };
-                if session.insert_image(image, private).is_some() {
+                if session.insert_frame(image, private).is_some() {
                     added += 1;
                 } else {
                     full = true;
@@ -2624,14 +4408,14 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
         return match (added, read) {
             (0, Ok(_)) if full => Inserted::Frames { added: 0, full: true, assist: false },
             (0, Err(e)) if e == crate::video::NO_FFMPEG => Inserted::Failed(crate::video::NO_FFMPEG),
-            (0, _) => Inserted::Failed("This video can't be opened."),
+            (0, _) => Inserted::Failed(message!("This video can't be opened.")),
             _ => Inserted::Frames { added, full, assist: settings.is_none_or(|a| a.pages) },
         };
     }
-    let Ok(bytes) = std::fs::read(path) else { return Inserted::Failed("This picture can't be opened.") };
+    let Ok(bytes) = std::fs::read(path) else { return Inserted::Failed(message!("This picture can't be opened.")) };
     if let Some(done) = session.insert_gif_frames(bytes.clone(), private) {
         if done.added == 0 && !done.full {
-            return Inserted::Failed("This picture can't be opened.");
+            return Inserted::Failed(message!("This picture can't be opened."));
         }
         return Inserted::Frames { added: done.added, full: done.full, assist: false };
     }
@@ -2647,6 +4431,1230 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
                 session.insert_image(image, private).is_some()
             })
         }
-        Err(_) => Inserted::Failed("This picture can't be opened."),
+        Err(_) => Inserted::Failed(message!("This picture can't be opened.")),
+    }
+}
+
+/// A floating piece's name, on its tab.
+/// Whether the top bar or the side bar, where they show, cover any of the canvas on the window.
+fn bars_cover_canvas(ctx: &egui::Context, session: &CanvasSession) -> bool {
+    let info = session.info();
+    let (w, h) = (info.width as f32, info.height as f32);
+    let m = session.view_matrix();
+    let &[a, b, c, d, e, f] = m.as_slice() else { return false };
+    // the canvas's corners on the window, in points
+    let ppp = ctx.pixels_per_point().max(f32::EPSILON);
+    let corners =
+        [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| ((a * x + c * y + e) / ppp, (b * x + d * y + f) / ppp));
+    let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
+    let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let (xs, ys) = (corners.map(|p| p.0), corners.map(|p| p.1));
+    let canvas = vec![low(xs), low(ys), high(xs), high(ys)];
+    let top = ctx.content_rect().top() + crate::panel::bar_shown(ctx);
+    let side = crate::panel::side_bar_shown_at(ctx)
+        .map(|r| vec![r.left(), r.top(), r.right(), r.bottom()])
+        .unwrap_or_default();
+    procraft_core::bars_cover_canvas(canvas, top, side)
+}
+
+fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
+    use procraft_core::LayoutPiece;
+    match piece {
+        LayoutPiece::Layers => tr("Layers"),
+        LayoutPiece::Brushes => tr("Brush library"),
+        LayoutPiece::Colours => tr("Colors"),
+        LayoutPiece::Actions => tr("Actions"),
+        LayoutPiece::Adjustments => tr("Adjustments"),
+        LayoutPiece::Adjusting => tr("Adjustment"),
+        LayoutPiece::Selection => tr("Selection"),
+        LayoutPiece::Transform => tr("Transform"),
+        LayoutPiece::Liquify => tr("Liquify"),
+        LayoutPiece::Reference => tr("Reference"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Pos2, RawInput, pos2};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, Force, MouseButton, Touch, TouchPhase, WindowEvent};
+
+    use super::*;
+
+    /// The interface over a canvas in a window (a pixel a point), its input handed on as the app's
+    /// window hands it on: a touch to egui (the first one down its pointer as well, as egui-winit
+    /// makes it) and to the canvas, which takes it only off the interface; the mouse to both; keys
+    /// to egui, each with the modifiers held as it came.
+    struct Window {
+        ctx: egui::Context,
+        ui: Interface,
+        input: Input,
+        session: Arc<CanvasSession>,
+        touches: crate::input::InterfaceTouches,
+        size: egui::Vec2,
+        time: f64,
+        events: Vec<Event>,
+        pointer_touch: Option<u64>,
+        /// The GPU, and the picture the canvas is drawn into after each frame once
+        /// [`Window::draw_canvas`] asks it to be, as the app's window draws it.
+        gpu: procraft_gpu::Gpu,
+        drawn: Option<procraft_gpu::wgpu::Texture>,
+    }
+
+    impl Window {
+        /// A canvas opened on a headless GPU in a window `size` points across, the side bar on the
+        /// right with `right`; none without a GPU.
+        fn open(size: egui::Vec2, right: bool) -> Option<Window> {
+            Window::open_with(size, crate::prefs::Prefs { right_handed: right, ..Default::default() })
+        }
+
+        /// As [`Window::open`], with `prefs`.
+        fn open_with(size: egui::Vec2, prefs: crate::prefs::Prefs) -> Option<Window> {
+            Window::open_canvas(size, (400, 300), prefs)
+        }
+
+        /// As [`Window::open_with`], the canvas `canvas` pixels.
+        fn open_canvas(size: egui::Vec2, canvas: (u32, u32), prefs: crate::prefs::Prefs) -> Option<Window> {
+            let gpu = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
+            let session = CanvasSession::new(canvas.0, canvas.1);
+            session.set_display_scale(1.0);
+            session.use_gpu(gpu.clone());
+            session.show_in(size.x as u32, size.y as u32);
+            let ctx = egui::Context::default();
+            crate::look::install_fonts(&ctx);
+            let mut ui = Interface::with_prefs(prefs);
+            ui.opened(&session, 1.0);
+            let (input, touches) = (Input::default(), Default::default());
+            let mut window = Window {
+                ctx,
+                ui,
+                input,
+                session,
+                touches,
+                size,
+                time: 0.0,
+                events: Vec::new(),
+                pointer_touch: None,
+                gpu,
+                drawn: None,
+            };
+            for _ in 0..3 {
+                window.frame();
+            }
+            Some(window)
+        }
+
+        fn frame(&mut self) {
+            self.time += 1.0 / 60.0;
+            self.input.tick(&self.session);
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events: std::mem::take(&mut self.events),
+                ..RawInput::default()
+            };
+            let Window { ctx, ui, input, session, .. } = &mut *self;
+            let mut output = ctx.clone().run_ui(raw, |egui_ui| ui.show(egui_ui, session, input));
+            output.textures_delta.clear();
+            // then the canvas, as the app's window draws it after the interface's pass
+            if let Some(target) = &self.drawn {
+                let view = target.create_view(&Default::default());
+                let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+                let size = (self.size.x as u32, self.size.y as u32);
+                let started = std::time::Instant::now();
+                self.session.draw(&view, format, size, procraft_engine::profile::Profile::Srgb, started);
+                self.gpu.flush();
+            }
+        }
+
+        /// From now on each frame draws the canvas too, as the app's window does: the frames lay
+        /// what they lay (a stroke's end), and the Reference window reads the canvas after them.
+        fn draw_canvas(&mut self) {
+            use procraft_gpu::wgpu;
+            self.drawn = Some(self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("window"),
+                size: wgpu::Extent3d {
+                    width: self.size.x as u32,
+                    height: self.size.y as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }));
+        }
+
+        /// A window event to the canvas, which leaves what lands on the interface to it.
+        fn canvas_hears(&mut self, event: &WindowEvent) {
+            let canvas = self.ui.canvas_rect;
+            let blocked = (self.ui.popover_open && !self.ui.panel_lets_through) || self.ui.editing_layout;
+            let ctx = &self.ctx;
+            self.input
+                .on_event(&self.session, event, false, |p| blocked || crate::screen::on_interface(ctx, p, canvas));
+        }
+
+        /// The pen touching at `at`, as the system's pointer messages bring it.
+        fn pen(&mut self, phase: TouchPhase, at: Pos2) {
+            const PEN: u64 = 77;
+            crate::pen::pointer_kind(PEN, true);
+            let location = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
+            let touch =
+                Touch { device_id: DeviceId::dummy(), phase, location, force: Some(Force::Normalized(0.5)), id: PEN };
+            let canvas = self.ui.canvas_rect;
+            let ctx = &self.ctx;
+            for heard in self.touches.route(WindowEvent::Touch(touch), |p| crate::screen::on_interface(ctx, p, canvas))
+            {
+                if let WindowEvent::Touch(t) = heard {
+                    self.egui_touch(&t);
+                }
+            }
+            self.canvas_hears(&WindowEvent::Touch(touch));
+        }
+
+        /// A touch as egui-winit gives it to egui: as itself, and as the pointer while it is the
+        /// first one down.
+        fn egui_touch(&mut self, t: &Touch) {
+            let at = Pos2::new(t.location.x as f32, t.location.y as f32);
+            let phase = match t.phase {
+                TouchPhase::Started => egui::TouchPhase::Start,
+                TouchPhase::Moved => egui::TouchPhase::Move,
+                TouchPhase::Ended => egui::TouchPhase::End,
+                TouchPhase::Cancelled => egui::TouchPhase::Cancel,
+            };
+            let id = egui::TouchId::from(t.id);
+            self.events.push(Event::Touch { device_id: egui::TouchDeviceId(0), id, phase, pos: at, force: Some(0.5) });
+            if self.pointer_touch.is_some_and(|id| id != t.id) {
+                return;
+            }
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            match t.phase {
+                TouchPhase::Started => {
+                    self.pointer_touch = Some(t.id);
+                    self.events.extend([Event::PointerMoved(at), button(true)]);
+                }
+                TouchPhase::Moved => self.events.push(Event::PointerMoved(at)),
+                TouchPhase::Ended => {
+                    self.pointer_touch = None;
+                    self.events.extend([button(false), Event::PointerGone]);
+                }
+                TouchPhase::Cancelled => {
+                    self.pointer_touch = None;
+                    self.events.push(Event::PointerGone);
+                }
+            }
+        }
+
+        /// The mouse pointer moving to `at` (a pen hovering moves it too).
+        fn hover(&mut self, at: Pos2) {
+            self.events.push(Event::PointerMoved(at));
+            let position = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
+            self.canvas_hears(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position });
+            self.frame();
+        }
+
+        /// A pen stroke across the middle of the window, on the canvas.
+        fn stroke(&mut self) {
+            let from = Pos2::new(self.size.x / 2.0 - 60.0, self.size.y / 2.0);
+            self.pen(TouchPhase::Started, from);
+            self.frame();
+            for i in 1..=20 {
+                self.pen(TouchPhase::Moved, from + vec2(i as f32 * 6.0, 0.0));
+                self.frame();
+            }
+            self.pen(TouchPhase::Ended, from + vec2(120.0, 0.0));
+            self.frame();
+        }
+
+        /// A pen stroke from `from` to `to` in `moves` moves, a frame after each.
+        fn pen_stroke(&mut self, from: Pos2, to: Pos2, moves: usize) {
+            self.hover(from);
+            self.pen(TouchPhase::Started, from);
+            self.frame();
+            for k in 1..=moves {
+                self.pen(TouchPhase::Moved, from + (to - from) * (k as f32 / moves as f32));
+                self.frame();
+            }
+            self.pen(TouchPhase::Ended, to);
+            self.frame();
+        }
+
+        /// A mouse stroke from `from` to `to` in `moves` moves, its button held.
+        fn mouse_stroke(&mut self, from: Pos2, to: Pos2, moves: usize) {
+            self.hover(from);
+            self.mouse_button(from, true);
+            self.mouse_drag(from, to, moves);
+            self.mouse_button(to, false);
+        }
+
+        /// How many of the current layer's pixels are painted.
+        fn painted(&self) -> usize {
+            let layer = self.session.layers().into_iter().find(|l| l.current);
+            let pixels = layer.and_then(|l| self.session.copy_layer_contents(l.id));
+            pixels.map_or(0, |p| p.rgba.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count())
+        }
+
+        /// Where the canvas shows in the window (points, a pixel a point here).
+        fn paper(&self) -> Rect {
+            let info = self.session.info();
+            let (w, h) = (info.width as f32, info.height as f32);
+            let m = self.session.view_matrix();
+            let at = |x: f32, y: f32| pos2(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+            Rect::from_points(&[at(0.0, 0.0), at(w, 0.0), at(0.0, h), at(w, h)])
+        }
+
+        /// The pen hovering to `at` and tapping there, sliding a little as it lands.
+        fn pen_tap(&mut self, at: Pos2) {
+            self.hover(at);
+            self.pen(TouchPhase::Started, at);
+            self.frame();
+            self.pen(TouchPhase::Moved, at + vec2(2.0, 2.0));
+            self.pen(TouchPhase::Ended, at + vec2(2.0, 2.0));
+            self.frame();
+            self.frame();
+        }
+
+        /// The pen landing at `at` and sliding `by` over `frames` frames before it lifts.
+        fn pen_slide(&mut self, at: Pos2, by: egui::Vec2, frames: u32) {
+            self.hover(at);
+            self.pen(TouchPhase::Started, at);
+            self.frame();
+            for k in 1..=frames {
+                self.pen(TouchPhase::Moved, at + by * (k as f32 / frames as f32));
+                self.frame();
+            }
+            self.pen(TouchPhase::Ended, at + by);
+            self.frame();
+            self.frame();
+        }
+
+        /// The mouse pressed at `at` and moved `by` over `frames` frames before it is let go.
+        fn mouse_slide(&mut self, at: Pos2, by: egui::Vec2, frames: u32) {
+            self.hover(at);
+            self.mouse_button(at, true);
+            for k in 1..=frames {
+                self.hover(at + by * (k as f32 / frames as f32));
+            }
+            self.mouse_button(at + by, false);
+            self.frame();
+        }
+
+        /// The mouse clicking at `at`.
+        fn click(&mut self, at: Pos2) {
+            self.hover(at);
+            self.mouse_button(at, true);
+            self.mouse_button(at, false);
+            self.frame();
+        }
+
+        /// The mouse's button pressed, or let go, at `at`.
+        fn mouse_button(&mut self, at: Pos2, pressed: bool) {
+            let state = if pressed { ElementState::Pressed } else { ElementState::Released };
+            let button = egui::PointerButton::Primary;
+            self.events.push(Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE });
+            self.canvas_hears(&WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button: MouseButton::Left,
+            });
+            self.frame();
+        }
+
+        /// The mouse dragged from `from` to `to` in `steps` frames, its button held.
+        fn mouse_drag(&mut self, from: Pos2, to: Pos2, steps: usize) {
+            for k in 1..=steps {
+                self.hover(from + (to - from) * (k as f32 / steps as f32));
+            }
+        }
+
+        /// `key` pressed and let go with Ctrl (and Shift) held, as a keyboard sends it or a tablet's
+        /// driver for one of its buttons.
+        fn ctrl_key(&mut self, key: Key, shift: bool) {
+            let modifiers = Modifiers { ctrl: true, command: true, shift, ..Modifiers::NONE };
+            for pressed in [true, false] {
+                self.events.push(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            }
+            self.frame();
+            self.frame();
+        }
+
+        /// Whether there is a step to undo, and one to redo.
+        fn steps(&self) -> (bool, bool) {
+            let info = self.session.info();
+            (info.can_undo, info.can_redo)
+        }
+
+        /// The middle of the side bar's undo button, and of its redo button, as the side bar shows
+        /// `scale` times as big under a top bar shown `bar` times as big.
+        fn undo_redo(&self, scale: f32, bar: f32) -> (Pos2, Pos2) {
+            let window = Rect::from_min_size(Pos2::ZERO, self.size);
+            let (right, centre) = (self.ui.prefs.right_handed, self.ui.prefs.side_bar_centre);
+            let fit = crate::chrome::fit_side_bar(window, right, scale, pc::BAR_HEIGHT * bar, centre);
+            let (laid_out, to_window) = (fit.laid_out(), fit.to_window());
+            let shorter = pc::SLIDER_HEIGHT - fit.track;
+            let at = |y: f32| to_window * Pos2::new(laid_out.center().x, laid_out.top() + y - shorter * 2.0);
+            (at(451.0), at(493.0))
+        }
+
+        /// The middle of the top bar's tool `button` (or Layers, or the colour), as the bar shows
+        /// `scale` times as big.
+        fn tool_button(&self, button: BarButton, scale: f32) -> Pos2 {
+            let width = self.size.x / scale;
+            let (tool_gap, _) = pc::bar_gaps(width);
+            let from_colour = match button {
+                BarButton::Colour => 0.0,
+                BarButton::Layers => 1.0,
+                BarButton::Erase => 2.0,
+                BarButton::Smudge => 3.0,
+                _ => 4.0,
+            };
+            let x =
+                width - pc::BAR_MARGIN - pc::BAR_BUTTON_WIDTH / 2.0 - from_colour * (pc::BAR_BUTTON_WIDTH + tool_gap);
+            Pos2::new(x, pc::BAR_HEIGHT / 2.0) * scale
+        }
+
+        /// Where the area `id` (its layer `order`) shows, and how it is drawn onto the window.
+        fn area_shown(&self, order: egui::Order, id: egui::Id) -> Option<(Rect, egui::emath::TSTransform)> {
+            let rect = self.ctx.memory(|m| m.area_rect(id))?;
+            let layer = egui::LayerId::new(order, id);
+            let to_window = self.ctx.layer_transform_to_global(layer).unwrap_or(egui::emath::TSTransform::IDENTITY);
+            Some((to_window.mul_rect(rect), to_window))
+        }
+    }
+
+    /// The app's plugins in a folder of their own, the Interface plugin sizing each part of the
+    /// interface separately: `scales` in the parts' order (floating panels, menus, the side bar, the
+    /// top bar, the panels).
+    fn parts_sized(name: &str, scales: [f32; 5]) -> (Arc<procraft_core::Plugins>, PathBuf) {
+        const INTERFACE: &str = "io.github.artcraftandroid.interface-look";
+        let dir = std::env::temp_dir().join(format!("procraft-parts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        assert!(plugins.set_on(INTERFACE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INTERFACE}.interface"), true));
+        assert!(plugins.set_switch(format!("{INTERFACE}.size_on"), true));
+        assert!(plugins.set_switch(format!("{INTERFACE}.parts"), true));
+        for (key, scale) in ["floating", "menus", "side_bar", "top_bar", "panels"].into_iter().zip(scales) {
+            assert!(plugins.set_slider(format!("{INTERFACE}.{key}"), scale).is_some(), "{key}");
+        }
+        (plugins, dir)
+    }
+
+    #[test]
+    fn the_side_bar_and_the_top_bar_bigger_or_smaller_take_presses_where_they_show() {
+        for (scales, right) in [([1.0, 1.0, 1.5, 1.5, 1.0], false), ([1.0, 1.0, 0.75, 1.25, 1.0], true)] {
+            let (plugins, dir) = parts_sized(&format!("bars-{right}"), scales);
+            let prefs = crate::prefs::Prefs { right_handed: right, plugins, ..Default::default() };
+            let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+            let (side, bar) = (scales[2], scales[3]);
+            w.stroke();
+            assert_eq!(w.steps(), (true, false), "{scales:?}");
+            // the side bar's undo and redo, where they show
+            let (undo, redo) = w.undo_redo(side, bar);
+            w.click(undo);
+            assert_eq!(w.steps(), (false, true), "{scales:?}");
+            w.click(redo);
+            assert_eq!(w.steps(), (true, false), "{scales:?}");
+            // its layer draws it at its size, from its top left under the top bar as it shows
+            let (shown, to_window) = w.area_shown(egui::Order::Middle, egui::Id::unique("side bar")).unwrap();
+            assert_eq!(to_window.scaling, side);
+            assert!((shown.width() - pc::SIDE_BAR_WIDTH * side).abs() < 1e-3, "{shown:?}");
+            assert!(shown.top() >= pc::BAR_HEIGHT * bar, "{shown:?}");
+            // the top bar's Layers button, where it shows, opens the layers
+            w.click(w.tool_button(BarButton::Layers, bar));
+            assert_eq!(w.ui.open, Some(Popover::Layers), "{scales:?}");
+            // the canvas starts under the bar as it shows
+            assert_eq!(w.ui.canvas_rect.top(), pc::BAR_HEIGHT * bar);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_panel_bigger_or_smaller_hangs_from_its_button_where_the_top_bar_shows_it_and_its_menus_stay_their_size() {
+        for (bar, panels) in [(1.5, 1.5), (1.0, 0.5), (1.25, 1.0)] {
+            let (plugins, dir) = parts_sized(&format!("panels-{bar}-{panels}"), [1.0, 1.0, 1.0, bar, panels]);
+            let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
+            let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+            let button = w.tool_button(BarButton::Layers, bar);
+            w.click(button);
+            assert_eq!(w.ui.open, Some(Popover::Layers));
+            // (an area new to egui is guessed big and kept to the window at first, then settles)
+            for _ in 0..40 {
+                w.frame();
+            }
+            let case = format!("{bar} {panels}");
+            let id = egui::Id::unique("layers panel");
+            let (shown, to_window) = w.area_shown(egui::Order::Foreground, id).unwrap();
+            assert_eq!(to_window.scaling, panels, "{case}");
+            assert!((shown.top() - pc::BAR_HEIGHT * bar).abs() < 1e-3, "{case}: {shown:?}");
+            assert!((shown.width() - crate::layers::LAYERS_WIDTH * panels).abs() < 1e-3, "{case}: {shown:?}");
+            assert!(shown.left() < button.x && button.x < shown.right(), "{case}: {shown:?}");
+            assert!(shown.bottom() <= 800.0, "{case}: {shown:?}");
+            // its title opens its menu, at the menus' size, from where the title shows
+            let laid_out = w.ctx.memory(|m| m.area_rect(id)).unwrap();
+            let title = pos2(laid_out.left() + 24.0 + 20.0, laid_out.top() + crate::panel::ARROW_HEIGHT + 19.0 + 12.0);
+            w.click(to_window * title);
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            w.frame();
+            let menu = egui::Id::unique(("layers title menu", "menu"));
+            let (_, menu_to_window) = w.area_shown(egui::Order::Tooltip, menu).expect("the title's menu");
+            assert!((menu_to_window.scaling - 1.0).abs() < 1e-3, "{case}: {menu_to_window:?}");
+            // (the area's place is rounded to the pixel)
+            let opened = w.ctx.memory(|m| m.area_rect(menu)).unwrap();
+            let pivot = pos2(opened.center().x, opened.top());
+            assert!(((menu_to_window * pivot) - (to_window * pivot)).length() < 0.5, "{case}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_side_bar_s_redo_takes_a_pen_s_tap_and_a_click_after_its_undo_as_ctrl_shift_z_does() {
+        // as measured, and with its tracks shortened to fit a short window on the right
+        for (size, right) in [(vec2(1200.0, 800.0), false), (vec2(1000.0, 420.0), true)] {
+            let Some(mut w) = Window::open(size, right) else { return };
+            w.stroke();
+            assert_eq!(w.steps(), (true, false), "{size:?}");
+            let (undo, redo) = w.undo_redo(1.0, 1.0);
+            // a tablet's pen through the system's pointer messages (Windows Ink)
+            w.pen_tap(undo);
+            assert_eq!(w.steps(), (false, true), "{size:?}");
+            w.pen_tap(redo);
+            assert_eq!(w.steps(), (true, false), "{size:?}");
+            // the mouse (a tablet's pen moves it with Windows Ink off)
+            w.click(undo);
+            assert_eq!(w.steps(), (false, true), "{size:?}");
+            w.click(redo);
+            assert_eq!(w.steps(), (true, false), "{size:?}");
+            // the keys, from a keyboard or a pen's button; Ctrl+Y redoes too off a Mac, as Windows
+            // and Linux have it and tablets' express keys send it (a Mac keeps ⇧⌘Z alone)
+            w.ctrl_key(Key::Z, false);
+            assert_eq!(w.steps(), (false, true), "{size:?}");
+            w.ctrl_key(Key::Y, false);
+            let mac = cfg!(target_os = "macos");
+            assert_eq!(w.steps(), (!mac, mac), "{size:?}");
+            if !mac {
+                w.ctrl_key(Key::Z, false);
+                assert_eq!(w.steps(), (false, true), "{size:?}");
+            }
+            w.ctrl_key(Key::Z, true);
+            assert_eq!(w.steps(), (true, false), "{size:?}");
+        }
+    }
+
+    /// A tablet's pen taps the side bar's undo and redo sliding some points as it lands (a small
+    /// tablet's millimetre is several of the screen's points), or slowly: each is still a tap, as
+    /// on a touch screen's buttons (a click stopped at 6 points and 0.8 s, so they were lost), by
+    /// the system's pen and by the pen moving the mouse alike. Let go off the button, it is none.
+    #[test]
+    fn the_side_bar_s_undo_and_redo_take_a_pen_s_tap_that_slides_or_is_slow() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        w.stroke();
+        let (undo, redo) = w.undo_redo(1.0, 1.0);
+        // the system's pen (Windows Ink), sliding 12 points
+        w.pen_slide(undo, vec2(0.0, 12.0), 1);
+        assert_eq!(w.steps(), (false, true));
+        w.pen_slide(redo, vec2(3.0, -12.0), 3);
+        assert_eq!(w.steps(), (true, false));
+        // held a second and a half: it goes on undoing (the one step there is)
+        w.pen_slide(undo, vec2(1.0, 1.0), 90);
+        assert_eq!(w.steps(), (false, true));
+        // the pen moving the mouse (Windows Ink off), sliding 11 points
+        w.mouse_slide(redo, vec2(-4.0, 11.0), 3);
+        assert_eq!(w.steps(), (true, false));
+        // slid off the button: no tap
+        w.pen_slide(undo, vec2(0.0, 40.0), 4);
+        w.mouse_slide(undo, vec2(0.0, -40.0), 4);
+        assert_eq!(w.steps(), (true, false));
+    }
+
+    /// The side bar's undo held goes on undoing: tapped, one step; held half a second (30 frames),
+    /// a step every 0.05 s from 0.25 s, 6 in all; let go, it stops.
+    #[test]
+    fn the_side_bar_s_undo_held_goes_on_undoing_until_let_go() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        for _ in 0..10 {
+            w.stroke();
+        }
+        let (undo, _) = w.undo_redo(1.0, 1.0);
+        // a tap: one step; held 30 frames (0.5 s): 6 more; let go, none
+        w.pen_slide(undo, vec2(0.0, 0.0), 2);
+        w.pen_slide(undo, vec2(0.0, 0.0), 30);
+        for _ in 0..30 {
+            w.frame();
+        }
+        // seven steps undone (as many as can be redone), the rest of the ten strokes still there
+        assert_eq!(w.steps(), (true, true));
+        let mut undone = 0;
+        while w.steps().1 && undone < 20 {
+            w.session.redo();
+            undone += 1;
+        }
+        assert_eq!(undone, 7);
+    }
+
+    /// The brush's outline follows the mouse hovering over the canvas; the middle button held to
+    /// move the view takes it away (it stayed where the pointer was when the button went down),
+    /// and hovering after brings it back where the pointer is.
+    #[test]
+    fn the_brush_outline_goes_while_the_middle_button_moves_the_view() {
+        // drawn in light and dark rings, whatever the brush says
+        let prefs = crate::prefs::Prefs { cursor_style: crate::prefs::CursorStyle::Contrast, ..Default::default() };
+        let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+        let (from, to) = (pos2(600.0, 400.0), pos2(700.0, 450.0));
+        w.hover(from);
+        w.frame();
+        assert!(w.ui.overlays.outline_shown(), "hovering, the outline shows");
+        let middle = |w: &mut Window, at: Pos2, pressed: bool| {
+            let state = if pressed { ElementState::Pressed } else { ElementState::Released };
+            w.canvas_hears(&WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button: MouseButton::Middle,
+            });
+            w.hover(at);
+        };
+        let before = w.session.view_matrix();
+        middle(&mut w, from, true);
+        let mut shown = Vec::new();
+        for k in 1..=10 {
+            w.hover(from + (to - from) * (k as f32 / 10.0));
+            shown.push(w.ui.overlays.outline_shown());
+        }
+        middle(&mut w, to, false);
+        let after = w.session.view_matrix();
+        assert_eq!(shown, [false; 10], "no outline while the view moves");
+        assert!((after[4] - before[4] - 100.0).abs() < 1.0 && (after[5] - before[5] - 50.0).abs() < 1.0, "moved");
+        w.hover(to + vec2(5.0, 0.0));
+        w.frame();
+        assert!(w.ui.overlays.outline_shown(), "hovering again, it shows again");
+    }
+
+    /// The tester's video: a big brush's outline (and its hover fill) hovering by the top bar and
+    /// the side bar ran over them. It is drawn on the canvas, under the bars and panels, as the
+    /// canvas is: its layer is the bottom one, the bars' above it.
+    #[test]
+    fn the_brush_outline_is_drawn_under_the_bars() {
+        let prefs = crate::prefs::Prefs { cursor_style: crate::prefs::CursorStyle::Contrast, ..Default::default() };
+        let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+        w.session.set_brush_size(1.0);
+        // just under the top bar, a big brush's outline reaching over it
+        let at = pos2(400.0, pc::BAR_HEIGHT + 20.0);
+        w.hover(at);
+        w.frame();
+        assert!(w.ui.overlays.outline_shown(), "hovering, the outline shows");
+        let cursor = w.area_shown(egui::Order::Background, egui::Id::unique("brush cursor"));
+        assert!(cursor.is_some(), "the outline's layer is under the bars'");
+        // the bars' layers are the middle ones, over it (the side bar's, as the others find it)
+        assert!(w.area_shown(egui::Order::Middle, egui::Id::unique("side bar")).is_some(), "the side bar is over it");
+    }
+
+    #[test]
+    fn the_colour_button_tapped_opens_the_colours_held_goes_back_and_dragged_out_fills() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        let button = w.tool_button(BarButton::Colour, 1.0);
+        let artwork = pos2(600.0, 400.0);
+        // red, then green picked: red is the colour to go back to
+        w.ui.colours.set_rgb(&w.session, 0xFF0000);
+        w.ui.colours.picked(&w.session, 0x00FF00);
+        // tapped: the colours open, and close again
+        w.click(button);
+        assert_eq!(w.ui.open, Some(Popover::Colour));
+        w.click(button);
+        assert_eq!(w.ui.open, None);
+        // held still a third of a second: back to red; dragged onto the artwork afterwards and let
+        // go there, nothing fills
+        w.hover(button);
+        w.mouse_button(button, true);
+        for _ in 0..20 {
+            w.frame();
+        }
+        assert_eq!(to_hex(w.ui.colours.rgb()), 0xFF0000);
+        w.mouse_drag(button, artwork, 12);
+        w.mouse_button(artwork, false);
+        w.frame();
+        assert_eq!(w.steps(), (false, false));
+        assert_eq!(w.ui.open, None);
+        // moved a little (within the hold's reach) and let go: a tap
+        w.hover(button);
+        w.mouse_button(button, true);
+        w.mouse_drag(button, button + vec2(-6.0, 6.0), 3);
+        w.mouse_button(button + vec2(-6.0, 6.0), false);
+        assert_eq!(w.ui.open, Some(Popover::Colour));
+        w.click(button);
+        assert_eq!(w.ui.open, None);
+        // dragged out without stopping: still red, it fills where it is let go
+        w.hover(button);
+        w.mouse_button(button, true);
+        w.mouse_drag(button, artwork, 12);
+        w.mouse_button(artwork, false);
+        w.frame();
+        assert_eq!(to_hex(w.ui.colours.rgb()), 0xFF0000);
+        assert_eq!(w.steps(), (true, false));
+    }
+
+    #[test]
+    fn keys_go_by_the_names_the_core_knows_and_go_as_they_are_with_no_plugin() {
+        let named = [
+            (Key::Z, "Z"),
+            (Key::Num0, "0"),
+            (Key::OpenCurlyBracket, "["),
+            (Key::Space, "space"),
+            (Key::Escape, "escape"),
+            (Key::Plus, "plus"),
+            (Key::Equals, "="),
+            (Key::Backslash, "\\"),
+            (Key::F1, "f1"),
+            (Key::F12, "f12"),
+            (Key::ArrowUp, "up"),
+        ];
+        for (key, name) in named {
+            assert_eq!(key_name(key), Some(name), "{key:?}");
+        }
+        assert_eq!(key_name(Key::Tab), None);
+        assert_eq!(key_name(Key::F13), None);
+        // with no plugin rebinding keys, each press goes as it is (its key as the core names it)
+        let plugins = procraft_core::Plugins::new();
+        let press = KeyCombo { key: "Z".into(), command: true, shift: false, alt: false };
+        assert_eq!(plugins.key_press(press).map(|p| (p.key, p.command)), Some(("z".to_owned(), true)));
+        assert_eq!(plugins.key_shortcut_list(true, false), procraft_core::key_shortcut_list(true, false));
+    }
+
+    #[test]
+    fn a_background_pick_sends_each_change_and_keeps_the_last_as_it_closes() {
+        // white, a grey, starts on the brush's hue
+        let mut pick = BackgroundPick::new(0xFFFFFF, 0.6);
+        assert_eq!(pick.hsv, [0.6, 0.0, 1.0]);
+        // shown as it was: nothing to send, nothing to keep
+        assert_eq!(pick.follow([0.6, 0.0, 1.0]), None);
+        assert_eq!(pick.kept(), None);
+        // each new colour sent once, the last kept
+        assert_eq!(pick.follow([0.0, 1.0, 1.0]), Some(0xFF0000));
+        assert_eq!(pick.follow([0.0, 1.0, 1.0]), None);
+        assert_eq!(pick.follow([1.0 / 3.0, 1.0, 1.0]), Some(0x00FF00));
+        assert_eq!(pick.kept(), Some(0x00FF00));
+        // back where it began is still a change to keep (the live changes were sent)
+        assert_eq!(pick.follow([0.6, 0.0, 1.0]), Some(0xFFFFFF));
+        assert_eq!(pick.kept(), Some(0xFFFFFF));
+    }
+
+    /// Discord (Windows 11, 0.0.7: "can't draw while the Reference window is open"): with the
+    /// window open, strokes on the canvas beside it reach the canvas, the pen's and the mouse's,
+    /// one after another, the window showing the canvas (read again after each stroke) and then a
+    /// picture; one on its picture paints nothing. Each frame's time is printed, the slowest bounded.
+    #[test]
+    fn strokes_beside_a_reference_window_reach_the_canvas() {
+        use std::time::{Duration, Instant};
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        w.draw_canvas();
+        w.ui.reference.on = true;
+        for _ in 0..10 {
+            w.frame();
+        }
+        let (window, _) = w
+            .area_shown(egui::Order::Middle, egui::Id::unique("reference").with(0u32))
+            .expect("the Reference window shows");
+        // left alone, it changes nothing of the artwork (else it would read the canvas again and
+        // again, and the artwork be saved again and again)
+        let edits = w.session.edits();
+        for _ in 0..30 {
+            w.frame();
+        }
+        assert_eq!(w.session.edits(), edits, "the open window left alone changes nothing");
+        let (side_bar, _) = w.area_shown(egui::Order::Middle, egui::Id::unique("side bar")).expect("the side bar");
+        let paper = w.paper();
+        // rows on the paper left of the window, clear of the side bar
+        let (x0, x1) = (side_bar.right().max(paper.left()) + 40.0, window.left() - 30.0);
+        assert!(x1 - x0 > 100.0, "room beside the window: {paper:?} {window:?} {side_bar:?}");
+        let rows: Vec<(Pos2, Pos2)> = (0..6)
+            .map(|i| {
+                let y = window.top() + 40.0 + 60.0 * i as f32;
+                (pos2(x0, y), pos2(x1, y))
+            })
+            .collect();
+        for &(from, to) in &rows {
+            for p in [from, to] {
+                assert!(paper.contains(p) && !window.contains(p) && !side_bar.contains(p), "{p:?}");
+            }
+        }
+        /// The stroke along `row` (the pen's on even rows, the mouse's on odd ones), then frames as
+        /// time goes by: its end laid over them, and the window reading the canvas once they have
+        /// (at most every 300 ms). The slowest of those frames.
+        fn stroke_on(w: &mut Window, row: usize, (from, to): (Pos2, Pos2)) -> Duration {
+            if row.is_multiple_of(2) {
+                w.pen_stroke(from, to, 12);
+            } else {
+                w.mouse_stroke(from, to, 12);
+            }
+            let mut slowest = Duration::ZERO;
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(110));
+                let t = Instant::now();
+                w.frame();
+                slowest = slowest.max(t.elapsed());
+            }
+            slowest
+        }
+        let mut painted = w.painted();
+        let mut slowest = Duration::ZERO;
+        for (row, &line) in rows.iter().enumerate() {
+            // the window showing the canvas, then a picture (none imported: its Import button)
+            let case = if row < 4 { "showing the canvas" } else { "showing a picture" };
+            if row == 4 {
+                // a stroke on its picture moves the picture: nothing is painted
+                let middle = window.center();
+                w.pen_stroke(middle - vec2(60.0, 0.0), middle + vec2(60.0, 0.0), 12);
+                w.frame();
+                assert_eq!(w.painted(), painted, "a stroke on the window's picture paints nothing");
+                let state = w.session.reference_window_at(0).expect("the artwork's window");
+                let shows = procraft_core::ReferenceShows::Image;
+                w.session.set_reference_window_at(0, procraft_core::ReferenceWindowState { shows, ..state });
+                w.ui.reference.restore(&w.session);
+                assert!(w.ui.reference.on);
+                w.frame();
+            }
+            slowest = slowest.max(stroke_on(&mut w, row, line));
+            let now = w.painted();
+            let pointer = if row.is_multiple_of(2) { "pen" } else { "mouse" };
+            assert!(now > painted, "{case}: the {pointer}'s stroke {row} reached the canvas ({painted} -> {now})");
+            painted = now;
+        }
+        println!("the slowest frame after a stroke with the Reference window open: {slowest:?}");
+        assert!(slowest < Duration::from_millis(250), "{slowest:?}");
+    }
+
+    /// The frames after a stroke take no longer with the Reference window showing the canvas than
+    /// with it closed, on a 4000 x 3000 canvas: the window's read of the canvas after each stroke
+    /// is made on a thread of its own, not on the thread that takes the pen's input and draws the
+    /// frames (where it took 4.4 ms more, 9.8 against 5.4). Per stroke, the slowest frame in the
+    /// 350 ms after it; their medians either way are printed, the strokes taken in turns, and
+    /// bounded: open within 2 ms of closed.
+    #[test]
+    #[ignore = "timing: run alone, with --ignored --nocapture"]
+    fn the_frames_after_a_stroke_wait_for_no_read_of_the_reference_window() {
+        use std::time::{Duration, Instant};
+        let prefs = crate::prefs::Prefs { right_handed: false, ..Default::default() };
+        let Some(mut w) = Window::open_canvas(vec2(1440.0, 900.0), (4000, 3000), prefs) else { return };
+        w.draw_canvas();
+        w.ui.reference.on = true;
+        for _ in 0..10 {
+            w.frame();
+        }
+        let (window, _) = w
+            .area_shown(egui::Order::Middle, egui::Id::unique("reference").with(0u32))
+            .expect("the Reference window shows");
+        let (side_bar, _) = w.area_shown(egui::Order::Middle, egui::Id::unique("side bar")).expect("the side bar");
+        let paper = w.paper();
+        let (x0, x1) = (side_bar.right().max(paper.left()) + 40.0, window.left() - 30.0);
+        assert!(x1 - x0 > 100.0, "room beside the window: {paper:?} {window:?} {side_bar:?}");
+        let after_stroke = |w: &mut Window, row: usize| {
+            let y = window.top() + 40.0 + 60.0 * (row % 6) as f32;
+            w.pen_stroke(pos2(x0, y), pos2(x1, y), 12);
+            let mut most = Duration::ZERO;
+            let until = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(15));
+                let t = Instant::now();
+                w.frame();
+                most = most.max(t.elapsed());
+            }
+            most
+        };
+        let (mut open, mut closed) = (Vec::new(), Vec::new());
+        for round in 0..4 {
+            for shown in [true, false] {
+                // turned on or off and settled (shown again, it reads the canvas first)
+                w.ui.reference.on = shown;
+                for _ in 0..25 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    w.frame();
+                }
+                for k in 0..2 {
+                    let most = after_stroke(&mut w, round * 2 + k);
+                    if shown { open.push(most) } else { closed.push(most) }
+                }
+            }
+        }
+        open.sort();
+        closed.sort();
+        let (open_median, closed_median) = (open[open.len() / 2], closed[closed.len() / 2]);
+        println!(
+            "the slowest frame in the 350 ms after a stroke, median of 8: the Reference window open \
+             {open_median:?}, closed {closed_median:?} (open {open:?}, closed {closed:?})"
+        );
+        assert!(
+            open_median <= closed_median + Duration::from_millis(2),
+            "open {open_median:?}, closed {closed_median:?}"
+        );
+    }
+
+    /// The app's plugins in a folder of their own, Edit layout on with every panel floating.
+    fn edit_layout_on(name: &str) -> (Arc<procraft_core::Plugins>, PathBuf) {
+        edit_layout_with(name, &[])
+    }
+
+    /// As [`edit_layout_on`], its `more` features on too.
+    fn edit_layout_with(name: &str, more: &[&str]) -> (Arc<procraft_core::Plugins>, PathBuf) {
+        const EDIT: &str = "io.github.artcraftandroid.edit-layout";
+        let dir = std::env::temp_dir().join(format!("procraft-edit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        assert!(plugins.set_on(EDIT.to_owned(), true));
+        for feature in ["movable_panels", "all_panels", "edit_layout"].iter().chain(more) {
+            assert!(plugins.set_switch(format!("{EDIT}.{feature}"), true), "{feature}");
+        }
+        (plugins, dir)
+    }
+
+    /// Collapse to edge: the side bar's collapse button slides it into its side (0.2 seconds), giving
+    /// its room back, and a tap on the tab left there brings it back out; neither press paints.
+    #[test]
+    fn a_bar_s_collapse_button_slides_it_into_its_side_and_its_tab_brings_it_back() {
+        use procraft_core::LayoutBar;
+        let (plugins, dir) = edit_layout_with("collapse", &["collapse_edge"]);
+        let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (2000, 1500), prefs) else { return };
+        let bars = Arc::clone(&w.ui.bars);
+        let room = |w: &Window| crate::panel::side_bar_shown_at(&w.ctx);
+        assert!(room(&w).is_some(), "the panels keep clear of the side bar");
+        let button = bars.collapse_button(LayoutBar::SideBar).expect("its collapse button, under its foot");
+        w.click(crate::collapse::rect(button).center());
+        assert!(bars.collapsed(LayoutBar::SideBar).is_some());
+        // a quarter of a second on: in, its room given back
+        for _ in 0..15 {
+            w.frame();
+        }
+        assert!(room(&w).is_none(), "its room given back");
+        untouched(&w, "the collapse button");
+        // its tab tapped: back out
+        let tab = bars.collapsed(LayoutBar::SideBar).unwrap().tab;
+        w.click(crate::collapse::rect(tab).center());
+        assert_eq!(bars.collapsed(LayoutBar::SideBar), None);
+        for _ in 0..15 {
+            w.frame();
+        }
+        assert!(room(&w).is_some());
+        untouched(&w, "its tab");
+        // kept with the preferences as it was left
+        assert!(!w.ui.prefs.bar_layout.as_deref().unwrap_or_default().contains("collapsed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing reached the canvas: no stroke to undo, nothing painted.
+    fn untouched(w: &Window, what: &str) {
+        assert!(!w.steps().0, "{what}: a stroke to undo");
+        assert_eq!(w.painted(), 0, "{what}: painted");
+    }
+
+    /// A press on a moved bar's glass, on Edit Layout's row and its Layouts list, on Done, and a
+    /// window dragged by its strip: none reaches the canvas, which fills the window under them.
+    /// (Each went through to it and painted, a dot or a stroke along the drag: their areas lay
+    /// nothing out, so they measured no bigger than a point.)
+    #[test]
+    fn presses_on_moved_bars_edit_layout_s_row_and_window_strips_never_reach_the_canvas() {
+        use procraft_core::{LayoutBar, LayoutPiece};
+        let (plugins, dir) = edit_layout_on("presses");
+        let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (2000, 1500), prefs) else { return };
+        let paper = w.paper();
+        // the bars where they always are: their glass between their buttons (the side bar's ends, the
+        // top bar's middle between its two groups) is theirs
+        let bars = Arc::clone(&w.ui.bars);
+        let side = bars.rect(LayoutBar::SideBar).unwrap();
+        for at in [
+            pos2(side.x + side.width / 2.0, side.y + 3.0),
+            pos2(side.x + side.width / 2.0, side.y + side.height - 3.0),
+            pos2(500.0, 20.0),
+        ] {
+            w.click(at);
+            w.pen_tap(at);
+        }
+        untouched(&w, "the bars where they always are");
+        // the tools half moved down into the middle
+        let r = bars.rect(LayoutBar::TopRight).unwrap();
+        bars.set_editing(true);
+        assert!(bars.hold(LayoutBar::TopRight, r.x + 10.0, r.y + 10.0));
+        bars.drag(r.x + 10.0 - 300.0, r.y + 10.0 + 300.0);
+        bars.let_go();
+        bars.set_editing(false);
+        w.frame();
+        w.frame();
+        let moved = bars.rect(LayoutBar::TopRight).unwrap();
+        // its glass at its left end, short of its first button
+        let glass = pos2(moved.x + 4.0, moved.y + moved.height / 2.0);
+        assert!(paper.contains(glass), "{paper:?} {glass:?}");
+        w.click(glass);
+        w.pen_tap(glass);
+        untouched(&w, "the moved bar");
+        // Edit Layout: the canvas takes nothing meanwhile, not even a stroke across its middle...
+        w.ui.editing_layout = true;
+        bars.set_editing(true);
+        w.frame();
+        w.pen_stroke(pos2(400.0, 380.0), pos2(600.0, 380.0), 10);
+        w.mouse_stroke(pos2(400.0, 420.0), pos2(600.0, 420.0), 10);
+        untouched(&w, "a stroke while Edit Layout is on");
+        // ...and Layouts on its row (opening the list), a press on the list, then Done
+        let row = 750.0 - 28.0 - 22.0;
+        let layouts = pos2(500.0 - 135.0 + 45.0, row);
+        assert!(paper.contains(layouts), "{paper:?} {layouts:?}");
+        w.click(layouts);
+        w.frame();
+        w.click(pos2(500.0 - 174.0, row - 22.0 - 12.0 - 26.0));
+        untouched(&w, "Edit Layout's row and its list");
+        w.click(pos2(500.0 + 135.0 - 45.0, row));
+        assert!(!w.ui.editing_layout, "Done ends it");
+        untouched(&w, "Done");
+        // the Layers panel in a window of its own, dragged by its strip
+        let layout = Arc::clone(&w.ui.floating.layout);
+        layout.open_at(LayoutPiece::Layers, 500.0, 200.0, 12.0);
+        layout.let_go();
+        w.frame();
+        let before = layout.shown(LayoutPiece::Layers).unwrap();
+        let strip = pos2(before.x + 70.0, before.y + 12.0);
+        assert!(paper.contains(strip), "{paper:?} {strip:?}");
+        w.mouse_stroke(strip, strip + vec2(80.0, 120.0), 8);
+        let after = layout.shown(LayoutPiece::Layers).unwrap();
+        assert_ne!((after.x, after.y), (before.x, before.y), "the window moved");
+        untouched(&w, "a window dragged by its strip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tab dragged out of a window of four: that tab comes out alone, and the other three stay
+    /// tabs of their window. (Each tab was known by its place across the strip, so the one sliding
+    /// into the place of one torn out was torn out too as the drag went on, and the window fell
+    /// apart.)
+    #[test]
+    fn a_tab_dragged_out_of_a_window_of_four_takes_only_itself() {
+        use procraft_core::LayoutPiece;
+        let (plugins, dir) = edit_layout_on("tabs");
+        let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
+        // (tall enough for the Adjustments menu's rows)
+        let Some(mut w) = Window::open_canvas(vec2(1300.0, 1000.0), (2600, 2000), prefs) else { return };
+        let layout = Arc::clone(&w.ui.floating.layout);
+        layout.open_at(LayoutPiece::Layers, 500.0, 150.0, 0.0);
+        layout.let_go();
+        w.frame();
+        let host = layout.shown(LayoutPiece::Layers).unwrap();
+        let middle = host.x + host.width * host.scale / 2.0;
+        for piece in [LayoutPiece::Brushes, LayoutPiece::Adjustments, LayoutPiece::Actions] {
+            layout.open_at(piece, middle, host.y + 5.0, 0.0);
+            layout.let_go();
+            w.frame();
+        }
+        let four = [LayoutPiece::Layers, LayoutPiece::Brushes, LayoutPiece::Adjustments, LayoutPiece::Actions];
+        assert_eq!(layout.tabs_of(LayoutPiece::Layers), four);
+        // the second tab, the brush library's, dragged down off the strip, Actions showing
+        let shown = layout.shown(LayoutPiece::Actions).unwrap();
+        let window = Rect::from_min_size(pos2(shown.x, shown.y), vec2(shown.width, shown.height) * shown.scale);
+        let cells = crate::panel::tab_cells(window, 4, usize::from(layout.look().fold));
+        let from = cells[1].center();
+        w.mouse_stroke(from, from + vec2(0.0, 200.0), 12);
+        let three = [LayoutPiece::Layers, LayoutPiece::Adjustments, LayoutPiece::Actions];
+        assert_eq!(layout.tabs_of(LayoutPiece::Layers), three);
+        assert!(layout.tabs_of(LayoutPiece::Brushes).is_empty());
+        let torn = layout.shown(LayoutPiece::Brushes).expect("the brush library in a window of its own");
+        assert!(torn.y > shown.y + 100.0, "{torn:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Artworks opened and left one after another in the same interface, as the app goes from one
+    /// to the next through the gallery: each painted on with its panels shown in turn, a picker
+    /// plugin's square drawn from it (the floating colour panel holds its session for that), then
+    /// left as the app leaves one. Nothing of the interface keeps a session left, so all of its
+    /// memory goes with it (once the brushes' sample strokes being drawn from it are done): one
+    /// kept is a whole artwork's state held for as long as the app runs.
+    #[test]
+    fn an_artwork_left_is_held_by_nothing_in_the_interface() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        let dir = std::env::temp_dir().join(format!("procraft-desktop-left-{}", std::process::id()));
+        for round in 0..20 {
+            w.stroke();
+            for open in [Popover::Colour, Popover::Brushes, Popover::Layers, Popover::Actions] {
+                w.ui.open = Some(open);
+                w.frame();
+            }
+            w.ui.open = None;
+            let plugins = Arc::clone(&w.ui.prefs.plugins);
+            w.ui.colours.set_picker(Some((plugins, Arc::clone(&w.session))));
+            w.frame();
+            // left as the app leaves it (saved, the interface told), the next one opened in its place
+            let left = Arc::downgrade(&w.session);
+            w.ui.closing(&w.session);
+            let saved = dir.join(round.to_string()).to_string_lossy().into_owned();
+            assert_eq!(Arc::clone(&w.session).save_to_leave(saved), procraft_core::Leaving::Left);
+            let next = CanvasSession::new(400, 300);
+            next.set_display_scale(1.0);
+            next.use_gpu(w.gpu.clone());
+            next.show_in(w.size.x as u32, w.size.y as u32);
+            w.ui.opened(&next, 1.0);
+            w.session = next;
+            w.frame();
+            let since = std::time::Instant::now();
+            while left.upgrade().is_some() && since.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(left.upgrade().is_none(), "round {round}: the artwork left is still held");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Layers held from another artwork and let go over this one's canvas land above its current
+    /// layer with the import card up, its name the top one's; one comes ready to move (Transform
+    /// on), several don't, as several pictures brought in at once don't.
+    #[test]
+    fn layers_brought_in_from_another_artwork_show_the_import_card_and_one_comes_ready_to_move() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        let other = CanvasSession::new(400, 300);
+        other.set_display_scale(1.0);
+        other.use_gpu(w.gpu.clone());
+        other.show_in(w.size.x as u32, w.size.y as u32);
+        let mut rgba = vec![0u8; 400 * 300 * 4];
+        for y in 100..150 {
+            for x in 50..120 {
+                rgba[(y * 400 + x) * 4..][..4].copy_from_slice(&[200, 0, 0, 255]);
+            }
+        }
+        let red = other.paste(procraft_core::ThumbnailImage { width: 400, height: 300, rgba }).unwrap();
+        assert!(other.rename_layer(red, "Red block".to_owned()));
+        let mid = w.ui.canvas_rect.center();
+        let held = |id| {
+            crate::held_layers::Held::new(
+                other.lift_layers(id).unwrap(),
+                id,
+                Some("elsewhere".to_owned()),
+                None,
+                vec2(10.0, 10.0),
+            )
+        };
+        let one = held(red);
+        let before = w.session.layers().len();
+        w.ui.drop_held(&w.session, &one, mid);
+        assert_eq!(w.session.layers().len(), before + 1);
+        assert_eq!(w.session.layers()[0].name, "Red block");
+        assert!(w.ui.export_card.busy(), "the import card is up");
+        assert!(w.ui.transform.on, "one layer comes ready to move");
+        // the card shows its check and goes
+        let since = std::time::Instant::now();
+        while w.ui.export_card.busy() && since.elapsed() < std::time::Duration::from_secs(5) {
+            w.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!w.ui.export_card.busy(), "the import card went");
+        // two layers at once: the move under way is kept, and they land without Transform
+        let blue = other
+            .paste(procraft_core::ThumbnailImage { width: 400, height: 300, rgba: [0, 0, 200, 255].repeat(400 * 300) })
+            .unwrap();
+        assert!(other.select_layer(blue) && other.pick_layer(red));
+        let two = held(blue);
+        assert_eq!(two.items, 2);
+        w.ui.drop_held(&w.session, &two, mid);
+        assert_eq!(w.session.layers().len(), before + 3);
+        assert!(!w.ui.transform.on, "several land as they are");
+        assert!(w.ui.export_card.busy());
+    }
+
+    /// Paste lands ready to move (Transform on), as a picture brought in does, its layer named
+    /// "Inserted Image"; a copy of what is selected put back (Duplicate) is named "From selection"
+    /// and just placed.
+    #[test]
+    fn a_paste_comes_ready_to_move_and_a_duplicated_selection_just_lands() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.stroke();
+        let painted = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
+        w.ui.clipboard = w.session.copy_layer();
+        assert!(w.ui.clipboard.is_some());
+        let before = w.session.layers().len();
+        w.ui.paste_own(&w.session, false);
+        w.frame();
+        let top = w.session.layers().into_iter().find(|l| l.current).unwrap();
+        assert_eq!(w.session.layers().len(), before + 1);
+        assert_eq!(top.name, "Inserted Image");
+        assert!(w.ui.transform.on, "the paste is ready to move");
+        // a second paste keeps the first move and moves the new layer
+        w.ui.paste_own(&w.session, false);
+        assert!(w.ui.transform.on);
+        assert_eq!(w.session.layers().len(), before + 2);
+        w.ui.transform.end(&w.session, true);
+        // Duplicate of a selection: named for it, no Transform
+        assert!(w.session.select_layer(painted));
+        assert!(w.session.select_layer_contents(painted));
+        w.ui.duplicate_current(&w.session);
+        let copy = w.session.layers().into_iter().find(|l| l.current).unwrap();
+        assert_eq!(copy.name, "From selection");
+        assert!(!w.ui.transform.on);
+    }
+
+    /// A pen tap on a text layer's text edits it, its layer made current, nothing asked; one off
+    /// all text asks to rasterize, only once the pen lifts (it asked as the pen landed, wherever).
+    #[test]
+    fn a_tap_on_text_edits_it_and_one_off_it_asks_to_rasterize_as_it_lifts() {
+        let text = |words: &str, y: f32| procraft_core::TextInfo {
+            text: words.to_owned(),
+            font: "inter".to_owned(),
+            style: "Regular".to_owned(),
+            size: 40.0,
+            kerning: 0.0,
+            tracking: 0.0,
+            leading: 0.0,
+            baseline: 0.0,
+            opacity: 1.0,
+            align: procraft_core::TextAlignment::Left,
+            underline: false,
+            outline: false,
+            vertical: false,
+            all_caps: false,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            x: 40.0,
+            y,
+            width: 0.0,
+            runs: Vec::new(),
+        };
+        // two text layers, the upper one current
+        let open = || -> Option<(Window, u64, u64)> {
+            let mut w = Window::open(vec2(1180.0, 820.0), true)?;
+            let lower = w.session.text_begin(None, text("Lower", 200.0)).unwrap();
+            w.session.text_end(true);
+            let upper = w.session.text_begin(None, text("Upper", 40.0)).unwrap();
+            w.session.text_end(true);
+            w.frame();
+            Some((w, lower, upper))
+        };
+        let screen = |w: &Window, x: f32, y: f32| {
+            let m = w.session.view_matrix();
+            pos2(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+        };
+        let middle = |w: &Window, id: u64| {
+            let b = procraft_core::text_box(w.session.layer_text(id).unwrap());
+            screen(w, b[0] + b[2] / 2.0, b[1] + b[3] / 2.0)
+        };
+        let current = |w: &Window| w.session.layers().into_iter().find(|l| l.current).map(|l| l.id);
+        // on the lower text: it is edited, made current, and nothing is asked
+        let Some((mut w, lower, upper)) = open() else { return };
+        assert_eq!(current(&w), Some(upper));
+        w.pen_tap(middle(&w, lower));
+        assert!(w.ui.text.editing(), "the text touched is edited");
+        assert_eq!(current(&w), Some(lower));
+        assert_eq!(w.session.editing_text(), Some(lower));
+        assert!(!w.ui.text.asks_rasterize());
+        // off all text: nothing as the pen lands, the question as it lifts
+        let Some((mut w, _, upper)) = open() else { return };
+        let off = screen(&w, 200.0, 150.0);
+        w.hover(off);
+        w.pen(TouchPhase::Started, off);
+        w.frame();
+        assert!(!w.ui.text.asks_rasterize(), "nothing is asked as the pen lands");
+        w.pen(TouchPhase::Ended, off);
+        w.frame();
+        assert!(w.ui.text.asks_rasterize());
+        assert!(!w.ui.text.editing());
+        assert_eq!(current(&w), Some(upper));
     }
 }

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -17,6 +18,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.paddingFromBaseline
@@ -78,11 +81,13 @@ fun <T : Any> Alert(
     onAction: (T) -> Unit,
     icon: ImageVector? = null,
     destructive: Boolean = true,
-    cancel: String = "Cancel",
+    cancel: String = tr("Cancel"),
     extra: String? = null,
     onExtra: (T) -> Unit = {},
     first: ((T) -> Unit)? = null,
     alone: Boolean = false,
+    field: String? = null,
+    onField: (String) -> Unit = {},
 ) {
     val last = remember { arrayOfNulls<Any>(1) }
     if (value != null) last[0] = value
@@ -103,6 +108,8 @@ fun <T : Any> Alert(
     ) {
         Box(
             Modifier.fillMaxSize().background(Color.Black.copy(alpha = ALERT_DIM * shown))
+                // (asking for a name, above the keyboard as it comes up, and high in the screen)
+                .then(if (field != null) Modifier.imePadding() else Modifier)
                 // nothing under it is touched while it is up, and a tap beside the panel cancels
                 .pointerInput(Unit) {
                     awaitEachGesture {
@@ -110,40 +117,57 @@ fun <T : Any> Alert(
                         if (waitForUpOrCancellation() != null) cancelling.value?.invoke()
                     }
                 },
-            contentAlignment = Alignment.Center,
+            contentAlignment = if (field != null) androidx.compose.ui.BiasAlignment(0f, -0.5f) else Alignment.Center,
         ) {
             val buttons = if (alone) 1 else if (extra != null) 3 else 2
             val need = AlertButtonWidth * buttons + AlertButtonGap * (buttons - 1) + AlertSide * 2
             val measurer = androidx.compose.ui.text.rememberTextMeasurer()
             val density = androidx.compose.ui.platform.LocalDensity.current
             val said = message(kept)
+            val titled = with(density) {
+                measurer.measure(title(kept), androidx.compose.ui.text.TextStyle(fontSize = 26.sp, fontWeight = FontWeight.Bold)).size.width.toDp() +
+                    if (icon != null) 32.dp else 0.dp
+            }
             val words = with(density) {
                 val m = if (said.isEmpty()) 0 else measurer.measure(said, androidx.compose.ui.text.TextStyle(fontSize = 16.sp, lineHeight = 20.sp)).size.width
-                val t = measurer.measure(title(kept), androidx.compose.ui.text.TextStyle(fontSize = 26.sp, fontWeight = FontWeight.Bold)).size.width
-                maxOf(m.toDp(), t.toDp() + if (icon != null) 32.dp else 0.dp)
+                maxOf(m.toDp(), titled)
             }
             val width = (words + AlertTextSide * 2).coerceIn(need, maxOf(AlertMostWidth, need))
+            // a title wider than the panel at its widest goes onto a second line, rather than cut off
+            val titleWraps = titled > width - AlertSide * 2
             Column(
                 Modifier.width(width).graphicsLayer {
                     alpha = shown
                     val k = ALERT_START_SCALE + (1f - ALERT_START_SCALE) * shown
                     scaleX = k
                     scaleY = k
-                }.clip(RoundedCornerShape(24.dp)).background(AlertFill).border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(24.dp))
+                }.liquidGlassMenu(24.dp, overPanel = true)
                     // a tap on the panel itself is not one beside it
                     .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }
                     .padding(start = AlertSide, end = AlertSide, top = 21.dp, bottom = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Row(Modifier.height(31.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(if (titleWraps) Modifier.heightIn(min = 31.dp) else Modifier.height(31.dp), verticalAlignment = Alignment.CenterVertically) {
                     icon?.let {
                         Icon(it, contentDescription = null, tint = Pc.Accent, modifier = Modifier.size(24.dp))
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(title(kept), color = AlertInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(title(kept), color = AlertInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = if (titleWraps) 2 else 1, textAlign = TextAlign.Center)
                 }
                 Spacer(Modifier.height(13.dp))
                 said.takeIf { it.isNotEmpty() }?.let { Text(it, color = AlertInk, fontSize = 16.sp, lineHeight = 20.sp, textAlign = TextAlign.Center) }
+                // a field for a name (a layout saved or renamed), when there is one
+                field?.let { text ->
+                    androidx.compose.foundation.text.BasicTextField(
+                        text,
+                        onValueChange = onField,
+                        singleLine = true,
+                        textStyle = androidx.compose.ui.text.TextStyle(color = AlertInk, fontSize = 17.sp),
+                        cursorBrush = androidx.compose.ui.graphics.SolidColor(Pc.Accent),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = AlertTextSide - AlertSide).height(40.dp)
+                            .clip(RoundedCornerShape(10.dp)).background(AlertCancelFill).padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
                 Spacer(Modifier.height(27.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AlertButtonGap)) {
                     // a first choice of three, blue too (a tap outside still cancels), or Cancel; a
@@ -194,15 +218,20 @@ private data class CardShown(val progress: Float, val done: Boolean, val detail:
  */
 @Composable
 fun ExportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ExportShown?, onCancel: () -> Unit) =
-    ProgressCard(shown?.let { CardShown(it.progress, it.done) }, "Exporting", PcIcons.TabShare, onCancel)
+    ProgressCard(shown?.let { CardShown(it.progress, it.done) }, tr("Exporting"), PcIcons.TabShare, onCancel)
 
 /**
  * The card over everything while a file is brought in ([shown] not null): as the export card, with
- * "Importing" after the import glyph and the file's name under it.
+ * "Importing" after the import glyph and the file's name under it; "Importing brushes" and the
+ * file's size too while a plugin's brush engine reads it.
  */
 @Composable
-fun ImportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ImportShown?, onCancel: () -> Unit) =
-    ProgressCard(shown?.let { CardShown(it.progress, it.done, it.name) }, "Importing", PcIcons.TabImport, onCancel)
+fun ImportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ImportShown?, onCancel: () -> Unit) {
+    // the title kept as the card goes, as the rest of what it shows is
+    val title = remember { arrayOf(tr("Importing")) }
+    if (shown != null) title[0] = shown.title
+    ProgressCard(shown?.let { CardShown(it.progress, it.done, it.name) }, title[0], PcIcons.TabImport, onCancel)
+}
 
 /**
  * The card over everything while the gallery is searched for lost artworks ([progress] not null):
@@ -210,7 +239,7 @@ fun ImportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewMo
  */
 @Composable
 fun RecoveryProgress(progress: Float?, done: Boolean) = ProgressCard(
-    progress?.let { CardShown(it, done, "Looking for lost or corrupted artworks") }, "Gallery Recovery", PcIcons.TabImport, null,
+    progress?.let { CardShown(it, done, tr("Looking for lost or corrupted artworks")) }, tr("Gallery Recovery"), PcIcons.TabImport, null,
 )
 
 @Composable
@@ -220,10 +249,10 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
     val appear by animateFloatAsState(
         if (shown != null) 1f else 0f,
         if (shown != null) tween(300, easing = Motion.EaseInOut) else tween(350, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)),
-        label = "export card",
+        label = tr("export card"),
     )
     val kept = last[0] ?: return
-    val check by animateFloatAsState(if (kept.done) 1f else 0f, tween(EXPORT_CHECK_DRAW_MS), label = "export check")
+    val check by animateFloatAsState(if (kept.done) 1f else 0f, tween(EXPORT_CHECK_DRAW_MS), label = tr("export check"))
     if (appear <= 0f) return
     PcPopup(
         textScale = MATCHED_POPUP_TEXT,
@@ -242,7 +271,7 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
                     val k = ALERT_START_SCALE + (1f - ALERT_START_SCALE) * appear
                     scaleX = k
                     scaleY = k
-                }.clip(RoundedCornerShape(24.dp)).background(AlertFill).border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(24.dp))
+                }.liquidGlassMenu(24.dp, overPanel = true)
                     .padding(start = 17.dp, end = 17.dp, top = 21.dp + if (kept.detail != null) ImportTitleDrop else 0.dp, bottom = 15.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -306,7 +335,7 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
                 }
                 Spacer(Modifier.height(if (onCancel != null) 22.dp else 7.dp))
                 if (onCancel != null) {
-                    AlertButton("Cancel", AlertCancelFill, AlertCancelInk, Modifier.fillMaxWidth()) { if (shown != null && !kept.done) onCancel() }
+                    AlertButton(tr("Cancel"), AlertCancelFill, AlertCancelInk, Modifier.fillMaxWidth()) { if (shown != null && !kept.done) onCancel() }
                 }
             }
         }
@@ -321,14 +350,14 @@ private fun AlertButton(label: String, fill: Color, ink: Color, modifier: Modifi
 }
 
 /** How well a PDF keeps its pictures: JPEG at these qualities, or exactly. */
-enum class PdfQuality(val label: String, val jpeg: Int) { GOOD("Good", 60), BETTER("Better", 85), BEST("Best", 100) }
+enum class PdfQuality(val label: String, val jpeg: Int) { GOOD(tr("Good"), 60), BETTER(tr("Better"), 85), BEST(tr("Best"), 100) }
 
 /** Asks how well a PDF keeps its pictures while [open]: Good, Better or Best. */
 @Composable
 fun PdfQualityAlert(open: Boolean, onCancel: () -> Unit, onPick: (PdfQuality) -> Unit) {
     Alert(
         if (open) Unit else null,
-        title = { "PDF quality" },
+        title = { tr("PDF quality") },
         message = { "" },
         action = PdfQuality.BEST.label,
         onCancel = onCancel,

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -70,7 +71,9 @@ fun TimeLapseReplay(vm: CanvasViewModel) {
     var index by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
     var shown by remember { mutableStateOf<ImageBitmap?>(null) }
+    // a frame that couldn't be read, and whether it is kept (then this device can't decode it)
     var unreadable by remember { mutableStateOf(false) }
+    var missing by remember { mutableStateOf(false) }
     BackHandler { vm.timeLapseReplaying = false }
     // play, frame by frame, until the end or a scrub
     LaunchedEffect(scrubbing) {
@@ -83,8 +86,20 @@ fun TimeLapseReplay(vm: CanvasViewModel) {
     // skipped, and those read still show
     LaunchedEffect(Unit) {
         snapshotFlow { index }.conflate().collect { i ->
-            val image = withContext(Dispatchers.IO) { vm.timeLapseFrame(i)?.asImageBitmap() }
-            if (image != null) shown = image else unreadable = true
+            // a plain picture of its own (never one recycled or changed later), its upload to the GPU
+            // started here, off the main thread, so the frame shown is always whole
+            val image = withContext(Dispatchers.IO) {
+                vm.timeLapseFrame(i)?.let { b ->
+                    val plain = if (b.config == android.graphics.Bitmap.Config.ARGB_8888 && !b.isMutable) b else b.copy(android.graphics.Bitmap.Config.ARGB_8888, false)?.also { b.recycle() }
+                    plain?.apply { prepareToDraw() }?.asImageBitmap()
+                }
+            }
+            if (image != null) {
+                shown = image
+            } else if (!unreadable) {
+                unreadable = true
+                missing = withContext(Dispatchers.IO) { !vm.timeLapseFrameKept(i) }
+            }
         }
     }
     Box(
@@ -105,19 +120,20 @@ fun TimeLapseReplay(vm: CanvasViewModel) {
     ) {
         shown?.let {
             // edge to edge, under the header
-            Image(it, contentDescription = "Time-lapse", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+            Image(it, contentDescription = tr("Time-lapse"), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
         }
-        val empty = if (count == 0) "Nothing recorded yet" else "The time-lapse can't be read on this device".takeIf { unreadable && shown == null }
+        val why = if (missing) CanvasViewModel.TIME_LAPSE_MISSING.removeSuffix(".") else tr("The time-lapse can't be read on this device")
+        val empty = if (count == 0) tr("Nothing recorded yet") else why.takeIf { unreadable && shown == null }
         if (empty != null) Text(empty, color = Color(0xFF8E8E93), fontSize = 17.sp, modifier = Modifier.align(Alignment.Center))
         // the time into the replay, in frames past the second
         val frames = index
         val seconds = frames / TimeLapse.FPS
         val time = "%02d:%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60, frames % TimeLapse.FPS)
-        ToolHeader("Time-lapse Replay", listOf(ToolButton(time)), onDone = { vm.timeLapseReplaying = false }, colors = if (Pc.light) DarkToolHeader else LightToolHeader)
+        ToolHeader(tr("Time-lapse Replay"), listOf(ToolButton(time)), onDone = { vm.timeLapseReplaying = false }, colors = if (Pc.light) DarkToolHeader else LightToolHeader)
         // how far it has played
         Box(Modifier.padding(top = ToolHeaderHeight).fillMaxWidth().height(4.dp)) {
             val f = if (count > 1) index / (count - 1).toFloat() else 1f
-            Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(4.dp).background(Color(0xFF0076FD)))
+            Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(4.dp).background(Pc.tinted(Color(0xFF0076FD))))
         }
     }
 }

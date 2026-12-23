@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -69,7 +70,7 @@ private val PanelEdge get() = if (Pc.light) Color(0xFFDADADA) else Color(0xFF363
 private val SegmentTrack get() = if (Pc.light) Color(0xFFD5D5D5) else Color(0xFF3C3C3C)
 private val CapsuleFill get() = if (Pc.light) Color(0xFFFBFBFB) else Color(0xFF1A1A1A)
 private val CapsuleEdge get() = if (Pc.light) Color(0xFFE0E0E0) else Color(0xFF373737)
-private val DoneBlue = Color(0xFF0190FF)
+private val DoneBlue get() = Pc.tinted(Color(0xFF0190FF))
 
 /**
  * Sharing the layers as an animation: the frames playing, the settings (the size, the frame rate,
@@ -109,7 +110,7 @@ fun AnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
                 exporting = false
                 if (file != null) {
                     vm.endAnimatedExport()
-                    shareFile(context, file, format.mime)
+                    offerToShare(vm, context, listOf(file), format.mime)
                 }
             }
         },
@@ -122,22 +123,23 @@ fun AnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
                 frames = loaded
                 shown = 0
             }
-            LaunchedEffect(frames) {
-                while (frames.size > 1) {
+            // (still while the app is away)
+            LaunchedEffect(frames, vm.inFront) {
+                while (vm.inFront && frames.size > 1) {
                     delay(1000L / CanvasViewModel.ANIMATION_FPS)
                     shown = (shown + 1) % frames.size
                 }
             }
-            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = "Preview", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = tr("Preview"), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
         },
     ) {
-        Segments(listOf("Max Resolution", "Web Ready"), if (webReady) 1 else 0) { webReady = it == 1 }
+        Segments(listOf(tr("Max Resolution"), tr("Web Ready")), if (webReady) 1 else 0) { webReady = it == 1 }
         FpsSlider(fpsAt, exportFpsLabel(fps)) { fpsAt = it }
         if (format == CanvasViewModel.Animated.GIF) {
-            SettingRow("Dithering", dither) { dither = it }
-            SettingRow("Per frame color palette", perFramePalette) { perFramePalette = it }
+            SettingRow(tr("Dithering"), dither) { dither = it }
+            SettingRow(tr("Per frame color palette"), perFramePalette) { perFramePalette = it }
         }
-        if (canTransparent) SettingRow("Transparent background", transparent) { transparent = it }
+        if (canTransparent) SettingRow(tr("Transparent background"), transparent) { transparent = it }
     }
 }
 
@@ -187,7 +189,7 @@ private fun ExportScreen(
                     Icon(PcIcons.ChevronLeft, contentDescription = null, tint = TitleInk, modifier = Modifier.size(28.dp))
                 }
                 // on two lines, as there
-                Text("Export\nSettings", color = TitleInk, fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 29.sp)
+                Text(tr("Export\nSettings"), color = TitleInk, fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 29.sp)
             }
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 16.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -195,7 +197,7 @@ private fun ExportScreen(
                 Modifier.height(43.dp).clip(CircleShape).background(CapsuleFill).border(1.dp, CapsuleEdge, CircleShape).clickable(onClick = onCancel).padding(horizontal = 13.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("Cancel", color = Color(0xFFA5A5A5), fontSize = 17.sp)
+                Text(tr("Cancel"), color = Color(0xFFA5A5A5), fontSize = 17.sp)
             }
             Spacer(Modifier.width(13.dp))
             Box(
@@ -203,7 +205,7 @@ private fun ExportScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 // while it exports the card over the screen shows how far it has come
-                Icon(PcIcons.DoneTick, contentDescription = "Export", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                Icon(PcIcons.DoneTick, contentDescription = tr("Export"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
         if (wide || settingsOpen) {
@@ -247,7 +249,7 @@ fun ModelAnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
                 exporting = false
                 if (file != null) {
                     vm.modelAnimatedExport = null
-                    shareFile(context, file, format.mime)
+                    offerToShare(vm, context, listOf(file), format.mime)
                 }
             }
         },
@@ -259,29 +261,30 @@ fun ModelAnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
                 frames = vm.turntablePreview(side / 2, PREVIEW_FPS)
                 shown = 0
             }
-            LaunchedEffect(frames) {
-                while (frames.size > 1) {
+            // (still while the app is away)
+            LaunchedEffect(frames, vm.inFront) {
+                while (vm.inFront && frames.size > 1) {
                     delay(1000L / PREVIEW_FPS)
                     shown = (shown + 1) % frames.size
                 }
             }
-            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = "Preview", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = tr("Preview"), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
         },
     ) {
         val t = vm.turntable
-        Segments(listOf("720p", "1080p", "4K", "Square"), vm.turntableSize) { vm.turntableSize = it }
+        Segments(listOf("720p", "1080p", "4K", tr("Square")), vm.turntableSize) { vm.turntableSize = it }
         Spacer(Modifier.height(14.5.dp))
         Column(Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(14.dp)).background(ChoiceFill)) {
-            ChoiceRow("Animated rotate", !t.swing) { vm.turntable = t.copy(swing = false) }
-            ChoiceRow("Animated swing", t.swing) { vm.turntable = t.copy(swing = true) }
+            ChoiceRow(tr("Animated rotate"), !t.swing) { vm.turntable = t.copy(swing = false) }
+            ChoiceRow(tr("Animated swing"), t.swing) { vm.turntable = t.copy(swing = true) }
         }
         Spacer(Modifier.height(26.dp))
         val seconds = if (t.seconds < 1f) "%.1f".format(t.seconds) else "${t.seconds.roundToInt()}"
-        TurntableSlider("Animation duration", seconds, (t.seconds - 0.5f) / 4.5f) { vm.turntable = vm.turntable.copy(seconds = 0.5f + it * 4.5f) }
-        TurntableSlider("Zoom distance", "${(t.zoom * 100).roundToInt()}%", t.zoom) { vm.turntable = vm.turntable.copy(zoom = it) }
-        TurntableSlider("Ease", "${(t.ease * 100).roundToInt()}%", t.ease) { vm.turntable = vm.turntable.copy(ease = it) }
+        TurntableSlider(tr("Animation duration"), seconds, (t.seconds - 0.5f) / 4.5f) { vm.turntable = vm.turntable.copy(seconds = 0.5f + it * 4.5f) }
+        TurntableSlider(tr("Zoom distance"), "${(t.zoom * 100).roundToInt()}%", t.zoom) { vm.turntable = vm.turntable.copy(zoom = it) }
+        TurntableSlider(tr("Ease"), "${(t.ease * 100).roundToInt()}%", t.ease) { vm.turntable = vm.turntable.copy(ease = it) }
         Spacer(Modifier.height(10.dp))
-        SettingRow("Show environment", t.environment) { vm.turntable = vm.turntable.copy(environment = it) }
+        SettingRow(tr("Show environment"), t.environment) { vm.turntable = vm.turntable.copy(environment = it) }
     }
 }
 
@@ -329,11 +332,15 @@ private val SliderTrack get() = if (Pc.light) Color(0xFFDDDDDD) else Color(0xFF3
 private fun FpsSlider(fraction: Float, value: String, onChange: (Float) -> Unit) {
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     val current by androidx.compose.runtime.rememberUpdatedState(fraction)
+    val pressed = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val glass = rememberIos26Glass(pressed.value)
     Box(Modifier.fillMaxWidth().height(FpsRowHeight)) {
-        Text("Frames per second", color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = FpsLabelX, top = FpsLabelY))
+        Text(tr("Frames per second"), color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = FpsLabelX, top = FpsLabelY))
         Text(value, color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopEnd).padding(end = FpsValueRight, top = FpsLabelY))
         androidx.compose.foundation.Canvas(
-            Modifier.fillMaxWidth().height(28.dp).offset(y = FpsTrackY - 14.dp).pointerInput(Unit) {
+            Modifier.fillMaxWidth().height(28.dp).offset(y = FpsTrackY - 14.dp)
+                .trackGlassPress(true) { pressed.value = it }
+                .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
@@ -352,19 +359,20 @@ private fun FpsSlider(fraction: Float, value: String, onChange: (Float) -> Unit)
             val y = size.height / 2f
             val thick = 3.dp.toPx()
             val (left, right) = 18.dp.toPx() to size.width - 18.dp.toPx()
-            // the knob's middle from 22.5 in to 23 in
             val (x0, x1) = 22.5.dp.toPx() to size.width - 23.dp.toPx()
             val x = x0 + (x1 - x0) * current.coerceIn(0f, 1f)
             val corner = androidx.compose.ui.geometry.CornerRadius(thick / 2f)
             drawRoundRect(FpsTrack, androidx.compose.ui.geometry.Offset(left, y - thick / 2f), androidx.compose.ui.geometry.Size(right - left, thick), corner)
             drawRoundRect(Pc.Accent, androidx.compose.ui.geometry.Offset(left, y - thick / 2f), androidx.compose.ui.geometry.Size(x - left, thick), corner)
-            // 16 x 10, corners 4, over a faint shadow
-            val (w, h) = 16.dp.toPx() to 10.dp.toPx()
-            val knob = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                color = android.graphics.Color.WHITE
-                setShadowLayer(1.5.dp.toPx(), 0f, 1.dp.toPx(), 0x30000000)
-            }
-            drawContext.canvas.nativeCanvas.drawRoundRect(x - w / 2f, y - h / 2f, x + w / 2f, y + h / 2f, 4.dp.toPx(), 4.dp.toPx(), knob)
+            drawIos26GlassSliderKnob(
+                center = androidx.compose.ui.geometry.Offset(x, y),
+                baseWidth = 22.dp.toPx(),
+                baseHeight = 13.dp.toPx(),
+                glass = glass,
+                accentColor = Pc.Accent,
+                trackColor = FpsTrack,
+                trackHeight = thick,
+            )
         }
     }
 }
@@ -401,11 +409,15 @@ private fun ChoiceRow(label: String, chosen: Boolean, onChoose: () -> Unit) {
 private fun TurntableSlider(label: String, value: String, fraction: Float, onChange: (Float) -> Unit) {
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     val current by androidx.compose.runtime.rememberUpdatedState(fraction)
+    val pressed = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val glass = rememberIos26Glass(pressed.value)
     Box(Modifier.padding(start = 8.dp, end = 8.dp).fillMaxWidth().height(66.dp)) {
         Text(label, color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 6.dp))
         Text(value, color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 6.dp))
         androidx.compose.foundation.Canvas(
-            Modifier.fillMaxWidth().height(28.dp).align(Alignment.BottomStart).offset(y = (-8).dp).pointerInput(Unit) {
+            Modifier.fillMaxWidth().height(28.dp).align(Alignment.BottomStart).offset(y = (-8).dp)
+                .trackGlassPress(true) { pressed.value = it }
+                .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
@@ -427,8 +439,15 @@ private fun TurntableSlider(label: String, value: String, fraction: Float, onCha
             val x = inset + (size.width - 2 * inset) * current.coerceIn(0f, 1f)
             drawRoundRect(SliderTrack, androidx.compose.ui.geometry.Offset(inset, y - thick / 2f), androidx.compose.ui.geometry.Size(size.width - 2 * inset, thick), androidx.compose.ui.geometry.CornerRadius(thick / 2f))
             drawRoundRect(Pc.Accent, androidx.compose.ui.geometry.Offset(inset, y - thick / 2f), androidx.compose.ui.geometry.Size(x - inset, thick), androidx.compose.ui.geometry.CornerRadius(thick / 2f))
-            val (w, h) = 26.dp.toPx() to 16.dp.toPx()
-            drawRoundRect(Color.White, androidx.compose.ui.geometry.Offset(x - w / 2f, y - h / 2f), androidx.compose.ui.geometry.Size(w, h), androidx.compose.ui.geometry.CornerRadius(h / 2f))
+            drawIos26GlassSliderKnob(
+                center = androidx.compose.ui.geometry.Offset(x, y),
+                baseWidth = 26.dp.toPx(),
+                baseHeight = 16.dp.toPx(),
+                glass = glass,
+                accentColor = Pc.Accent,
+                trackColor = SliderTrack,
+                trackHeight = thick,
+            )
         }
     }
 }

@@ -1,0 +1,325 @@
+From 80c8dca5a00c6884d84e70ecb830af18bb1c0e0e Mon Sep 17 00:00:00 2001
+From: Xtuez <xtuez@local>
+Date: Tue, 15 Dec 2026 17:57:55 +0700
+Subject: [PATCH] Custom mods on v0.0.5-beta
+
+---
+ crates/core/src/project.rs | 164 ++++++++++++++++++++++++++++++++-----
+ 1 file changed, 145 insertions(+), 19 deletions(-)
+
+diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
+index 2e05bd8a..8b482c45 100644
+--- a/crates/core/src/project.rs
++++ b/crates/core/src/project.rs
+@@ -159,6 +159,7 @@ pub(crate) struct SaveSnapshot {
+     reading: Vec<(LayerId, procraft_gpu::Readback)>,
+     /// Layers still the PNG files they were opened from (not shown yet), written as they are.
+     files: Vec<(LayerId, Vec<u8>)>,
++    empty_layers: std::collections::HashSet<LayerId>,
+     composite: Option<procraft_gpu::Readback>,
+     /// Not shown yet, with no thumbnail in the folder: one made from its top picture, for the
+     /// gallery until the canvas draws its own.
+@@ -173,7 +174,7 @@ pub(crate) struct SaveSnapshot {
+ /// How much of a save's layers may still be on their way back from the GPU when the lock is let
+ /// go; past it they are read (and those unchanged let go) under it. Small in tests, so their
+ /// saves go both ways.
+-const READ_AFTER_LOCK: usize = if cfg!(test) { 64 << 10 } else { 256 << 20 };
++const READ_AFTER_LOCK: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+ 
+ /// What the last saves wrote: the folder, and a hash of each layer's pixels, so layers that
+ /// haven't changed aren't written again.
+@@ -285,9 +286,7 @@ impl crate::State {
+         let mut changed_ids = Vec::new();
+         // shown but its canvas still being made (on another thread): made now, so the save has its
+         // picture for the gallery
+-        if self.gpu.is_some() && self.canvas.is_none() {
+-            self.ensure_canvas();
+-        }
++        let mut empty_layers = std::collections::HashSet::new();
+         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+             canvas.render(gpu, &mut self.doc, None);
+             let changed_now = canvas.take_changed();
+@@ -295,6 +294,10 @@ impl crate::State {
+             let mut read_all = || -> Result<(), MobileError> {
+                 // the layers with pixels (a group has none of its own)
+                 for id in self.doc.pixel_layer_ids() {
++                    if canvas.is_empty_layer(id) {
++                        empty_layers.insert(id);
++                        continue;
++                    }
+                     // unchanged since it was read or saved, its file there: left as it is, unread
+                     if !changed_now.contains(&id) && known.contains_key(&id) && layer_path(dir, id).exists() {
+                         continue;
+@@ -328,6 +331,18 @@ impl crate::State {
+                             files.push((*id, bytes.clone()));
+                         }
+                     }
++                    Opened::File(path) => {
++                        let dest = layer_path(dir, *id);
++                        if path != &dest
++                            && (!dest.exists()
++                                || fs::metadata(path).map(|m| m.len()).unwrap_or(0)
++                                    != fs::metadata(&dest).map(|m| m.len()).unwrap_or(1))
++                        {
++                            if let Ok(bytes) = fs::read(path) {
++                                files.push((*id, bytes));
++                            }
++                        }
++                    }
+                     Opened::Pixels(rgba) => layers.extend(changed(*id, rgba.clone())),
+                 }
+             }
+@@ -337,7 +352,7 @@ impl crate::State {
+                 let (w, h) = (self.doc.width(), self.doc.height());
+                 unshown = self.pending_pixels.iter().rev().find_map(|(_, layer)| match layer {
+                     Opened::Pixels(rgba) => Some(thumbnail(rgba, w, h, THUMBNAIL_SIDE)),
+-                    Opened::Png(_) => None,
++                    _ => None,
+                 });
+             }
+         }
+@@ -349,6 +364,7 @@ impl crate::State {
+             layers,
+             reading,
+             files,
++            empty_layers,
+             composite,
+             unshown,
+             model,
+@@ -455,7 +471,7 @@ impl CanvasSession {
+ /// Writes a save into `dir` (made if missing): the layers that changed since the last save there,
+ /// the thumbnail and the document.
+ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Result<(), MobileError> {
+-    let SaveSnapshot { file, mut layers, reading, files, composite, unshown, model, gpu, reference_picture, .. } =
++    let SaveSnapshot { file, mut layers, reading, files, empty_layers, composite, unshown, model, gpu, reference_picture, .. } =
+         snapshot;
+     // what was still on its way back: those unchanged since the last save there are let go
+     for (id, read) in reading {
+@@ -523,7 +539,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
+             let (tw, th, small) = thumbnail(&rgba, pw, ph, THUMBNAIL_SIDE);
+             stage(write_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, &mut staged)?;
+         } else if let Some((tw, th, mut small)) =
+-            composite.map(|rgba| thumbnail(&rgba, w, h, THUMBNAIL_SIDE)).or(unshown)
++            composite.as_ref().map(|rgba| thumbnail(rgba, w, h, THUMBNAIL_SIDE)).or(unshown)
+         {
+             // the gallery shows it in the artwork's colours (a CMYK canvas's: as its press prints them)
+             if let Some(table) = proof_table(&file.document) {
+@@ -532,6 +548,15 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
+             let icc = file.document.picture_icc();
+             stage(write_beside(&thumb, |p| write_png(p, tw, th, &small, &icc)), thumb, &mut staged)?;
+         }
++        if let Some(rgba) = composite.as_ref() {
++            let lz4_path = dir.join("composite.lz4");
++            let encoded = procraft_engine::applz4::encode(rgba);
++            stage(
++                write_beside(&lz4_path, |p| fs::write(p, &encoded).map_err(|e| file_error("writing the composite cache", e))),
++                lz4_path,
++                &mut staged,
++            )?;
++        }
+         // the Reference window's picture, unless the folder has it already
+         let picture_path = dir.join(crate::reference_window::REFERENCE_PICTURE);
+         if let Some(png) = reference_picture.as_deref()
+@@ -576,7 +601,10 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
+     // the document saying so is in place
+     saved.layers.retain(|id, _| file.document.layer(*id).is_some());
+     if let Ok(entries) = fs::read_dir(dir.join("layers")) {
+-        let keep: Vec<PathBuf> = file.document.layer_ids().map(|id| layer_path(dir, id)).collect();
++        let keep: Vec<PathBuf> = file.document.layer_ids()
++            .filter(|id| !empty_layers.contains(id))
++            .map(|id| layer_path(dir, id))
++            .collect();
+         for entry in entries.flatten() {
+             let path = entry.path();
+             if !keep.contains(&path) {
+@@ -678,15 +706,14 @@ impl CanvasSession {
+             if !path.exists() {
+                 continue;
+             }
+-            match fs::read(&path) {
+-                Ok(bytes) => pngs.push((layer.id, Opened::Png(bytes))),
+-                Err(e) => log::error!("layer {:?}: {e}", layer.id),
+-            }
++            pngs.push((layer.id, Opened::File(path)));
+         }
+         let scene = file.model.as_ref().map(|m| crate::scene3d::open_saved_model(&dir, m)).transpose()?;
+         let session = CanvasSession::with_document(doc, file.name, Vec::new());
+         // its files are as the last save left them: one unchanged since isn't written again
+         let reference_picture = fs::read(dir.join(crate::reference_window::REFERENCE_PICTURE)).ok();
++        let fast_composite_path = dir.join("composite.lz4");
++        let fast_composite = if fast_composite_path.exists() { Some(fast_composite_path) } else { None };
+         {
+             let mut saving = session.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
+             saving.opened(&dir);
+@@ -695,6 +722,7 @@ impl CanvasSession {
+         {
+             let mut st = session.shared.lock();
+             st.pending_pixels = pngs;
++            st.fast_composite = fast_composite;
+             st.info = file.info;
+             st.saved_view = file.view;
+             st.scene = scene;
+@@ -1129,7 +1157,7 @@ impl CanvasSession {
+                         let grey = rgba.as_chunks::<4>().0.iter().map(|&p| procraft_engine::document::mask_grey(p));
+                         masks.insert(l.id, grey.collect());
+                     }
+-                    LayerKind::Group => {}
++                    LayerKind::Group | LayerKind::Adjustment | LayerKind::Text(_) => {}
+                 }
+             }
+         }
+@@ -1281,6 +1309,7 @@ fn png_bytes(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u8>
+ pub(crate) enum Opened {
+     Pixels(Vec<u8>),
+     Png(Vec<u8>),
++    File(PathBuf),
+ }
+ 
+ impl Opened {
+@@ -1289,6 +1318,21 @@ impl Opened {
+         match self {
+             Opened::Pixels(rgba) => Ok(rgba),
+             Opened::Png(bytes) => decode_png(std::io::Cursor::new(bytes), width, height),
++            Opened::File(path) => {
++                let file = std::fs::File::open(&path).map_err(|e| file_error("reading", e))?;
++                decode_png(std::io::BufReader::with_capacity(256 * 1024, file), width, height)
++            }
++        }
++    }
++
++    pub(crate) fn pixels_if_nonempty(self, width: u32, height: u32) -> Result<Option<Vec<u8>>, MobileError> {
++        match self {
++            Opened::Pixels(rgba) => Ok(if rgba.iter().any(|&b| b != 0) { Some(rgba) } else { None }),
++            Opened::Png(bytes) => decode_png_nonempty(std::io::Cursor::new(bytes), width, height),
++            Opened::File(path) => {
++                let file = std::fs::File::open(&path).map_err(|e| file_error("reading", e))?;
++                decode_png_nonempty(std::io::BufReader::with_capacity(256 * 1024, file), width, height)
++            }
+         }
+     }
+ }
+@@ -1315,7 +1359,7 @@ pub(crate) fn opened_pixels(layers: Vec<(LayerId, Opened)>, width: u32, height:
+ /// A PNG's RGBA8 pixels, which must be `width` × `height`.
+ pub(crate) fn read_png(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, MobileError> {
+     let file = fs::File::open(path).map_err(|e| file_error("opening a layer", e))?;
+-    decode_png(BufReader::new(file), width, height)
++    decode_png(std::io::BufReader::with_capacity(256 * 1024, file), width, height)
+ }
+ 
+ /// The RGBA8 pixels of the PNG `from` reads, which must be `width` × `height`.
+@@ -1339,8 +1383,59 @@ fn decode_png(from: impl std::io::BufRead + std::io::Seek, width: u32, height: u
+     for (y, row) in buf.chunks_mut(line).enumerate() {
+         match reader.next_row() {
+             Ok(Some(read)) => {
+-                for (to, from) in row.iter_mut().zip(read.data()) {
+-                    *to = *from;
++                let src = read.data();
++                let n = row.len().min(src.len());
++                row[..n].copy_from_slice(&src[..n]);
++            }
++            Ok(None) => break,
++            Err(e) if y == 0 => return Err(file_error("opening a layer", e)),
++            Err(e) => {
++                log::error!("a layer read as far as row {y}: {e}");
++                break;
++            }
++        }
++    }
++    Ok(buf)
++}
++
++fn decode_png_nonempty(from: impl std::io::BufRead + std::io::Seek, width: u32, height: u32) -> Result<Option<Vec<u8>>, MobileError> {
++    let decoder = png::Decoder::new(from);
++    let mut reader = decoder.read_info().map_err(|e| file_error("opening a layer", e))?;
++    let (color, depth) = reader.output_color_type();
++    let (w, h, interlaced) = (reader.info().width, reader.info().height, reader.info().interlaced);
++    if w != width || h != height || color != png::ColorType::Rgba || depth != png::BitDepth::Eight {
++        return Err(file_error("opening a layer", format!("{w}×{h} {color:?}")));
++    }
++    let line = width as usize * 4;
++
++    if interlaced {
++        let mut buf = vec![0; line * height as usize];
++        reader.next_frame(&mut buf).map_err(|e| file_error("opening a layer", e))?;
++        if buf.iter().any(|&b| b != 0) {
++            return Ok(Some(buf));
++        } else {
++            return Ok(None);
++        }
++    }
++
++    let mut buf: Option<Vec<u8>> = None;
++    for y in 0..(height as usize) {
++        match reader.next_row() {
++            Ok(Some(read)) => {
++                if buf.is_none() {
++                    let src = read.data();
++                    if src.iter().any(|&b| b != 0) {
++                        let mut new_buf = vec![0; line * height as usize];
++                        let dest = &mut new_buf[y * line..(y + 1) * line];
++                        let n = dest.len().min(src.len());
++                        dest[..n].copy_from_slice(&src[..n]);
++                        buf = Some(new_buf);
++                    }
++                } else {
++                    let src = read.data();
++                    let dest = &mut buf.as_mut().unwrap()[y * line..(y + 1) * line];
++                    let n = dest.len().min(src.len());
++                    dest[..n].copy_from_slice(&src[..n]);
+                 }
+             }
+             Ok(None) => break,
+@@ -1494,6 +1589,7 @@ pub fn import_pages(
+             text: None,
+             private: false,
+             assisted: false,
++            adjustment_data: None,
+         });
+     }
+     let mut doc = Document::from_layers(w, h, layers, LayerId(1));
+@@ -1583,9 +1679,39 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+         }
+     };
+     let name = if name.trim().is_empty() { imported.name } else { name };
+-    let session = CanvasSession::with_document(imported.document, name, imported.pixels);
+-    if let Err(e) = session.save(dir.clone()) {
+-        log::error!("saving an imported PSD: {e}");
++    let dir_path = Path::new(&dir);
++    if let Err(e) = fs::create_dir_all(dir_path) {
++        log::error!("making dir for imported PSD: {e}");
++        return PsdOutcome::Unreadable;
++    }
++    let layers_dir = dir_path.join("layers");
++    if let Err(e) = fs::create_dir_all(&layers_dir) {
++        log::error!("making layers dir for imported PSD: {e}");
++        return PsdOutcome::Unreadable;
++    }
++    for (id, rgba) in &imported.pixels {
++        let path = layers_dir.join(format!("{}.png", id.0));
++        let (w, h) = (imported.document.width(), imported.document.height());
++        if let Err(e) = write_atomically(&path, |p| write_png(p, w, h, rgba, &[])) {
++            log::error!("saving a layer of imported PSD: {e}");
++            return PsdOutcome::Unreadable;
++        }
++    }
++    let file = ArtworkFile {
++        format: FORMAT.to_owned(),
++        version: VERSION,
++        name,
++        document: imported.document,
++        info: ArtworkInfo::default(),
++        view: None,
++        model: None,
++        reference: None,
++    };
++    if let Err(e) = write_atomically(&dir_path.join("artwork.json"), |p| {
++        let text = serde_json::to_string_pretty(&file).map_err(|e| file_error("writing", e))?;
++        fs::write(p, text).map_err(|e| file_error("writing", e))
++    }) {
++        log::error!("saving artwork of imported PSD: {e}");
+         return PsdOutcome::Unreadable;
+     }
+     if let Some((w, h, flat)) = psd::flattened(&bytes) {
+-- 
+2.45.1.windows.1
+

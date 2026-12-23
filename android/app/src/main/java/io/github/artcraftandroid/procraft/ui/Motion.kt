@@ -25,10 +25,11 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.animation.core.VectorConverter
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.cos
@@ -53,6 +54,13 @@ object Motion {
 
     fun menuOpen(): AnimationSpec<Float> = tween(MENU_MS, easing = MenuOpen)
     fun menuClose(): AnimationSpec<Float> = tween(MENU_MS, easing = Settle)
+
+    /**
+     * A side slider's panel let go after a drag: it shrinks to [SLIDER_PANEL_GONE_SCALE] (from its
+     * side against the slider) as it fades away, in a tenth of a second, easing out.
+     */
+    fun sliderPanelOut(): AnimationSpec<Float> = tween(100, easing = EaseOut)
+    const val SLIDER_PANEL_GONE_SCALE = 0.9f
 
     /** Buttons lighting up as they are pressed, and going back. */
     const val HIGHLIGHT_ON_MS = 67L
@@ -173,6 +181,9 @@ object Motion {
         androidx.compose.animation.slideInHorizontally(tween(200, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f))) { if (right) it else -it }
     fun sideBarOut(right: Boolean): androidx.compose.animation.ExitTransition =
         androidx.compose.animation.slideOutHorizontally(tween(130, easing = CubicBezierEasing(0.42f, 0f, 1f, 1f))) { if (right) it else -it }
+
+    /** The side bar let go where its modify button dragged it: back to its width and its place, 0.15 s, easing out. */
+    fun sideBarSettle(): AnimationSpec<Float> = tween(150, easing = EaseOut)
 
     /** A tool's header (crop, guides) fading in over the top bar as its mode begins. */
     fun toolHeaderIn(): AnimationSpec<Float> = tween(220, easing = EaseInOut)
@@ -347,15 +358,24 @@ fun <T : Any> FadingValue(value: T?, spec: AnimationSpec<Float>, content: @Compo
     if (shown > 0f) content(kept, shown)
 }
 
-/** How a panel looks as it opens or closes, for its frosted backdrop to follow: [pivot] in screen pixels. */
-class PanelLook(val alpha: Float, val scale: Float, val pivot: Offset)
+/** How a panel looks as it opens or closes, for its frosted backdrop to follow: [pivot] on the canvas (pixels). */
+class PanelLook(
+    val alpha: Float,
+    val scale: Float,
+    val pivot: Offset,
+    val scaleX: Float = scale,
+    val scaleY: Float = scale,
+    val shift: Offset = Offset.Zero,
+    val contentAlpha: Float = 1f,
+    val morph: LiquidMorphState? = null,
+)
 
 val LocalPanelLook = compositionLocalOf { PanelLook(1f, 1f, Offset.Zero) }
 
 /**
  * Shows [content] for [target] unless it is [hidden]. The panels hanging from the top bar come and
  * go at once (as measured, within a frame); [content] still gets how opaque and
- * how big the panel is and where this host's top left is on screen (pixels), for its frosted
+ * how big the panel is and where this host's top left is on the canvas (pixels), for its frosted
  * backdrop.
  */
 @Composable
@@ -367,7 +387,6 @@ fun <T> PanelPresence(
     content: @Composable (shown: T, alpha: Float, scale: Float, origin: Offset) -> Unit,
 ) {
     var origin by remember { mutableStateOf(Offset.Zero) }
-    // the last panel shown, which fades away when closed [fading] (then [onFaded])
     val last = remember { arrayOfNulls<Any>(1) }
     val fade = remember { Animatable(1f) }
     if (target != hidden) last[0] = target
@@ -380,11 +399,40 @@ fun <T> PanelPresence(
             fade.snapTo(1f)
         }
     }
+    val open = target != hidden
+    val morph = rememberLiquidMorph(
+        expanded = open,
+        triggerKey = if (open) target else null,
+        preset = LiquidMorphPreset.PANEL,
+        skipClose = fading,
+    )
     @Suppress("UNCHECKED_CAST")
-    val shown = if (target != hidden) target else if (fading) last[0] as T? ?: return else return
-    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionOnScreen() }) {
-        content(shown, if (target == hidden) fade.value else 1f, 1f, origin)
+    val shown = when {
+        open -> target
+        fading -> last[0] as T? ?: return
+        morph.visible -> last[0] as T? ?: return
+        else -> return
     }
+    val corner = LocalClearance.current.corner
+    val backdrops = LocalBackdrops.current
+    val effectiveMorph = if (!open && fading) {
+        morph.copy(visible = true, expanding = true, isAnimating = false, progress = 1f, posProgress = 1f, alphaOverride = fade.value)
+    } else {
+        morph
+    }
+    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = backdrops?.onCanvas(it.positionOnScreen()) ?: (it.positionOnScreen() - corner) }) {
+        CompositionLocalProvider(LocalLiquidMorph provides effectiveMorph) {
+            content(shown, if (!open && fading) fade.value else effectiveMorph.glassAlpha, 1f, origin)
+        }
+    }
+}
+
+/**
+ * Takes every touch on it that what is inside doesn't (those go to what is inside first): none reaches the canvas under
+ * it, for all its drag. For what Edit layout moves, whose glass between its buttons would let a press through.
+ */
+fun Modifier.keepsItsTouches(): Modifier = pointerInput(Unit) {
+    awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() }
 }
 
 /** Keeps touches from what is inside: a panel fading away takes none (the canvas around it does). */
@@ -404,50 +452,113 @@ fun ProvidePanelLook(look: PanelLook, content: @Composable () -> Unit) {
 }
 
 /**
+ * How far from when it is first drawn a menu's `askedAt` ([MenuPresence]) may be, milliseconds: one
+ * asked for a frame or two before opens from then, and one composed ahead of its time (unseen until
+ * then) from that time; further back (a menu put up again as its anchor comes back into a list) or
+ * ahead, the time is stale, and it opens from when it is drawn.
+ */
+const val MENU_ASKED_TRUST_MS = 100L
+
+/**
+ * How a menu looks [elapsed] milliseconds into opening ([open]) or closing from how it looked when that
+ * began ([fromAlpha], [fromScale]), its alpha (not yet clamped: the opening overshoots) and scale. Opening
+ * goes to 1 and 1 by [Motion.menuOpen]'s curve, closing to nothing and [Motion.MENU_END_SCALE] by
+ * [Motion.menuClose]'s, both over [Motion.MENU_MS] times the animator duration scale [pace] (at 0, at once).
+ */
+internal fun menuLook(open: Boolean, fromAlpha: Float, fromScale: Float, elapsed: Long, pace: Float = 1f): Pair<Float, Float> {
+    val p = menuProgress(elapsed, pace)
+    return if (open) {
+        val e = Motion.MenuOpen.transform(p)
+        fromAlpha + (1f - fromAlpha) * e to fromScale + (1f - fromScale) * e
+    } else {
+        val e = Motion.Settle.transform(p)
+        fromAlpha * (1f - e) to fromScale + (Motion.MENU_END_SCALE - fromScale) * e
+    }
+}
+
+/** How far through its opening or closing a menu is [elapsed] milliseconds in, 0 to 1 (see [menuLook]). */
+internal fun menuProgress(elapsed: Long, pace: Float = 1f): Float {
+    val duration = Motion.MENU_MS * pace
+    return if (duration <= 0f) 1f else (elapsed / duration).coerceIn(0f, 1f)
+}
+
+/**
+ * When a menu's opening runs from ([MenuPresence]): uptime milliseconds, given a menu [asked] for
+ * then and drawn first [now] (until then, ahead of it, it is unseen). None (0), or a time more than
+ * [MENU_ASKED_TRUST_MS] either side of now, isn't one to go by: it runs from now.
+ */
+internal fun menuStart(asked: Long, now: Long): Long = if (asked > 0L && kotlin.math.abs(now - asked) <= MENU_ASKED_TRUST_MS) asked else now
+
+/** A menu's opening or closing: whether it opens, how it looked when it began, when it began (uptime ms). */
+private class MenuMove(val open: Boolean, val fromAlpha: Float, val fromScale: Float, val at: Long) {
+    // the last frame's time (uptime ms) as the frames go by; none yet before its first
+    var frame by androidx.compose.runtime.mutableLongStateOf(-1L)
+}
+
+/**
  * A menu (a popup) that grows out of [origin] (a point of the menu, in fractions of its size) as it
  * opens, and fades as it shrinks back towards it as it closes, staying up while it goes. [content] puts the
- * popup up and gives its menu the [Modifier] it gets, which carries how it looks now.
+ * popup up and gives its menu the [Modifier] it gets, which carries how it looks now. It is up in the
+ * frame it is opened, already as far into opening as the time since it was asked for ([askedAt], uptime
+ * milliseconds, see [menuStart]; else since that frame): no frame goes by with it there but unseen.
+ * Opened ahead of an [askedAt] still to come, it is unseen until then, and closed before then it goes at once.
  */
 @Composable
-fun MenuPresence(open: Boolean, origin: androidx.compose.ui.graphics.TransformOrigin, content: @Composable (Modifier) -> Unit) {
-    var showing by remember { mutableStateOf(open) }
-    // a menu first put up open still opens from its origin
-    val alpha = remember { Animatable(0f) }
-    val scale = remember { Animatable(Motion.MENU_START_SCALE) }
-    LaunchedEffect(open) {
-        if (open) {
-            if (!showing || alpha.value <= 0f) {
-                showing = true
-                alpha.snapTo(0f)
-                scale.snapTo(Motion.MENU_START_SCALE)
-            }
-            coroutineScope {
-                launch { alpha.animateTo(1f, Motion.menuOpen()) }
-                launch { scale.animateTo(1f, Motion.menuOpen()) }
-            }
-        } else {
-            coroutineScope {
-                launch { scale.animateTo(Motion.MENU_END_SCALE, Motion.menuClose()) }
-                launch { alpha.animateTo(0f, Motion.menuClose()) }
-            }
-            showing = false
+fun MenuPresence(
+    open: Boolean,
+    origin: androidx.compose.ui.graphics.TransformOrigin,
+    askedAt: Long = 0L,
+    anchorId: String? = null,
+    corner: Dp = 20.dp,
+    clampToTarget: Boolean = true,
+    solidFill: androidx.compose.ui.graphics.Color? = null,
+    content: @Composable (Modifier) -> Unit,
+) {
+    val host = LocalLiquidMorphHost.current
+    val morph = rememberLiquidMorph(
+        expanded = open,
+        triggerKey = if (open) (anchorId ?: true) else null,
+        preset = LiquidMorphPreset.CONTEXT_MENU,
+    )
+    val active = morph.visible
+    androidx.compose.runtime.SideEffect {
+        if (host != null && anchorId != null) {
+            host.setMorphActive(anchorId, morph.progress, active)
         }
     }
-    if (!showing) return
-    var pivot by remember { mutableStateOf(Offset.Zero) }
-    val a = alpha.value.coerceIn(0f, 1f)
-    val k = scale.value
+    androidx.compose.runtime.DisposableEffect(host, anchorId) {
+        onDispose {
+            if (host != null && anchorId != null) host.setMorphActive(anchorId, 0f, false)
+        }
+    }
+    if (!active) return
+
+    val anchored = morph.withContext(
+        anchorId = anchorId,
+        anchor = host?.anchorOf(anchorId),
+        origin = origin,
+        clampToTarget = clampToTarget && anchorId == null,
+    )
     val look = Modifier
-        .onGloballyPositioned { c ->
-            pivot = c.positionOnScreen() + Offset(origin.pivotFractionX * c.size.width, origin.pivotFractionY * c.size.height)
+        .liquidGlassMorph(
+            morph = anchored,
+            corner = corner,
+            solidFallbackFill = solidFill,
+            selfDrawsBackdrop = solidFill == null,
+        )
+        .then(if (!open) Modifier.takingNoTouches() else Modifier)
+    val panelLook = PanelLook(
+        alpha = anchored.glassAlpha,
+        scale = 1f,
+        pivot = Offset.Zero,
+        contentAlpha = anchored.contentAlpha,
+        morph = anchored,
+    )
+    CompositionLocalProvider(LocalLiquidMorph provides anchored) {
+        ProvidePanelLook(panelLook) {
+            content(look)
         }
-        .graphicsLayer {
-            this.alpha = a
-            scaleX = k
-            scaleY = k
-            transformOrigin = origin
-        }
-    ProvidePanelLook(PanelLook(a, k, pivot)) { content(look) }
+    }
 }
 
 /**
@@ -489,8 +600,10 @@ fun Modifier.scaledBy(p: PressScale): Modifier = graphicsLayer {
  * Flies what it is on in by [spec] from where [from] (window pixels) is, as its own bounds' top
  * left there; hidden until it is placed. Nothing moves without [from].
  */
-fun Modifier.flyIn(from: androidx.compose.ui.geometry.Rect?, spec: AnimationSpec<Offset>): Modifier = composed {
+fun Modifier.flyIn(from: androidx.compose.ui.geometry.Rect?, spec: AnimationSpec<Offset>, enabled: Boolean = true): Modifier = composed {
     if (from == null) return@composed this
+    val shouldFly = remember(from) { enabled }
+    if (!shouldFly) return@composed this
     val shift = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
     var placed by remember { mutableStateOf(false) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()

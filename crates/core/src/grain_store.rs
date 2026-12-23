@@ -65,11 +65,11 @@ impl GrainStore {
     }
 
     /// Takes the files of grains nothing can want any more out of the folder, as a brush that was
-    /// deleted leaves its own behind. A file stays if its grain is in `used`, if the text of the
-    /// library kept at `library` names it anywhere (a brush in there may not have come back whole),
-    /// or if it was kept lately. Files that aren't grains' stay, and all do if the library can't be
-    /// read.
-    pub(crate) fn forget_all_but(&self, used: &HashSet<u64>, library: &Path) {
+    /// deleted leaves its own behind. A file stays if its grain is in `used`, if the text of any of
+    /// the libraries kept at `libraries` names it anywhere (a brush in there may not have come back
+    /// whole, or be in a library not in use), or if it was kept lately. Files that aren't grains'
+    /// stay, and all do if one of the libraries can't be read.
+    pub(crate) fn forget_all_but(&self, used: &HashSet<u64>, libraries: &[PathBuf]) {
         let Some(entries) = self.folder.as_deref().and_then(|folder| fs::read_dir(folder).ok()) else { return };
         let unused: Vec<(u64, PathBuf)> = entries
             .flatten()
@@ -84,9 +84,10 @@ impl GrainStore {
         if unused.is_empty() {
             return;
         }
-        let Ok(kept) = fs::read_to_string(library) else { return };
+        let Ok(kept) = libraries.iter().map(fs::read_to_string).collect::<Result<Vec<String>, _>>() else { return };
         for (id, path) in unused {
-            if !kept.contains(&id.to_string())
+            let id_text = id.to_string();
+            if !kept.iter().any(|text| text.contains(&id_text))
                 && let Err(e) = fs::remove_file(&path)
             {
                 log::warn!("a brush's grain file stays: {e}");
@@ -127,6 +128,18 @@ fn file(folder: &Path, id: u64) -> PathBuf {
     folder.join(format!("{id:016x}.grain"))
 }
 
+/// Keeps a grain's pixels in the grains' folder `folder` (whole or not at all), as one brought in
+/// is kept before its brush joins the library (see `brush_pictures::spill`); false if they
+/// couldn't be written.
+pub(crate) fn write_to(folder: &Path, id: u64, pixels: &[u8]) -> bool {
+    write(folder, id, pixels)
+}
+
+/// The grains' folder beside the library in the brushes' folder `dir`.
+pub(crate) fn folder_in(dir: &Path) -> PathBuf {
+    dir.join(FOLDER)
+}
+
 /// Keeps a grain's pixels, whole or not at all (a grain already kept is the same pixels); false if
 /// they couldn't be written.
 fn write(folder: &Path, id: u64, pixels: &[u8]) -> bool {
@@ -136,10 +149,12 @@ fn write(folder: &Path, id: u64, pixels: &[u8]) -> bool {
         let _ = fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
         return true;
     }
-    let written = fs::create_dir_all(folder).map_err(|e| crate::project::file_error("keeping a brush's grain", e));
+    let written = fs::create_dir_all(folder)
+        .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's grain"), e));
     let written = written.and_then(|()| {
         crate::project::write_atomically(&path, |p| {
-            fs::write(p, pixels).map_err(|e| crate::project::file_error("keeping a brush's grain", e))
+            crate::storage::write(p, pixels)
+                .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's grain"), e))
         })
     });
     if let Err(e) = &written {
@@ -634,6 +649,63 @@ mod tests {
         }
     }
 
+    /// A dual brush whose second has a grain of its own, an image 1500 pixels a side (the first
+    /// a plain round pen).
+    fn dual_file_with_a_grainy_second() -> Vec<u8> {
+        let mut second = Brush { name: "Grainy".to_owned(), ..Brush::round_pen() };
+        second.grain.mode = GrainMode::Moving;
+        second.grain.depth = 1.0;
+        let first = Brush { name: "Paired".to_owned(), secondary: Some(Box::new(second)), ..Brush::round_pen() };
+        let side = 1500u32;
+        let pixels: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
+        let (shape, grain) = (sized_gray_png(8, 8, &[255; 64]), sized_gray_png(side, side, &pixels));
+        let thumbnail = crate::project::rgba_png(1, 1, &[0, 0, 0, 0]);
+        let plain = |secondary| Pictures {
+            shape_png: &shape,
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: &thumbnail,
+            author_png: None,
+            signature_png: None,
+            secondary,
+        };
+        let second = Pictures { grain_png: Some(&grain), ..plain(None) };
+        brushfile::write(&first, "", &plain(Some(Box::new(second))))
+    }
+
+    #[test]
+    fn a_dual_brush_s_second_draws_and_keeps_its_own_grain_at_its_own_size() {
+        let dir = folder("second-grain");
+        let s = CanvasSession::new(64, 64);
+        s.save_brush_library_file(dir.join("library.json").to_string_lossy().into_owned());
+        let set = s.import_brushes(dual_file_with_a_grainy_second()).unwrap();
+        let second = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let paired = st.library.iter().find_map(|set| set.brushes.iter().find(|b| b.name == "Paired")).cloned();
+            *paired.unwrap().secondary.unwrap()
+        };
+        // kept from the file at the most a grain keeps (it was read at 256 before)
+        let full = second(&s).grain_file_now().and_then(|f| f.full.clone()).expect("the second's own image");
+        assert_eq!(full.side, 1024);
+        // its stroke reads it
+        if let Ok(gpu) = procraft_gpu::Gpu::headless() {
+            s.use_gpu(gpu);
+            assert!(s.select_brush(set, 0));
+            let mut st = s.shared.lock();
+            let layer = st.doc.current();
+            let (first, style, _) = st.stroke_brush(crate::ToolKind::Paint, layer);
+            let (_, second, _) = st.second_brush(crate::ToolKind::Paint, layer, &first, &style).unwrap();
+            assert!(second.style.full_grain.is_some() && second.style.grain_side == 1024.0);
+        }
+        // and written out with it, it comes back with it
+        let bytes = s.brush_as_file(set, 0).unwrap();
+        let other = CanvasSession::new(64, 64);
+        other.import_brushes(bytes).unwrap();
+        assert_eq!(second(&other).grain_file_now().and_then(|f| f.full.as_ref()).map(|g| g.side), Some(1024));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_moving_grain_written_out_comes_back_at_the_scale_it_had() {
         let dir = folder("written-moving");
@@ -685,12 +757,12 @@ mod tests {
         let library = dir.join("library.json");
 
         // no library to go by: nothing goes
-        store.forget_all_but(&HashSet::from([used.id]), &library);
+        store.forget_all_but(&HashSet::from([used.id]), std::slice::from_ref(&library));
         assert!(at(&gone).exists());
 
         // one that names a grain, as a brush that didn't come back would
         fs::write(&library, format!("[{{\"broken\":[{},512]}}]", named.id)).unwrap();
-        store.forget_all_but(&HashSet::from([used.id]), &library);
+        store.forget_all_but(&HashSet::from([used.id]), std::slice::from_ref(&library));
         assert!(at(&used).exists() && at(&named).exists() && at(&lately).exists() && other.exists());
         assert!(!at(&gone).exists());
         let _ = fs::remove_dir_all(&dir);
@@ -709,7 +781,7 @@ mod tests {
         store.take(&mut again);
         let library = dir.join("library.json");
         fs::write(&library, "[]").unwrap();
-        store.forget_all_but(&HashSet::new(), &library);
+        store.forget_all_but(&HashSet::new(), &[library]);
         assert!(path.exists());
         let _ = fs::remove_dir_all(&dir);
     }

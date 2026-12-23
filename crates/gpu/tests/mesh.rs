@@ -468,6 +468,8 @@ fn without_its_environment_the_model_stands_on_the_surround_grid() {
         top: 4.0,
         width: 2.0,
         color: [0.5, 0.5, 0.5],
+        picture: None,
+        border: None,
     }));
     let px = draw(&gpu, &mut view);
     // at the corner, a line's pixel and the clear colour beside it; nothing over the grid's top
@@ -720,4 +722,234 @@ fn read_texture_r8(gpu: &Gpu, texture: &wgpu::Texture, side: u32) -> Vec<u8> {
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let data = buffer.slice(..).get_mapped_range().unwrap().to_vec();
     (0..side).flat_map(|y| data[(y * row) as usize..(y * row + side) as usize].to_vec()).collect()
+}
+
+/// How far two pictures differ: the most any channel does, and how many channels differ at all.
+fn differ(a: &[u8], b: &[u8]) -> (u8, usize) {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold((0, 0), |(most, n), (x, y)| (most.max(x.abs_diff(*y)), n + usize::from(x != y)))
+}
+
+/// A dot stroked on the screen carried onto the near one of two squares (as in
+/// `a_stroke_on_the_screen_paints_the_surface_it_lands_on`), its texture shown on the model: the
+/// texture, the parts of it the stroke's footprint gives, the model drawn, and whether the nearest
+/// surface was found in floats.
+fn painted_model(gpu: &Gpu) -> (Vec<u8>, Option<Vec<procraft_engine::geom::IRect>>, Vec<u8>, Option<bool>) {
+    use procraft_engine::document::Document;
+    use procraft_engine::geom::{IRect, Vec2};
+    use procraft_engine::stroke::Stamp;
+    use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
+    let mesh = read_obj(QUADS, None).unwrap();
+    let mut view = MeshView::new(gpu, &mesh, 64, wgpu::TextureFormat::Rgba8Unorm);
+    view.orbit = Orbit { target: [0.0, 0.0, 0.0], rotation: Orbit::rotation_of(0.3, 0.2), distance: 6.0, fov: 0.9 };
+    let mut screen_doc = Document::new(SIDE, SIDE);
+    let mut screen = Canvas::new(gpu, &screen_doc).unwrap();
+    let style = StrokeStyle { hardness: 0.2, ..StrokeStyle::new(StrokeTool::Paint, [1.0, 0.2, 0.0], 0.9) };
+    screen.begin_stroke(screen_doc.current(), style);
+    let middle = SIDE as f32 / 2.0;
+    let stamps: Vec<Stamp> =
+        (0..8).map(|i| Stamp::round(Vec2::new(middle - 8.0 + 2.0 * i as f32, middle), 6.0, 0.6)).collect();
+    screen.add_stamps(&stamps);
+    screen.render(gpu, &mut screen_doc, None);
+    let bounds = IRect::around(Vec2::new(middle, middle), 20.0);
+    let mut doc = Document::new(64, 64);
+    doc.background_visible = false;
+    let mut texture = Canvas::new(gpu, &doc).unwrap();
+    texture.begin_drawn_stroke(doc.current(), style);
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("project") });
+    let reach =
+        view.project_stroke(gpu, &mut encoder, 0, screen.stroke_view(), bounds, SIDE, SIDE, texture.stroke_target());
+    gpu.queue.submit([encoder.finish()]);
+    let footprint = view.footprint(gpu, texture.stroke_view(), reach);
+    texture.stroke_drawn(reach);
+    texture.end_stroke();
+    texture.render(gpu, &mut doc, None);
+    let laid = texture.read_layer(gpu, doc.current()).unwrap();
+    view.set_base(gpu, 0, [0.0, 0.6, 0.2]);
+    view.set_albedo_view(gpu, 0, texture.composite_view());
+    let in_floats = view.finds_distances_in_floats();
+    (laid, footprint, draw(gpu, &mut view), in_floats)
+}
+
+/// On an old GPU (no float targets, no compute passes: see `Gpu::headless_old`) a stroke is
+/// carried onto a model as on a full one: the distances in floats' bytes, the projected stroke in
+/// 8 bits a channel, its footprint found by a fragment a tile. The texture it lays and the model
+/// shown come out within a step of 8 bits here and there, the footprint the same.
+#[test]
+fn on_an_old_gpu_a_stroke_paints_a_model_as_on_a_full_one() {
+    let (Some(full), Ok(old)) = (gpu(), Gpu::headless_old()) else { return };
+    let (laid, footprint, shown, _) = painted_model(&full);
+    let (old_laid, old_footprint, old_shown, old_in_floats) = painted_model(&old);
+    assert_eq!(old_in_floats, Some(false));
+    assert!(laid.chunks(4).any(|p| p[3] > 200), "the stroke lands");
+    let (laid_most, laid_n) = differ(&laid, &old_laid);
+    let (shown_most, shown_n) = differ(&shown, &old_shown);
+    eprintln!(
+        "old GPU against a full one: the texture {laid_most} at most ({laid_n} channels differ), the model {shown_most} ({shown_n})"
+    );
+    assert!(laid_most <= 2 && shown_most <= 2, "{laid_most} {shown_most}");
+    assert!(footprint.as_ref().is_some_and(|f| !f.is_empty()));
+    assert_eq!(footprint, old_footprint);
+    assert_eq!(full.errors(), 0);
+    assert_eq!(old.errors(), 0);
+}
+
+/// #444's follow-up: on a GPU that draws into 32-bit floats but reads what it drew back as nothing
+/// (as a PowerVR Rogue GE8320's OpenGL ES, which can't filter them: see the GPU crate's
+/// `float_reads.rs`), a stroke is carried onto a model as on a full GPU. The distances to the
+/// nearest surface are kept in a float's bytes, 8 bits a channel, not in floats that would read as
+/// nothing there, every surface behind it and no paint laid. The texture it lays and the model
+/// shown come out within a step of 8 bits here and there, the footprint the same. On any backend
+/// (OpenGL with `WGPU_BACKEND=gl`).
+#[test]
+fn where_full_floats_read_as_nothing_a_stroke_paints_a_model_as_on_a_full_gpu() {
+    let (Some(full), Some(weak)) = (gpu(), gpu()) else { return };
+    let distances = wgpu::TextureFormat::R32Float;
+    weak.settle_float_reads(distances, false);
+    assert!(!weak.reads_floats_back(distances));
+    let (laid, footprint, shown, in_floats) = painted_model(&full);
+    let (weak_laid, weak_footprint, weak_shown, weak_in_floats) = painted_model(&weak);
+    eprintln!(
+        "distances in floats: full {in_floats:?}, weak {weak_in_floats:?} ({:?})",
+        full.adapter.get_info().backend
+    );
+    assert_eq!(weak_in_floats, Some(false), "kept in floats that read as nothing");
+    let painted = |p: &[u8]| p.chunks(4).filter(|p| p[3] > 200).count();
+    assert!(painted(&laid) > 20 && painted(&weak_laid) > 20, "{} {}", painted(&laid), painted(&weak_laid));
+    let (laid_most, laid_n) = differ(&laid, &weak_laid);
+    let (shown_most, shown_n) = differ(&shown, &weak_shown);
+    eprintln!(
+        "against a full GPU: the texture {laid_most} at most ({laid_n} channels differ), the model {shown_most} ({shown_n})"
+    );
+    assert!(laid_most <= 2 && shown_most <= 2, "{laid_most} {shown_most}");
+    assert!(weak_footprint.as_ref().is_some_and(|f| !f.is_empty()));
+    assert_eq!(footprint, weak_footprint);
+    assert_eq!(full.errors(), 0);
+    assert_eq!(weak.errors(), 0);
+}
+
+/// On an old GPU the radiance cube is kept in 8 bits a channel, each texel's colour over a
+/// multiplier: a mirror (smooth to rough) still shows light far past white as on a full GPU,
+/// within a step of 8 bits here and there.
+#[test]
+fn on_an_old_gpu_a_mirror_shows_bright_light_as_on_a_full_one() {
+    use procraft_engine::environment::Equirect;
+    use procraft_gpu::Lighting;
+    let (Some(full), Ok(old)) = (gpu(), Gpu::headless_old()) else { return };
+    let square = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+    let mesh = read_obj(square, None).unwrap();
+    // a panorama of red light two to six times white, green up to three times, a dim blue
+    let (w, h) = (64u32, 32u32);
+    let pixels = (0..w * h)
+        .map(|i| {
+            let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+            [2.0 + 4.0 * u, 3.0 * v, 0.05 + 0.4 * (1.0 - u)]
+        })
+        .collect();
+    let panorama = Equirect { width: w, height: h, pixels };
+    let shown = |gpu: &Gpu, roughness: f32| {
+        let mut view = MeshView::new(gpu, &mesh, 4, wgpu::TextureFormat::Rgba8Unorm);
+        view.set_lighting(gpu, Lighting::new(gpu, &panorama));
+        view.set_material(gpu, 0, roughness, 1.0);
+        // a sixth as bright: light past white shows below it
+        view.set_exposure(1.0 / 6.0);
+        view.orbit = Orbit { target: [0.0, 0.0, 0.0], rotation: Orbit::rotation_of(0.3, 0.2), distance: 6.0, fov: 0.9 };
+        draw(gpu, &mut view)
+    };
+    for roughness in [0.0, 0.4, 0.9] {
+        let (on_full, on_old) = (shown(&full, roughness), shown(&old, roughness));
+        let (most, n) = differ(&on_full, &on_old);
+        let mean =
+            on_full.iter().zip(&on_old).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / on_full.len() as f64;
+        eprintln!("roughness {roughness}: {most} at most ({mean:.3} on average), {n} channels differ");
+        // light brighter than white shows (cut at white, a sixth of it would show at most 117)
+        let reddest = on_old.chunks(4).map(|p| p[0]).max().unwrap();
+        assert!(reddest > 125, "roughness {roughness}: {reddest}");
+        assert!(most <= 2 && mean < 0.1, "roughness {roughness}: {most} {mean}");
+    }
+    assert_eq!(old.errors(), 0);
+}
+
+/// A diagnosis, run by hand on a device (`--ignored old_gpu_stages`): the stroke `painted_model`
+/// carries, and what it lays, on GPUs lacking one thing or another (distances in bytes, no compute
+/// passes, an old GPU), each against a full GPU, told stage by stage: the screen's stroke as its
+/// canvas keeps it, the texture laid, its footprint, the model shown. (It told an Adreno 750's
+/// fragment rule pass, not 3D painting, from the old GPU's 57 steps.)
+#[test]
+#[ignore]
+fn old_gpu_stages() {
+    use procraft_engine::document::Document;
+    use procraft_engine::geom::Vec2;
+    use procraft_engine::stroke::Stamp;
+    use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
+    let screen_stroke = |gpu: &Gpu| {
+        let mut doc = Document::new(SIDE, SIDE);
+        doc.background_visible = false;
+        let mut screen = Canvas::new(gpu, &doc).unwrap();
+        let style = StrokeStyle { hardness: 0.2, ..StrokeStyle::new(StrokeTool::Paint, [1.0, 0.2, 0.0], 0.9) };
+        screen.begin_stroke(doc.current(), style);
+        let middle = SIDE as f32 / 2.0;
+        let stamps: Vec<Stamp> =
+            (0..8).map(|i| Stamp::round(Vec2::new(middle - 8.0 + 2.0 * i as f32, middle), 6.0, 0.6)).collect();
+        screen.add_stamps(&stamps);
+        screen.render(gpu, &mut doc, None);
+        screen.end_stroke();
+        screen.render(gpu, &mut doc, None);
+        screen.read_layer(gpu, doc.current()).unwrap()
+    };
+    let no_compute = wgpu::Limits { max_storage_buffers_per_shader_stage: 0, ..wgpu::Limits::downlevel_defaults() };
+    let Some(full) = gpu() else { return };
+    let gpus: Vec<(&str, Gpu)> = [
+        ("full", Gpu::headless().ok()),
+        (
+            "distances in bytes",
+            Gpu::headless().ok().inspect(|g| g.settle_float_reads(wgpu::TextureFormat::R32Float, false)),
+        ),
+        ("no compute", Gpu::headless_limited(no_compute).ok()),
+        ("old", Gpu::headless_old().ok()),
+    ]
+    .into_iter()
+    .filter_map(|(name, gpu)| gpu.map(|g| (name, g)))
+    .collect();
+    let (laid, footprint, shown, _) = painted_model(&full);
+    let stroke = screen_stroke(&full);
+    let alpha = |p: &[u8]| p.chunks(4).map(|p| p[3]).max().unwrap_or(0);
+    let painted = |p: &[u8]| p.chunks(4).filter(|p| p[3] > 8).count();
+    eprintln!(
+        "{:?} {}: full: stroke alpha {} over {}; laid alpha {} over {}",
+        full.adapter.get_info().backend,
+        full.adapter.get_info().name,
+        alpha(&stroke),
+        painted(&stroke),
+        alpha(&laid),
+        painted(&laid)
+    );
+    for (name, gpu) in &gpus {
+        let (g_laid, g_footprint, g_shown, g_floats) = painted_model(gpu);
+        let g_stroke = screen_stroke(gpu);
+        eprintln!(
+            "{name}: computes {} half floats {} distances in floats {g_floats:?}; stroke {:?} (alpha {} over {}); \
+             laid {:?} (alpha {} over {}); footprint same {}; shown {:?}; errors {}",
+            gpu.computes(),
+            gpu.draws_half_floats(),
+            differ(&stroke, &g_stroke),
+            alpha(&g_stroke),
+            painted(&g_stroke),
+            differ(&laid, &g_laid),
+            alpha(&g_laid),
+            painted(&g_laid),
+            footprint == g_footprint,
+            differ(&shown, &g_shown),
+            gpu.errors()
+        );
+        // where the laid textures differ most
+        let worst = laid
+            .chunks(4)
+            .zip(g_laid.chunks(4))
+            .enumerate()
+            .max_by_key(|(_, (a, b))| a.iter().zip(b.iter()).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0));
+        if let Some((i, (a, b))) = worst {
+            eprintln!("  worst texel ({}, {}): full {a:?}, {name} {b:?}", i % 64, i / 64);
+        }
+    }
 }

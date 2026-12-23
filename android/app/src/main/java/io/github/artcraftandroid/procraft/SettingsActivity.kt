@@ -17,14 +17,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -43,12 +43,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.keptPlugins
+import io.github.artcraftandroid.procraft.canvas.wideColorByDefault
+import io.github.artcraftandroid.procraft.ui.MenuPlace
+import io.github.artcraftandroid.procraft.ui.Pc
 import io.github.artcraftandroid.procraft.ui.Switch
 import io.github.artcraftandroid.procraft.ui.fittedInterfaceSize
+import io.github.artcraftandroid.procraft.ui.kineticVerticalScroll
+import io.github.artcraftandroid.procraft.ui.rememberScrollEdges
+import io.github.artcraftandroid.procraft.ui.rememberScrollFling
 
 /**
  * The app's own settings, apart from the canvas: what Android's page for the app links to as its
@@ -59,10 +68,15 @@ class SettingsActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("interface", Context.MODE_PRIVATE)
         val plugins = keptPlugins(this, prefs)
+        Pc.accentGiven = Pc.accentOf(plugins)
         setContent {
             val size = fittedInterfaceSize(plugins)
             val density = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(density.density * size, density.fontScale)) {
+            // left to right in every language, as the app is
+            CompositionLocalProvider(
+                LocalDensity provides Density(density.density * size, density.fontScale),
+                androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
+            ) {
                 SettingsScreen(prefs) { finish() }
             }
         }
@@ -74,7 +88,7 @@ private val Group = Color(0xFF1C1C1E)
 private val Ink = Color(0xFFFFFFFF)
 private val Dim = Color(0xFF8E8E93)
 private val Line = Color(0xFF38383A)
-private val Blue = Color(0xFF0A84FF)
+private val Blue get() = Pc.tinted(Color(0xFF0A84FF))
 
 /** A row of the page. */
 private sealed class Setting
@@ -89,30 +103,38 @@ private class Amount(val key: String, val detail: String, val min: Float, val ma
 private class Choice(val key: String, val label: String, val options: List<String>, val default: Int) : Setting()
 
 /** The groups of rows, each with its heading (none for "") */
-private val Groups: List<Pair<String, List<Setting>>> = listOf(
+private val Groups: List<Pair<String, List<Setting>>> get() = listOf(
     "" to listOf(
-        Toggle(CanvasViewModel.ORIENTATION_MEMORY, "Canvas Orientation Memory", "An artwork opens zoomed and turned as it was left.", true),
-        Toggle(CanvasViewModel.FIT_INSIDE, "Fit Canvas Inside Interface", "A fitted canvas keeps clear of the top bar and the sidebar.", false),
+        Toggle(CanvasViewModel.ORIENTATION_MEMORY, tr("Canvas Orientation Memory"), tr("An artwork opens zoomed and turned as it was left."), true),
+        Toggle(CanvasViewModel.FIT_INSIDE, tr("Fit Canvas Inside Interface"), tr("A fitted canvas keeps clear of the top bar and the sidebar."), false),
     ),
     "" to listOf(
-        Toggle(CanvasViewModel.NO_TIME_LAPSE, "Disable Time-lapse", "New artworks don't record their time-lapse.", false),
-        Toggle(CanvasViewModel.SIMPLIFIED_UNDOS, "Simplified Undos", "Strokes made in an adjustment undo together once it is left.", true),
+        Toggle(CanvasViewModel.NO_TIME_LAPSE, tr("Disable Time-lapse"), tr("New artworks don't record their time-lapse."), false),
+        Toggle(CanvasViewModel.SIMPLIFIED_UNDOS, tr("Simplified Undos"), tr("Strokes made in an adjustment undo together once it is left."), true),
+        Toggle(CanvasViewModel.KEEP_OFF_CANVAS, tr("Keep Paint Moved Off Canvas"), tr("Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off."), false),
     ),
-    "Maximum Speed Distance" to listOf(
-        Amount(CanvasViewModel.SPEED_DISTANCE, "How far the pen moves before a brush's speed dynamics count it as fast.", 0.25f, 1f, 1f),
+    tr("Maximum Speed Distance") to listOf(
+        Amount(CanvasViewModel.SPEED_DISTANCE, tr("How far the pen moves before a brush's speed dynamics count it as fast."), 0.25f, 1f, 1f),
     ),
-    "Drag and Drop export" to listOf(
-        Choice(CanvasViewModel.DRAG_FORMAT, "Preferred file format", CanvasViewModel.DRAG_FORMATS, 0),
-        Choice(CanvasViewModel.DRAG_IMAGE_FORMAT, "Preferred image format", CanvasViewModel.DRAG_IMAGE_FORMATS, 0),
+    tr("Drag and Drop export") to listOf(
+        Choice(CanvasViewModel.DRAG_FORMAT, tr("Preferred file format"), CanvasViewModel.DRAG_FORMATS, 0),
+        Choice(CanvasViewModel.DRAG_IMAGE_FORMAT, tr("Preferred image format"), CanvasViewModel.DRAG_IMAGE_FORMATS, 0),
     ),
-    "Accessibility" to listOf(
-        Toggle(CanvasViewModel.DISABLE_LIQUID_GLASS, "Disable Liquid Glass", "Panels and bars will have a solid background.", false),
-        Toggle(CanvasViewModel.SINGLE_TOUCH_COMPANION, "Single Touch Gestures Companion", "A floating bar of undo, redo, zoom, move and fit for one finger.", false),
-        Toggle(CanvasViewModel.COLOR_NAMES, "Color Description Notifications", "A message names the colour once it stops changing.", false),
-        Toggle(CanvasViewModel.FEEDBACK_SOUNDS, "Feedback Sounds", "Undo, redo, tools and panels click as they are used.", false),
+    tr("Accessibility") to listOf(
+        Toggle(CanvasViewModel.DISABLE_LIQUID_GLASS, tr("Disable Liquid Glass"), tr("Panels and bars will have a solid background."), false),
+        Toggle(CanvasViewModel.SINGLE_TOUCH_COMPANION, tr("Single Touch Gestures Companion"), tr("A floating bar of undo, redo, zoom, move and fit for one finger."), false),
+        Toggle(CanvasViewModel.COLOR_NAMES, tr("Color Description Notifications"), tr("A message names the colour once it stops changing."), false),
+        Toggle(CanvasViewModel.FEEDBACK_SOUNDS, tr("Feedback Sounds"), tr("Undo, redo, tools and panels click as they are used."), false),
         Toggle(
-            CanvasViewModel.TAP_ASSISTANCE, "Tap Assistance - Initial Touch Location Support",
-            "A tap lands where the finger first touched, even if it drifts before lifting.", false,
+            CanvasViewModel.TAP_ASSISTANCE, tr("Tap Assistance - Initial Touch Location Support"),
+            tr("A tap lands where the finger first touched, even if it drifts before lifting."), false,
+        ),
+    ),
+    tr("Display") to listOf(
+        Toggle(
+            CanvasViewModel.WIDE_COLOR, tr("Wide Color"),
+            tr("Display P3 canvases show their brightest colors. Turn off if the bars blur or colors look dull on this screen."),
+            wideColorByDefault(),
         ),
     ),
 )
@@ -122,10 +144,10 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () 
     var licences by remember { mutableStateOf(false) }
     if (licences) return Licences { licences = false }
     Box(Modifier.fillMaxSize().background(Back).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp)) {
+        Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().kineticVerticalScroll(rememberScrollState()).padding(24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("ProCraft", color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                Text("Done", color = Blue, fontSize = 17.sp, modifier = Modifier.clickable(onClick = onDone).padding(8.dp))
+                Text(tr("ProCraft"), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(tr("Done"), color = Blue, fontSize = 17.sp, modifier = Modifier.clickable(onClick = onDone).padding(8.dp))
             }
             for ((heading, rows) in Groups) {
                 Text(heading.uppercase(), color = Dim, fontSize = 13.sp, modifier = Modifier.padding(start = 16.dp, top = 24.dp, bottom = 6.dp))
@@ -140,11 +162,25 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () 
                     }
                 }
             }
-            // the licences of what the app is made with
+            // the licences of what the app is made with; and the app's log to share, with no canvas
+            // to open for Help's (an artwork that closes the app as it opens, say)
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
             Column(Modifier.padding(top = 24.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Group)) {
                 Row(Modifier.fillMaxWidth().clickable { licences = true }.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Licenses", color = Ink, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Text(tr("Licenses"), color = Ink, fontSize = 17.sp, modifier = Modifier.weight(1f))
                     Text("›", color = Dim, fontSize = 20.sp)
+                }
+                Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(Line))
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        io.github.artcraftandroid.procraft.ui.shareLog(context, scope) {
+                            android.widget.Toast.makeText(context, io.github.artcraftandroid.procraft.ui.LOG_NOT_READY, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr("Share Log"), color = Blue, fontSize = 17.sp)
                 }
             }
         }
@@ -210,16 +246,24 @@ private fun ChoiceRow(prefs: android.content.SharedPreferences, s: Choice) {
         // the menu opens under the value
         Box {
             Text(s.options[chosen], color = Dim, fontSize = 17.sp)
-            DropdownMenu(open, { open = false }, containerColor = Group) {
-                s.options.forEachIndexed { i, name ->
-                    DropdownMenuItem(
-                        text = { Text(name, color = if (i == chosen) Blue else Ink, fontSize = 17.sp) },
-                        onClick = {
-                            chosen = i
-                            prefs.edit {putInt(s.key, i)}
-                            open = false
-                        },
-                    )
+            if (open) {
+                val position = remember { MenuPlace { anchor, size -> IntOffset(anchor.right - size.width, anchor.bottom) } }
+                Popup(position, onDismissRequest = { open = false }, properties = PopupProperties(focusable = true)) {
+                    Surface(color = Group, shape = RoundedCornerShape(4.dp), shadowElevation = 3.dp) {
+                        Column(Modifier.widthIn(min = 112.dp, max = 280.dp).heightIn(max = 320.dp)
+                            .kineticVerticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+                            s.options.forEachIndexed { i, name ->
+                                DropdownMenuItem(
+                                    text = { Text(name, color = if (i == chosen) Blue else Ink, fontSize = 17.sp) },
+                                    onClick = {
+                                        chosen = i
+                                        prefs.edit().putInt(s.key, i).apply()
+                                        open = false
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -236,7 +280,7 @@ private fun Licences(onBack: () -> Unit) {
     val paragraphs = remember {
         fun asset(name: String) = runCatching { context.assets.open(name).bufferedReader().use { it.readText() } }.getOrDefault("")
         val gap = "\n\n"
-        val text = "The interface font is Inter, by The Inter Project Authors, under the SIL Open Font License 1.1." + gap +
+        val text = tr("The interface font is Inter, by The Inter Project Authors, under the SIL Open Font License 1.1.") + gap +
             asset("fonts/Inter-OFL.txt").trim() + gap +
             "The app keeps Lucide icons (lucide.dev), by Lucide Icons and Contributors, under the ISC License." + gap +
             asset("icons/LICENSE-lucide.txt").trim() + gap + asset("licenses.txt")
@@ -244,10 +288,14 @@ private fun Licences(onBack: () -> Unit) {
     }
     androidx.activity.compose.BackHandler(onBack = onBack)
     Box(Modifier.fillMaxSize().background(Back).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-        androidx.compose.foundation.lazy.LazyColumn(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 24.dp)) {
+        androidx.compose.foundation.lazy.LazyColumn(
+            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 24.dp),
+            flingBehavior = rememberScrollFling(),
+            overscrollEffect = rememberScrollEdges(),
+        ) {
             item {
-                Text("‹ Settings", color = Blue, fontSize = 17.sp, modifier = Modifier.padding(top = 24.dp).clickable(onClick = onBack).padding(vertical = 8.dp))
-                Text("Licenses", color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp, bottom = 16.dp))
+                Text(tr("‹ Settings"), color = Blue, fontSize = 17.sp, modifier = Modifier.padding(top = 24.dp).clickable(onClick = onBack).padding(vertical = 8.dp))
+                Text(tr("Licenses"), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp, bottom = 16.dp))
             }
             items(paragraphs.size) { i -> Text(paragraphs[i], color = Dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 12.dp)) }
         }

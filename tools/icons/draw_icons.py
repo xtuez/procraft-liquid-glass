@@ -1,16 +1,20 @@
-"""Draws ProCraft's own interface icons from plain geometry (docs/icons/STYLE_GUIDE.md) and puts them
-in place: an SVG master per icon (assets/icons/procraft/<name>.svg, a 24-unit grid), and its path
-data, scaled into its slot (assets/icons/slots.tsv), in Icons.kt.
+"""Draws ProCraft's own interface icons from plain geometry (docs/icons/STYLE_GUIDE.md), takes in the
+ones contributors drew (assets/icons/contributed/), and puts them in place: an SVG master per icon
+(assets/icons/procraft/<name>.svg, a 24-unit grid), and its path data, scaled into its slot
+(assets/icons/slots.tsv), in Icons.kt. The plugins' own icons (PLUGIN_ICONS) go the same way into
+their folders: a master in plugins/<plugin>/icons/<key>.svg, and its path data, on the grid, into the
+manifest's menu choice of that key.
 Needs shapely. Run from anywhere:
 
     python tools/icons/draw_icons.py
 """
 
 import math
+import sys
 import os
 import re
 
-from shapely.affinity import rotate, translate
+from shapely.affinity import rotate, scale, translate
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
@@ -19,6 +23,10 @@ MASTERS = os.path.join(ROOT, 'assets', 'icons', 'procraft')
 SLOTS = os.path.join(ROOT, 'assets', 'icons', 'slots.tsv')
 ICONS = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'io', 'github',
                      'artcraftandroid', 'procraft', 'ui', 'Icons.kt')
+PLUGINS = os.path.join(ROOT, 'plugins')
+POCKET_MASTERS = os.path.join(ROOT, 'pocket', 'assets', 'icons')
+POCKET_GLYPHS = os.path.join(ROOT, 'pocket', 'android', 'ui', 'src', 'main', 'java', 'io', 'github',
+                             'artcraftandroid', 'procraftpocket', 'PocketGlyphs.kt')
 
 GAP = 1.2  # a knockout's width
 SQ2 = math.sqrt(0.5)
@@ -57,6 +65,174 @@ def along_diagonal(shape, tip):
     return translate(rotate(shape, -45, origin=(0, 0)), tip[0], tip[1])
 
 
+SVG_TOKEN = re.compile(r'[MmLlHhVvCcSsQqTtZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
+
+
+def path_rings(d):
+    """SVG path data (M, L, H, V, C, S, Q, T and Z, absolute or relative) as closed rings, curves
+    flattened."""
+    tokens = SVG_TOKEN.findall(d)
+    if re.search(r'[Aa]', d):
+        raise SystemExit(f'path data with arcs: {d[:40]}')
+    rings, ring, cmd, i = [], None, None, 0
+    x = y = 0.0
+    # the last cubic's and the last quadratic's second control point, which S and T mirror
+    ctrl = qctrl = None
+    while i < len(tokens):
+        if tokens[i].isalpha():
+            cmd = tokens[i]
+            i += 1
+            if cmd in 'Zz':
+                if ring:
+                    rings.append(ring)
+                    x, y = ring[0]
+                ring, ctrl, qctrl = None, None, None
+                continue
+        nums = {'M': 2, 'L': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'T': 2}[cmd.upper()]
+        v = [float(t) for t in tokens[i:i + nums]]
+        i += nums
+        rel = cmd.islower()
+        ox, oy = (x, y) if rel else (0.0, 0.0)
+        c = cmd.upper()
+        if c == 'M':
+            if ring:
+                rings.append(ring)
+            x, y = v[0] + ox, v[1] + oy
+            ring, ctrl, qctrl = [(x, y)], None, None
+            cmd = 'l' if rel else 'L'
+            continue
+        if c in 'LHV':
+            if c == 'L':
+                x, y = v[0] + ox, v[1] + oy
+            elif c == 'H':
+                x = v[0] + ox
+            else:
+                y = v[0] + oy
+            ring.append((x, y))
+            ctrl = qctrl = None
+            continue
+        if c in 'QT':
+            if c == 'Q':
+                q, p3 = (v[0] + ox, v[1] + oy), (v[2] + ox, v[3] + oy)
+            else:
+                q = (2 * x - qctrl[0], 2 * y - qctrl[1]) if qctrl else (x, y)
+                p3 = (v[0] + ox, v[1] + oy)
+            for k in range(1, 17):
+                t = k / 16
+                u = 1 - t
+                ring.append((u * u * x + 2 * u * t * q[0] + t * t * p3[0], u * u * y + 2 * u * t * q[1] + t * t * p3[1]))
+            ctrl, qctrl = None, q
+            x, y = p3
+            continue
+        qctrl = None
+        if c == 'C':
+            p1, p2, p3 = (v[0] + ox, v[1] + oy), (v[2] + ox, v[3] + oy), (v[4] + ox, v[5] + oy)
+        else:
+            p1 = (2 * x - ctrl[0], 2 * y - ctrl[1]) if ctrl else (x, y)
+            p2, p3 = (v[0] + ox, v[1] + oy), (v[2] + ox, v[3] + oy)
+        for k in range(1, 17):
+            t = k / 16
+            u = 1 - t
+            ring.append((u ** 3 * x + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+                         u ** 3 * y + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1]))
+        ctrl = p2
+        x, y = p3
+    if ring:
+        rings.append(ring)
+    return rings
+
+
+def svg_parts(path):
+    """A drawing made in an editor: each of its paths, polygons and rectangles as a filled shape, its
+    viewBox (if not 0 0 24 24) mapped onto the 24 grid."""
+    text = open(path, encoding='utf-8').read()
+    view = re.search(r'<svg\b[^>]*\bviewBox="([^"]*)"', text)
+    vx, vy, vw, vh = (float(t) for t in view.group(1).replace(',', ' ').split()) if view else (0.0, 0.0, 24.0, 24.0)
+    parts = []
+    for tag, attrs in re.findall(r'<(path|polygon|rect)\b([^>]*)>', text):
+        a = dict(re.findall(r'([\w-]+)="([^"]*)"', attrs))
+        if tag == 'path':
+            rings = path_rings(a['d'])
+        elif tag == 'polygon':
+            n = [float(t) for t in re.findall(r'[-+]?(?:\d+\.?\d*|\.\d+)', a['points'])]
+            rings = [list(zip(n[0::2], n[1::2]))]
+        else:
+            x0, y0, w, h = (float(a.get(k, 0)) for k in ('x', 'y', 'width', 'height'))
+            r = float(a.get('rx', a.get('ry', 0)))
+            rings = [list(soft(box(x0, y0, x0 + w, y0 + h), r).exterior.coords)]
+        if (vx, vy, vw, vh) != (0.0, 0.0, 24.0, 24.0):
+            rings = [[((x - vx) * 24 / vw, (y - vy) * 24 / vh) for x, y in ring] for ring in rings]
+        # each ring cuts what it lies over (even-odd), which is the same as non-zero for drawings
+        # whose holes run the other way round
+        shape = Polygon()
+        for ring in rings:
+            shape = shape.symmetric_difference(Polygon(ring).buffer(0))
+        parts.append(shape)
+    return parts
+
+
+# Drawings given by contributors (assets/icons/contributed/<who>/<name>.svg, on the same 24 grid)
+# and who drew them, for their masters' notes.
+CONTRIBUTED = os.path.join(ROOT, 'assets', 'icons', 'contributed')
+CONTRIBUTORS = {'lork': 'lork (github.com/lork-fork)'}
+
+
+def contributed(who, name, weight=0.0, soft_by=0.15):
+    """A contributor's drawing settled into the set: every part widened by `weight` each side
+    (narrowed if negative), so its lines are as heavy as the drawn icons' beside it where it is
+    shown, and its outer corners rounded by at least `soft_by` (the sparkles' round, the smallest
+    in the set)."""
+    drawn = [part.buffer(weight - soft_by, quad_segs=8).buffer(soft_by, quad_segs=8)
+             for part in svg_parts(os.path.join(CONTRIBUTED, who, f'{name}.svg'))]
+    return unary_union(drawn)
+
+
+def lork_arrow():
+    """Transform: lork's arrow (the corners of assets/icons/contributed/lork/transform.svg) with its head
+    shortened along its line and its tail drawn out to meet it."""
+    tip, barb_l, barb_r = (19.41, 4.56), (5.78, 10.62), (13.43, 18.27)
+    notch_l, notch_r = (10.77, 11.67), (12.33, 13.27)
+    tail_end, tail_join, tail_r = (6.17, 17.85), (11.55, 12.47), 1.12
+    length = math.hypot(tip[0] - tail_end[0], tip[1] - tail_end[1])
+    u = ((tip[0] - tail_end[0]) / length, (tip[1] - tail_end[1]) / length)
+    ang = math.degrees(math.atan2(u[1], u[0]))
+    head = rotate(Polygon([tip, barb_r, notch_r, notch_l, barb_l]), -ang, origin=tip)
+    head = rotate(scale(head, 0.73, 1.0, origin=tip), ang, origin=tip)
+    tail = capsule(tail_end, (tail_join[0] + u[0] * 3.0, tail_join[1] + u[1] * 3.0), tail_r)
+    return soft(unary_union([soft(head, 0.3), tail]), 0.15)
+
+
+def lork_eraser_whole():
+    """Erase: lork's eraser (assets/icons/contributed/lork/erase.svg), its band's lower end drawn whole
+    (lork's long sides carried on to a rounded end, as at the top) instead of cut off flat."""
+    block = svg_parts(os.path.join(CONTRIBUTED, 'lork', 'erase.svg'))[0]
+    # the band's corners: the two at the cut beside the block, and the two at its end
+    a, b, c, d = (4.29, 13.25), (11.32, 20.28), (7.465, 24.135), (0.435, 17.105)
+    band = Polygon([a, b, c, d])
+    u = (math.sqrt(0.5), -math.sqrt(0.5))
+    near_cut = Polygon([(a[0] - u[0] * 2.5 - 9, a[1] - u[1] * 2.5 - 9), (a[0] - u[0] * 2.5 + 9, a[1] - u[1] * 2.5 + 9),
+                        (a[0] + u[0] * 9 + 9, a[1] + u[1] * 9 + 9), (a[0] + u[0] * 9 - 9, a[1] + u[1] * 9 - 9)])
+    band = unary_union([soft(band, 1.93), band.intersection(near_cut)])
+    return soft(unary_union([block, band]), 0.15)
+
+
+def lork_layers():
+    """Layers: lork's two sheets (assets/icons/contributed/lork/layers.svg), the back one set further
+    back up to the right."""
+    front = soft(box(3.33, 7.4, 16.5, 20.57), 1.3)
+    back = translate(soft(box(7.5, 3.43, 20.67, 16.6), 1.3), 2.1, -2.1).difference(front.buffer(GAP))
+    return soft(unary_union([front, back]), 0.15)
+
+
+# The contributed icons and who drew each, and those adjusted here (with what was done). Their lines
+# weigh about what the bar's glyphs' do where they are shown, so they get no weight.
+CONTRIBUTED_ICONS = {'adjustments': 'lork', 'selection': 'lork', 'brush': 'lork', 'transform': 'lork', 'erase': 'lork',
+                     'smudge': 'lork', 'layers': 'lork'}
+ADJUSTED = {'transform': (lork_arrow, 'its head shortened and its tail drawn out'),
+            'erase': (lork_eraser_whole, 'its lower end drawn whole'),
+            'layers': (lork_layers, 'its back sheet set further back')}
+
+
 def wrench():
     """Actions: an open-end wrench with a hole in its handle."""
     head = (15.5, 8.5)
@@ -67,27 +243,9 @@ def wrench():
 
 
 def wand():
-    """Adjustments: a wand with a banded tip and three sparkles."""
+    """Automatic: a wand with a banded tip and three sparkles."""
     shaft = capsule((4.5, 19.5), (15.0, 9.0), 1.5).difference(gap_across((12.6, 11.4), (SQ2, -SQ2), 6))
     return unary_union([shaft, star(18.6, 5.2, 3.3), star(11.2, 4.0, 2.0), star(20.2, 11.8, 1.8)])
-
-
-def selection():
-    """Selection: a selection's four corner marks around a solid square."""
-    marks = []
-    for (cx, cy), (dx, dy) in (((3.5, 3.5), (1, 1)), ((20.5, 3.5), (-1, 1)), ((3.5, 20.5), (1, -1)), ((20.5, 20.5), (-1, -1))):
-        marks.append(capsule((cx, cy), (cx + 5 * dx, cy), 1.1))
-        marks.append(capsule((cx, cy), (cx, cy + 5 * dy), 1.1))
-    inside = soft(box(8.6, 8.6, 15.4, 15.4), 1.0)
-    return unary_union(marks + [inside])
-
-
-def arrow():
-    """Transform: a solid arrow pointing up and to the right."""
-    shaft = capsule((0, 0), (9.0, 0), 1.3)
-    head = soft(Polygon([(7.0, -5.0), (15.6, 0), (7.0, 5.0)]), 0.6)
-    shape = unary_union([shaft, head])
-    return along_diagonal(translate(shape, -7.8, 0), (12.0, 12.0))
 
 
 def paintbrush():
@@ -99,32 +257,15 @@ def paintbrush():
     return along_diagonal(unary_union([soft(bristles, 0.3), ferrule, handle]), (4.0, 20.0))
 
 
-def fingertip():
-    """Smudge: a fingertip pressing on a smear."""
-    finger = capsule((14.6, 2.6), (10.0, 12.4), 3.4)
-    crease = gap_across((12.9, 6.2), (-0.42, 0.91), 8)
-    finger = finger.difference(crease)
-    wave = LineString([(3.8 + 16.4 * t, 19.4 - 1.4 * math.sin(t * 2 * math.pi)) for t in [i / 40 for i in range(41)]])
-    return unary_union([finger, wave.buffer(1.3, quad_segs=10)])
-
-
-def eraser():
-    """Erase: an eraser block with a band, on a line."""
-    block = soft(box(0, -3.8, 14.5, 3.8), 1.2).difference(box(4.6, -5, 4.6 + GAP, 5))
-    block = translate(rotate(translate(block, -7.25, 0), -45, origin=(0, 0)), 12.0, 10.4)
-    line = capsule((3.5, 20.8), (20.5, 20.8), 1.0)
-    return unary_union([block, line])
-
-
 def layers():
-    """Layers: two stacked sheets, the top one solid."""
+    """Canvas information's Layers and Layer Select: two stacked sheets, the top one solid."""
     top = soft(Polygon([(12, 2.6), (21.4, 8.4), (12, 14.2), (2.6, 8.4)]), 1.0)
     under = LineString([(2.8, 14.2), (12, 19.9), (21.2, 14.2)]).buffer(1.2, quad_segs=10)
     return unary_union([top, under])
 
 
-def turning_arrow(mirror):
-    """Undo (or, mirrored, Redo): a curved arrow turning back."""
+def turning_arrow():
+    """Reset's arrow: a curved arrow turning back."""
     cx, cy, r = 13.0, 13.0, 6.4
     angles = [math.radians(-150 + 260 * i / 64) for i in range(65)]
     arc = LineString([(cx + r * math.cos(a), cy + r * math.sin(a)) for a in angles]).buffer(1.25, cap_style='flat')
@@ -135,11 +276,20 @@ def turning_arrow(mirror):
     normal = (math.cos(a), math.sin(a))
     tip = (sx + back[0] * 3.6, sy + back[1] * 3.6)
     head = soft(Polygon([tip, (sx + normal[0] * 3.6, sy + normal[1] * 3.6), (sx - normal[0] * 3.6, sy - normal[1] * 3.6)]), 0.45)
-    shape = unary_union([arc, head])
-    if mirror:
-        from shapely.affinity import scale
-        shape = scale(shape, -1, 1, origin=(12, 12))
-    return shape
+    return unary_union([arc, head])
+
+
+def u_turn_arrow(mirror):
+    """Undo (or, mirrored, Redo): Josh's arrow, as he drew it on a 216-unit grid and put here on the
+    24 grid. A line 20 thick with round ends runs right along the bottom, turns up round a half circle
+    and runs back left to a triangular head pointing back, its corners rounded as if stroked 20 wide."""
+    k = 24 / 216
+    cx, cy, r = 139.0, 124.5, 50.5
+    turn = [(cx + r * math.cos(a), cy + r * math.sin(a)) for a in (math.radians(90 - 180 * i / 64) for i in range(65))]
+    line = LineString([(42.0, 175.0), *turn, (82.0, 74.0)]).buffer(10.0, quad_segs=16)
+    head = Polygon([(28.0, 74.0), (80.0, 43.0), (80.0, 105.0)]).buffer(10.0, quad_segs=16)
+    shape = scale(unary_union([line, head]), k, k, origin=(0, 0))
+    return scale(shape, -1, 1, origin=(12, 12)) if mirror else shape
 
 
 def ring(cx, cy, r, w):
@@ -392,7 +542,7 @@ def interpolation():
 
 def reset_transform():
     """Reset: a turning arrow back, round a dot."""
-    return unary_union([turning_arrow(False), Point(13.0, 13.0).buffer(1.6, quad_segs=12)])
+    return unary_union([turning_arrow(), Point(13.0, 13.0).buffer(1.6, quad_segs=12)])
 
 
 def colour_wheel():
@@ -731,6 +881,30 @@ def new_set():
     return folder().difference(capsule((8.6, 14.8), (15.4, 14.8), 1.1)).difference(capsule((12.0, 11.4), (12.0, 18.2), 1.1))
 
 
+def new_layer():
+    """New layer: a single sheet with a plus cut out of it."""
+    sheet = soft(Polygon([(12, 5.8), (22, 12), (12, 18.2), (2, 12)]), 1.0)
+    return sheet.difference(capsule((9.1, 12), (14.9, 12), 1.1)).difference(capsule((12, 9.1), (12, 14.9), 1.1))
+
+
+def volumes():
+    """Libraries: three volumes standing on a shelf, the last leaning away from the others."""
+    shelf = soft(box(2.5, 19.0, 21.5, 20.8), 0.6)
+    first = soft(box(3.6, 6.0, 7.8, 18.0), 0.6).difference(box(3.6, 8.0, 7.8, 9.0))
+    second = soft(box(9.0, 4.0, 13.0, 18.0), 0.6).difference(box(9.0, 6.0, 13.0, 7.0))
+    leaning = rotate(soft(box(14.4, 7.0, 18.4, 18.4), 0.6), 12, origin=(18.4, 18.4))
+    return unary_union([shelf, first, second, leaning])
+
+
+def new_library():
+    """New library: two volumes on a shelf with a plus beside them."""
+    shelf = soft(box(2.5, 19.0, 13.6, 20.8), 0.6)
+    first = soft(box(3.6, 6.0, 7.8, 18.0), 0.6).difference(box(3.6, 8.0, 7.8, 9.0))
+    second = soft(box(9.0, 4.0, 13.0, 18.0), 0.6).difference(box(9.0, 6.0, 13.0, 7.0))
+    cross = unary_union([capsule((15.2, 12.0), (21.6, 12.0), 1.2), capsule((18.4, 8.8), (18.4, 15.2), 1.2)])
+    return unary_union([shelf, first, second, cross])
+
+
 def chevron(angle=0):
     """A chevron pointing right (turned by `angle`)."""
     return rotate(LineString([(9.0, 4.5), (16.0, 12.0), (9.0, 19.5)]).buffer(1.3, join_style='round'), angle, origin=(12, 12))
@@ -903,6 +1077,18 @@ def solid_triangle(equal):
 def solid_quad():
     """Quadrilateral: a solid trapezoid."""
     return soft(Polygon([(6.5, 5.5), (17.5, 5.5), (22.0, 18.5), (2.0, 18.5)]), 1.0)
+
+
+def picker_triangle():
+    """A colour triangle: a solid triangle with equal sides, pointing up."""
+    return solid_triangle(True)
+
+
+def triangle_in_ring():
+    """A colour triangle in a hue ring: a ring, and inside it a solid triangle pointing up."""
+    r = 5.6
+    corners = [(12.0 + r * math.cos(a), 12.6 + r * math.sin(a)) for a in (-math.pi / 2, math.pi / 6, 5 * math.pi / 6)]
+    return unary_union([ring(12.0, 12.0, 8.8, 2.4), soft(Polygon(corners), 0.6)])
 
 
 def solid_rect(square):
@@ -1579,9 +1765,8 @@ BLENDS = {'multiply': overlap_dark, 'darken': darken, 'shade': sunset, 'color-bu
 # drawn smaller than the box they're placed in: a bare symbol filling a tile's box is too heavy
 SHRINK = {'blend-subtract': 0.75, 'blend-divide': 0.85}
 DRAWINGS = {
-    'actions': wrench, 'adjustments': wand, 'selection': selection, 'transform': arrow,
-    'brush': paintbrush, 'smudge': fingertip, 'erase': eraser, 'layers': layers,
-    'undo': lambda: turning_arrow(False), 'redo': lambda: turning_arrow(True),
+    'actions': wrench,
+    'undo': lambda: u_turn_arrow(False), 'redo': lambda: u_turn_arrow(True),
     'tabadd': plus, 'tabcanvas': canvas_tab, 'tabshare': share_tab, 'tabimport': import_tab, 'tabvideo': video_tab,
     'tabprefs': prefs_tab, 'tabhelp': help_tab,
     'automatic': wand, 'freehand': lasso, 'rectangleshape': rectangle_tool, 'ellipseshape': ellipse_tool,
@@ -1597,14 +1782,15 @@ DRAWINGS = {
     'adjustchromatic': fringed_lens, 'adjustliquify': spiral, 'adjustclone': stamp,
     'modedisc': colour_disc, 'modeclassic': classic_picker, 'modeharmony': harmony, 'modevalue': value_sliders,
     'modepalettes': palette, 'modelayer': one_sheet, 'modepencil': pencil, 'apply': check_in_disc, 'preview': eye,
-    'canceladjust': cross_in_disc, 'pieundo': lambda: turning_arrow(False), 'piereset': reset_transform,
+    'canceladjust': cross_in_disc, 'pieundo': lambda: u_turn_arrow(False), 'piereset': reset_transform,
     'adjustknob': knob,
     'studiostroke': dotted_path, 'studiostabilize': smoothed, 'studiotaper': spindle, 'studioshape': three_shapes,
     'studiograin': grain_tile, 'studiorendering': roller, 'studiowet': two_drops, 'studiocolor': colour_circles,
     'studiodynamics': chevrons, 'studiostylus': stylus, 'studioproperties': gear, 'studiomaterials': material_ball,
     'studiopreview': eye, 'studioabout': name_tag,
     'infoabout': name_tag, 'infodimensions': ruler, 'infolayers': layers, 'infoprofile': gamut, 'infovideo': video_tab,
-    'infostatistics': pie, 'menunewbrush': new_brush, 'menunewset': new_set, 'menushare': share_tab,
+    'infostatistics': pie, 'menunewbrush': new_brush, 'menunewset': new_set, 'menunewlayer': new_layer, 'menushare': share_tab,
+    'menulibraries': volumes, 'menunewlibrary': new_library,
     'menuchevron': chevron, 'disclose': lambda: chevron(90), 'donetick': tick, 'add': plus, 'fullscreen': full_screen,
     'cardcompact': rows, 'cardstack': stacked_cards, 'folder-fill': folder, 'sweep': bin_, 'keyboard': keyboard,
     'gesturegeneral': prefs_tab, 'gesturecopypaste': copy_paste, 'gestureassisted': guided_line,
@@ -1628,8 +1814,40 @@ DRAWINGS = {
     'recentset': hourglass, 'swipe-find': target, 'swipe-pin': upright_tack, 'swipe-unpin': struck_tack,
     'swipe-clear': broom, 'menuclear': broom, 'pinmark': upright_tack, 'alertquestion': question_disc,
 }
+DRAWINGS.update({name: ADJUSTED[name][0] if name in ADJUSTED else (lambda who=who, name=name: contributed(who, name))
+                 for name, who in CONTRIBUTED_ICONS.items()})
 DRAWINGS.update({f'set-{k}': draw for k, draw in enumerate(SET_ICONS)})
 DRAWINGS.update({f'blend-{k}': draw for k, draw in BLENDS.items()})
+
+
+# The plugins' own icons: (plugin folder, menu choice key) -> drawing.
+PLUGIN_ICONS = {
+    ('colour-tools', 'square'): lambda: solid_rect(True),
+    ('colour-tools', 'triangle'): picker_triangle,
+    ('colour-tools', 'ring'): triangle_in_ring,
+}
+
+
+def worn_eraser():
+    """ProCraft Pocket's Erase: a block eraser on a slope up to the right, its bare tip at the lower
+    left parted from the rest by a knockout, and the tip worn flat where it meets the paper. The
+    slope (41.5 degrees) makes its ink 26.7 by 22.7, as the phone's slot measures."""
+    length, width, tip, worn = 20.0, 8.6, 6.4, 2.0
+    block = soft(box(0, -width / 2, length, width / 2), 1.0)
+    cut = LineString([(tip, -width), (tip, width)]).buffer(GAP / 2, cap_style='flat')
+    shape = rotate(block.difference(cut), -41.5, origin=(0, 0))
+    x0, y0, x1, y1 = shape.bounds
+    shape = shape.difference(box(x0 - 1, y1 - worn, x1 + 1, y1 + 1))
+    x0, y0, x1, y1 = shape.bounds
+    return translate(soft(shape, 0.3), 12 - (x0 + x1) / 2, 12 - (y0 + y1) / 2)
+
+
+# ProCraft Pocket's own glyphs: name -> (Kotlin name, drawing, frame, its ink box in the frame (x0, y0,
+# x1, y1), what it is). Each goes in PocketGlyphs, its master in pocket/assets/icons/.
+POCKET_ICONS = {
+    'erase': ('Erase', worn_eraser, 44, (8.65, 10.65, 35.35, 33.35),
+              "the cluster's Erase: a block eraser on a slope, its tip worn flat (ink 26.7 x 22.7)"),
+}
 
 
 def fmt(v):
@@ -1664,9 +1882,16 @@ def main():
     src = open(ICONS, encoding='utf-8', newline='').read()
     for name, draw in DRAWINGS.items():
         shape = draw().simplify(0.02)
+        if name in CONTRIBUTED_ICONS:
+            who = CONTRIBUTED_ICONS[name]
+            how = f'{ADJUSTED[name][1]}, ' if name in ADJUSTED else ''
+            origin = (f'drawn by {CONTRIBUTORS[who]}, {how}placed from assets/icons/contributed/{who}/{name}.svg '
+                      'by tools/icons/draw_icons.py')
+        else:
+            origin = 'original, drawn by tools/icons/draw_icons.py'
         with open(os.path.join(MASTERS, f'{name}.svg'), 'w', encoding='utf-8', newline='\n') as f:
             f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">\n'
-                    f'  <!-- ProCraft {name} icon: original, drawn by tools/icons/draw_icons.py. MIT OR Apache-2.0. -->\n'
+                    f'  <!-- ProCraft {name} icon: {origin}. MIT OR Apache-2.0. -->\n'
                     f'  <path fill="currentColor" fill-rule="evenodd" d="{path_data(shape)}"/>\n</svg>\n')
         w, h, (x0, y0, x1, y1) = places[name]
         bx0, by0, bx1, by1 = shape.bounds
@@ -1681,7 +1906,77 @@ def main():
             raise SystemExit(f'{name}: {n} places in Icons.kt')
     open(ICONS, 'w', encoding='utf-8', newline='').write(src)
     print(f'{len(DRAWINGS)} icons drawn')
+    plugin_icons()
+
+
+def plugin_icons():
+    """Each plugin's own icons: its master in its folder, its path data (on the grid, as drawn) in the
+    menu choice of its key in its manifest."""
+    for (plugin, key), draw in PLUGIN_ICONS.items():
+        d = path_data(draw().simplify(0.02))
+        folder = os.path.join(PLUGINS, plugin)
+        os.makedirs(os.path.join(folder, 'icons'), exist_ok=True)
+        with open(os.path.join(folder, 'icons', f'{key}.svg'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">\n'
+                    f'  <!-- ProCraft {plugin} plugin icon "{key}": original, drawn by tools/icons/draw_icons.py. '
+                    'MIT OR Apache-2.0. -->\n'
+                    f'  <path fill="currentColor" fill-rule="evenodd" d="{d}"/>\n</svg>\n')
+        manifest = os.path.join(folder, 'craft-extension.json')
+        text = open(manifest, encoding='utf-8', newline='').read()
+        choice = re.compile(r'("key": "' + re.escape(key) + r'",[^{}]*?"icon": ")[^"]*(")')
+        text, n = choice.subn(lambda m: m.group(1) + d + m.group(2), text)
+        if n != 1:
+            raise SystemExit(f'{plugin}/{key}: {n} menu choices in its manifest')
+        open(manifest, 'w', encoding='utf-8', newline='').write(text)
+    print(f'{len(PLUGIN_ICONS)} plugin icons drawn')
+
+
+def pocket_icons():
+    """ProCraft Pocket's own glyphs: a master each in pocket/assets/icons/<name>.svg, and PocketGlyphs.kt
+    with each one's path data fitted to its ink box."""
+    os.makedirs(POCKET_MASTERS, exist_ok=True)
+    vals = []
+    for name, (kotlin, draw, frame, (x0, y0, x1, y1), what) in POCKET_ICONS.items():
+        shape = draw().simplify(0.02)
+        with open(os.path.join(POCKET_MASTERS, f'{name}.svg'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">\n'
+                    f'  <!-- ProCraft Pocket {name} glyph: original, drawn by tools/icons/draw_icons.py. '
+                    'MIT OR Apache-2.0. -->\n'
+                    f'  <path fill="currentColor" fill-rule="evenodd" d="{path_data(shape)}"/>\n</svg>\n')
+        bx0, by0, bx1, by1 = shape.bounds
+        s = min((x1 - x0) / (bx1 - bx0), (y1 - y0) / (by1 - by0))
+        ox = (x0 + x1) / 2 - s * (bx0 + bx1) / 2
+        oy = (y0 + y1) / 2 - s * (by0 + by1) / 2
+        d = path_data(shape, lambda x, y: (ox + s * x, oy + s * y))
+        vals.append(f'    /** {what[0].upper()}{what[1:]}. */\n'
+                    f'    val {kotlin} by lazy {{ glyph("{name}", {fmt(frame)}f, "{d}") }}\n')
+    with open(POCKET_GLYPHS, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('package io.github.artcraftandroid.procraftpocket\n\n'
+                'import androidx.compose.ui.graphics.Color\n'
+                'import androidx.compose.ui.graphics.PathFillType\n'
+                'import androidx.compose.ui.graphics.SolidColor\n'
+                'import androidx.compose.ui.graphics.vector.ImageVector\n'
+                'import androidx.compose.ui.graphics.vector.addPathNodes\n'
+                'import androidx.compose.ui.unit.dp\n\n'
+                '/**\n'
+                " * ProCraft Pocket's own glyphs (docs/icons/STYLE_GUIDE.md), drawn by tools/icons/draw_icons.py (its\n"
+                ' * masters in pocket/assets/icons/): each in its frame, filled, its knockouts cut out (even-odd).\n'
+                ' * Made by that script: draw again rather than edit here.\n'
+                ' */\n'
+                'object PocketGlyphs {\n'
+                + '\n'.join(vals) +
+                '\n    private fun glyph(name: String, frame: Float, d: String): ImageVector =\n'
+                '        ImageVector.Builder(name = name, defaultWidth = frame.dp, defaultHeight = frame.dp, viewportWidth = frame, viewportHeight = frame)\n'
+                '            .addPath(pathData = addPathNodes(d), pathFillType = PathFillType.EvenOdd, fill = SolidColor(Color.White))\n'
+                '            .build()\n'
+                '}\n')
+    print(f'{len(POCKET_ICONS)} Pocket glyphs drawn')
 
 
 if __name__ == '__main__':
-    main()
+    # --pocket: Pocket's glyphs alone, the app's and the plugins' left as they are
+    if '--pocket' in sys.argv:
+        pocket_icons()
+    else:
+        main()
+        pocket_icons()

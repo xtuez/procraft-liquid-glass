@@ -45,7 +45,8 @@ class DragProvider : ContentProvider() {
         val out = made(ctx, uri) ?: return null
         // made again only if the artwork changed since
         if (out.lastModified() < File(dir, "artwork.json").lastModified() || !out.exists()) {
-            if (!exportArtwork(dir, segments[0], out)) return null
+            // (why not said in the log)
+            if (exportArtwork(dir, segments[0], out) != null) return null
         }
         return ParcelFileDescriptor.open(out, ParcelFileDescriptor.MODE_READ_ONLY)
     }
@@ -86,28 +87,73 @@ class DragProvider : ContentProvider() {
 
 /**
  * Writes the artwork saved in [dir] to [out] as [format] (one of [CanvasViewModel.DRAG_FORMATS], or
- * of the gallery's still [CanvasViewModel.SHARE_FORMATS]).
+ * of the gallery's still [CanvasViewModel.SHARE_FORMATS]): null once written, else why not. Each
+ * way it ends is said in the log, with the step it got to and how long it took (an artwork that
+ * couldn't be written was left out of a share without a word). [opened] hears the artwork as it is
+ * opened just for this, so a Cancel reaches it, and null as it is closed; [going] stops it by
+ * saying false; [videos] follows its time-lapse's videos being made (a package's).
  */
-fun exportArtwork(dir: File, format: String, out: File, pdfQuality: Int = 100): Boolean = runCatching {
-    CanvasSession.open(dir.path).use { s ->
-        if (!s.prepareOffscreen()) return@runCatching false
-        when (format) {
-            // ours and the other app's are the same package
-            CanvasViewModel.OWN_LABEL, CanvasViewModel.PACKAGE_LABEL ->
-                s.exportPackage(out.path, System.nanoTime().toULong(), io.github.artcraftandroid.procraft.canvas.TimeLapse(dir).forPackage())
-            "PDF" -> s.exportPdf(out.path, false, pdfQuality.toUByte())
-            "PSD" -> s.exportPsd(out.path)
-            "TIFF" -> s.exportTiff(out.path)
-            "PNG" -> s.exportPng(out.path)
-            "JPEG" -> s.exportJpeg(out.path)
-            else -> return@runCatching false
+fun exportArtwork(
+    dir: File,
+    format: String,
+    out: File,
+    pdfQuality: Int = 100,
+    opened: (CanvasSession?) -> Unit = {},
+    going: () -> Boolean = { true },
+    videos: io.github.artcraftandroid.procraft.canvas.VideosMade = io.github.artcraftandroid.procraft.canvas.VideosMade(),
+): String? {
+    val started = android.os.SystemClock.uptimeMillis()
+    var step = "opening it"
+    val why: String? = try {
+        CanvasSession.open(dir.path).use { s ->
+            // (made ready first: a Cancel from here stops it)
+            s.resetExportProgress()
+            opened(s)
+            try {
+                step = "making its canvas"
+                if (!going()) return@use STOPPED
+                if (!s.prepareOffscreen()) return@use "its canvas couldn't be made (the line before says why)"
+                step = "writing it"
+                when (format) {
+                    // ours and the other app's are the same package
+                    CanvasViewModel.OWN_LABEL, CanvasViewModel.PACKAGE_LABEL -> {
+                        step = "making its time-lapse's videos"
+                        val lapse = videos.made(io.github.artcraftandroid.procraft.canvas.TimeLapse(dir), going) ?: return@use STOPPED
+                        step = "writing it"
+                        s.exportPackage(out.path, System.nanoTime().toULong(), lapse)
+                    }
+                    "PDF" -> s.exportPdf(out.path, false, pdfQuality.toUByte())
+                    "PSD" -> s.exportPsd(out.path)
+                    "TIFF" -> s.exportTiff(out.path)
+                    "PNG" -> s.exportPng(out.path)
+                    "JPEG" -> s.exportJpeg(out.path)
+                    else -> return@use "$format isn't a format an artwork is written in"
+                }
+                null
+            } finally {
+                opened(null)
+            }
         }
+    } catch (e: Exception) {
+        e.message ?: e.toString()
     }
-    true
-}.getOrDefault(false)
+    val ms = android.os.SystemClock.uptimeMillis() - started
+    when (why) {
+        null -> io.github.artcraftandroid.procraft.AppLog.i("ProCraft", "an artwork written as $format from the gallery in $ms ms (${out.length()} bytes)")
+        STOPPED -> io.github.artcraftandroid.procraft.AppLog.i("ProCraft", "an artwork being written as $format from the gallery stopped by Cancel after $ms ms, $step")
+        else -> io.github.artcraftandroid.procraft.AppLog.w("ProCraft", "an artwork couldn't be written as $format from the gallery (after $ms ms, $step): $why")
+    }
+    return why
+}
 
-/** What the gallery's own drags carry, so it can tell them from another app's. */
-class GalleryDrag(val entry: GalleryEntry)
+/** What [exportArtwork] says when Cancel stopped it. */
+private const val STOPPED = "stopped by Cancel"
+
+/** What the gallery's own drags carry, so it can tell them from another app's (one or many picked entries). */
+class GalleryDrag(val entries: List<GalleryEntry>) {
+    constructor(entry: GalleryEntry) : this(listOf(entry))
+    val entry: GalleryEntry get() = entries.first()
+}
 
 /** How opaque a dragged artwork's (or stack's) picture is. */
 private const val DRAG_PICTURE_ALPHA = 204
@@ -135,6 +181,88 @@ fun startArtworkDrag(view: View, a: Artwork, root: File, width: Int, height: Int
 fun startStackDrag(view: View, s: Stack, width: Int, height: Int, touch: Point): Boolean {
     val top = s.artworks.firstOrNull() ?: return false
     return view.startDragAndDrop(null, dragPicture(view, top.thumbnail, width, height, touch), GalleryDrag(s), View.DRAG_FLAG_OPAQUE)
+}
+
+/** Starts dragging multiple selected gallery entries together with a stacked card shadow & count badge. */
+fun startMultiDrag(view: View, entries: List<GalleryEntry>, root: File, width: Int, height: Int, touch: Point): Boolean {
+    if (entries.isEmpty()) return false
+    if (entries.size == 1) {
+        return when (val one = entries[0]) {
+            is Artwork -> startArtworkDrag(view, one, root, width, height, touch)
+            is Stack -> startStackDrag(view, one, width, height, touch)
+        }
+    }
+    val thumbs = entries.mapNotNull { e ->
+        when (e) {
+            is Artwork -> e.thumbnail
+            is Stack -> e.artworks.firstOrNull()?.thumbnail
+        }
+    }.take(3)
+    if (thumbs.isEmpty()) return false
+    val shadow = multiDragPicture(view, thumbs, entries.size, width, height, touch)
+    return view.startDragAndDrop(null, shadow, GalleryDrag(entries), View.DRAG_FLAG_OPAQUE)
+}
+
+private fun multiDragPicture(view: View, thumbs: List<File>, count: Int, width: Int, height: Int, touch: Point): View.DragShadowBuilder {
+    val bitmaps = thumbs.mapNotNull { BitmapFactory.decodeFile(it.path) }
+    val density = view.resources.displayMetrics.density
+    val pad = (16f * density).toInt()
+    val w = width.coerceAtLeast(1)
+    val h = height.coerceAtLeast(1)
+    val fullW = w + pad * 2
+    val fullH = h + pad * 2
+    val r = 8f * density
+    return object : View.DragShadowBuilder(view) {
+        override fun onProvideShadowMetrics(size: Point, at: Point) {
+            size.set(fullW, fullH)
+            at.set((touch.x + pad).coerceIn(0, fullW - 1), (touch.y + pad).coerceIn(0, fullH - 1))
+        }
+
+        override fun onDrawShadow(canvas: android.graphics.Canvas) {
+            val frame = android.graphics.RectF(pad.toFloat(), pad.toFloat(), (pad + w).toFloat(), (pad + h).toFloat())
+            val bmpPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+            val angles = when (bitmaps.size) {
+                1 -> listOf(0f)
+                2 -> listOf(-6f, 0f)
+                else -> listOf(7f, -5f, 0f)
+            }
+            val drawOrder = bitmaps.reversed()
+            for ((idx, bmp) in drawOrder.withIndex()) {
+                val angle = angles.getOrElse(idx) { 0f }
+                canvas.save()
+                canvas.rotate(angle, frame.centerX(), frame.centerY())
+                val layer = canvas.saveLayerAlpha(frame, DRAG_PICTURE_ALPHA)
+                canvas.clipPath(android.graphics.Path().apply { addRoundRect(frame, r, r, android.graphics.Path.Direction.CW) })
+                canvas.drawColor(android.graphics.Color.WHITE)
+                canvas.drawBitmap(bmp, null, frame, bmpPaint)
+                canvas.restoreToCount(layer)
+                canvas.restore()
+            }
+            // Blue count badge at top-right corner
+            val badgeR = 13f * density
+            val cx = frame.right - 2f * density
+            val cy = frame.top + 2f * density
+            val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.parseColor("#0A84FF")
+            }
+            val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.6f * density
+            }
+            val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                textSize = 12f * density
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                textAlign = android.graphics.Paint.Align.CENTER
+            }
+            canvas.drawCircle(cx, cy, badgeR, bgPaint)
+            canvas.drawCircle(cx, cy, badgeR, borderPaint)
+            val fm = textPaint.fontMetrics
+            val ty = cy - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(count.toString(), cx, ty, textPaint)
+        }
+    }
 }
 
 /** A dragged thing's picture: [thumbnail] at [width] x [height] pixels on white with rounded corners, a little see-through, held at [touch]. */

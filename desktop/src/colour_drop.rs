@@ -4,23 +4,26 @@
 //! fills (the shared touches do that), one slid across the screen changing the threshold, until
 //! the band's tick. Held still a moment while dragged, the colour comes to rest where it is and a
 //! slide sets the threshold, the fill shown as it goes (the core's `ColourDrag` says when).
+//! Dragged, the colour is drawn as the core's `ColourBlob` works it out: a drop pulled out of the
+//! colour button that lets go and follows as a ball. Its fill spreads in (the core's
+//! `pour_drop`).
+
+use procraft_core::tr;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use procraft_core::{CanvasSession, ColourDrag, DragStep, Fill};
+use procraft_core::{BlobShape, CanvasSession, ColourBlob, ColourDrag, ColourPress, DragStep, Fill, PressTurn};
 
 use crate::colours::{of_hex, srgb};
 use crate::look::{Themed, Weight, argb, pc, text};
 use crate::overlays::ease;
 
-/// A press moved this far (points) drags the colour out.
+/// A swatch's press moved this far (points) drags the colour out.
 const SLOP: f32 = 8.0;
-/// A press held still this long is a hold.
-const HOLD: Duration = Duration::from_millis(400);
-/// The dragged colour's dot, across.
-const DOT: f32 = 55.5;
+/// A swatch's press held still this long (ms) is a hold.
+const HOLD_MS: u32 = 400;
 /// How long the band offers to continue filling after a drop.
 const OFFERED: Duration = Duration::from_millis(2500);
 const SLIDE: f32 = 0.3;
@@ -52,19 +55,21 @@ pub enum Touch {
     Dragged,
 }
 
-/// A press on a colour that can be dragged out: where and when it went down, and what it has
-/// turned out to be so far.
+/// A press on a colour that can be dragged out: where it went down and was last, the core's
+/// reading of what it is, and whether it is being dragged.
 #[derive(Clone)]
 struct Press {
     id: Id,
     origin: Pos2,
-    since: Instant,
-    held: bool,
+    last: Pos2,
+    reading: Arc<ColourPress>,
     dragging: bool,
     /// Where it may be let go without filling (the panel it came from).
     avoid: Option<Rect>,
     /// The colour being dragged out: where it is, and whether it has come to rest.
     drag: Option<Arc<ColourDrag>>,
+    /// And as it is drawn.
+    blob: Option<Arc<ColourBlob>>,
 }
 
 pub struct ColourDrop {
@@ -84,6 +89,9 @@ pub struct ColourDrop {
     /// The dragged colour came to rest and its slid threshold began filling (or was refused).
     poured: bool,
     refused: bool,
+    /// The colour button's centre, as last drawn: over the bars a dragged colour shrinks the
+    /// further it is from it.
+    button: Option<Pos2>,
 }
 
 impl Default for ColourDrop {
@@ -98,14 +106,17 @@ impl Default for ColourDrop {
             sliding: false,
             poured: false,
             refused: false,
+            button: None,
         }
     }
 }
 
 impl ColourDrop {
     /// A colour that can be dragged out at `rect`: the colour button, or a swatch (`swatch`) of
-    /// colour `rgb`. Tapped, or held still when `holds`, it says so; dragged, its colour goes with
-    /// the pointer as a dot and fills where it is let go below the top bar (and off `avoid`).
+    /// colour `rgb`. Tapped or held still, it says so; dragged, its colour goes with the pointer as
+    /// a dot and fills where it is let go below the top bar (and off `avoid`). The core tells which
+    /// a press is: the colour button's held still goes back to the previous colour and then drags
+    /// nothing out; moved far enough first, it drags.
     #[allow(clippy::too_many_arguments)]
     pub fn source(
         &mut self,
@@ -115,12 +126,17 @@ impl ColourDrop {
         rect: Rect,
         rgb: u32,
         swatch: bool,
-        holds: bool,
         avoid: Option<Rect>,
     ) -> Option<Touch> {
         let response = ui.interact(rect, id, Sense::click_and_drag());
         let ctx = ui.ctx();
-        let (at, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
+        // where it, and the panel it is on, show in the window (a panel may show bigger or smaller)
+        let to_window = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or(egui::emath::TSTransform::IDENTITY);
+        let (centre, avoid) = (to_window * rect.center(), avoid.map(|a| to_window.mul_rect(a)));
+        if !swatch {
+            self.button = Some(centre);
+        }
+        let (at, down, ms) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.time * 1000.0));
         // pressed and let go between two frames: a tap never seen down
         if response.clicked() && self.press.as_ref().is_none_or(|p| p.id != id) {
             return Some(Touch::Tap);
@@ -129,23 +145,31 @@ impl ColourDrop {
             && response.is_pointer_button_down_on()
             && let Some(origin) = at
         {
+            let reading = if swatch {
+                ColourPress::swatch(origin.x, origin.y, ms, Some(HOLD_MS), SLOP)
+            } else {
+                ColourPress::button(origin.x, origin.y, ms)
+            };
             self.press =
-                Some(Press { id, origin, since: Instant::now(), held: false, dragging: false, avoid, drag: None });
+                Some(Press { id, origin, last: origin, reading, dragging: false, avoid, drag: None, blob: None });
         }
         let press = self.press.as_mut().filter(|p| p.id == id)?;
         let at = at.unwrap_or(press.origin);
         if !down {
-            let (held, dragging) = (press.held, press.dragging);
-            if dragging {
+            if press.dragging {
                 self.let_go(ctx, session, Some(at));
-            } else {
-                self.press = None;
+                return None;
             }
-            return (!held && !dragging).then_some(Touch::Tap);
+            let turn = press.reading.lifted(ms);
+            self.press = None;
+            return match turn {
+                PressTurn::Tap => Some(Touch::Tap),
+                PressTurn::Hold => Some(Touch::Hold),
+                PressTurn::Drag | PressTurn::None => None,
+            };
         }
         if press.dragging {
-            let (drag, avoid) = (press.drag.clone(), press.avoid);
-            let ms = ctx.input(|i| i.time) * 1000.0;
+            let (drag, avoid, blob) = (press.drag.clone(), press.avoid, press.blob.clone());
             let step = drag.as_ref().map_or(
                 DragStep { dot_x: at.x, dot_y: at.y, resting: false, threshold: self.threshold, slid: false },
                 |d| d.moved(at.x, at.y, ms),
@@ -159,7 +183,7 @@ impl ColourDrop {
                     let ppp = ctx.pixels_per_point();
                     rested = drag.rest(
                         ms,
-                        dot.y > pc::BAR_HEIGHT
+                        dot.y > crate::panel::bar_shown(ctx)
                             && !avoid.is_some_and(|a| a.contains(dot))
                             && session.pour_lands(dot.x * ppp, dot.y * ppp),
                     );
@@ -172,18 +196,36 @@ impl ColourDrop {
             }
             // poured, the fill shows instead of the dot
             self.dot = (!self.poured).then_some((dot, rgb));
+            if let Some(blob) = blob {
+                let button = self.button.unwrap_or(dot);
+                blob.point_to(dot.x, dot.y, over_bar(ctx, dot), button.x, button.y);
+            }
             if step.slid {
                 self.slide(ctx, session, step, rgb);
             }
             return None;
         }
-        if press.held {
-            return None;
+        let turn = if at == press.last {
+            press.reading.tick(ms)
+        } else {
+            press.last = at;
+            press.reading.moved(at.x, at.y, ms)
+        };
+        if turn == PressTurn::Hold {
+            return Some(Touch::Hold);
         }
-        if at.distance(press.origin) > SLOP {
+        if turn == PressTurn::Drag {
             press.dragging = true;
             // a mouse or a pen: a little wobble still rests
-            press.drag = Some(ColourDrag::new(at.x, at.y, ctx.input(|i| i.time) * 1000.0, true, self.threshold));
+            press.drag = Some(ColourDrag::new(at.x, at.y, ms, true, self.threshold));
+            // pulled out of the colour button's centre, or from where a swatch was pressed; a pen
+            // moving the pointer drags a pen's dot
+            let from = if swatch { press.origin } else { centre };
+            let pen = crate::pen::mouse_pen().is_some();
+            let blob = ColourBlob::new(from.x, from.y, !swatch, pen, reduce_motion(), ms);
+            let button = self.button.unwrap_or(from);
+            blob.point_to(at.x, at.y, over_bar(ctx, at), button.x, button.y);
+            press.blob = Some(blob);
             self.poured = false;
             self.refused = false;
             self.swatch = swatch.then_some(rgb);
@@ -191,13 +233,9 @@ impl ColourDrop {
             self.band = Band::Dragging;
             return Some(Touch::Dragged);
         }
-        if holds {
-            let held_for = press.since.elapsed();
-            if held_for >= HOLD {
-                press.held = true;
-                return Some(Touch::Hold);
-            }
-            ctx.request_repaint_after(HOLD - held_for);
+        // kept still, it may turn into a hold by itself
+        if let Some(due) = press.reading.due() {
+            ctx.request_repaint_after(Duration::from_secs_f64(((due - ms) / 1000.0).max(0.0)));
         }
         None
     }
@@ -216,13 +254,13 @@ impl ColourDrop {
             self.band = Band::Dropped(Instant::now());
             return;
         }
-        let at =
-            at.map(|a| rested.unwrap_or(a)).filter(|p| p.y > pc::BAR_HEIGHT && !avoid.is_some_and(|a| a.contains(*p)));
+        let bar = crate::panel::bar_shown(ctx);
+        let at = at.map(|a| rested.unwrap_or(a)).filter(|p| p.y > bar && !avoid.is_some_and(|a| a.contains(*p)));
         let poured = match (at, dot) {
             (Some(at), Some((_, rgb))) => {
                 let ppp = ctx.pixels_per_point();
                 let [r, g, b] = of_hex(rgb);
-                session.pour_begin(at.x * ppp, at.y * ppp, r, g, b, self.threshold)
+                session.pour_drop(at.x * ppp, at.y * ppp, r, g, b, self.threshold)
             }
             _ => false,
         };
@@ -253,7 +291,7 @@ impl ColourDrop {
         }
         let ppp = ctx.pixels_per_point();
         let [r, g, b] = of_hex(rgb);
-        self.poured = session.pour_begin(at.x * ppp, at.y * ppp, r, g, b, threshold);
+        self.poured = session.pour_drop(at.x * ppp, at.y * ppp, r, g, b, threshold);
         self.refused = !self.poured;
     }
 
@@ -305,12 +343,14 @@ impl ColourDrop {
         if self.band != Band::None {
             self.shown = self.band;
         }
-        if let Some((at, rgb)) = self.dot {
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("colour drop dot"))).circle_filled(
-                at,
-                DOT / 2.0,
-                srgb(of_hex(rgb)),
-            );
+        // the dragged colour, pulled out and carried along as the core works it out
+        let blob = self.press.as_ref().filter(|p| p.dragging).and_then(|p| p.blob.clone());
+        if let (Some((_, rgb)), Some(blob)) = (self.dot, blob) {
+            let shape = blob.shape(ctx.input(|i| i.time) * 1000.0);
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("colour drop dot")));
+            paint_blob(&painter, &shape, srgb(of_hex(rgb)), ctx.pixels_per_point());
+            // it springs and wobbles on its own
+            ctx.request_repaint();
         }
         let out = ease(ctx.animate_bool_with_time(Id::unique("colour drop band"), self.band != Band::None, SLIDE));
         if out <= 0.0 {
@@ -333,10 +373,19 @@ impl ColourDrop {
                 let ink = argb(INK);
                 let blue = argb(pc::ACCENT);
                 // "ColorDrop", then the tick that ends filling or the offer to continue
-                let name = painter.layout_no_wrap("ColorDrop".into(), Weight::Bold.font(16.5), ink).size().x;
+                let name =
+                    crate::look::layout_no_wrap(painter, tr("ColorDrop").into(), Weight::Bold.font(16.5), ink).size().x;
                 let button = vec2(if what == Band::Filling { 20.0 } else { 101.0 }, 20.0);
                 let left = band.center().x - (name + 13.0 + button.x) / 2.0;
-                text(painter, pos2(left, band.center().y), Align2::LEFT_CENTER, "ColorDrop", 16.5, Weight::Bold, ink);
+                text(
+                    painter,
+                    pos2(left, band.center().y),
+                    Align2::LEFT_CENTER,
+                    tr("ColorDrop"),
+                    16.5,
+                    Weight::Bold,
+                    ink,
+                );
                 let button = Rect::from_min_size(pos2(left + name + 13.0, band.center().y - button.y / 2.0), button);
                 if what == Band::Filling {
                     painter.circle_filled(button.center(), 10.0, blue);
@@ -353,7 +402,7 @@ impl ColourDrop {
                         painter,
                         button.center(),
                         Align2::CENTER_CENTER,
-                        "Continue filling",
+                        tr("Continue filling"),
                         11.7,
                         Weight::Regular,
                         Color32::WHITE,
@@ -370,7 +419,8 @@ impl ColourDrop {
                 if self.sliding {
                     let row = Rect::from_min_size(pos2(window.left(), below), vec2(window.width(), ROW_HEIGHT));
                     ui.painter().rect_filled(row, 0, argb(ROW_FILL));
-                    let reading = format!("Threshold {}%", (self.threshold * 100.0).round() as i32);
+                    let reading =
+                        procraft_core::trf("Threshold {0}%", &[("0", &((self.threshold * 100.0).round() as i32))]);
                     text(ui.painter(), row.center(), Align2::CENTER_CENTER, &reading, 14.4, Weight::Regular, ink);
                     below = row.bottom();
                 }
@@ -386,4 +436,55 @@ impl ColourDrop {
             ctx.request_repaint();
         }
     }
+}
+
+/// Whether window point `p` (points) is over one of the bars as they show: the top bar, or the side
+/// bar.
+fn over_bar(ctx: &egui::Context, p: Pos2) -> bool {
+    p.y <= crate::panel::bar_shown(ctx) || crate::panel::side_bar_shown_at(ctx).is_some_and(|bar| bar.contains(p))
+}
+
+/// Fills `shape` in `colour`: its triangles, their edges smoothed by its rims drawn a pixel wide.
+fn paint_blob(painter: &egui::Painter, shape: &BlobShape, colour: Color32, ppp: f32) {
+    let mut mesh = egui::Mesh::default();
+    for [ax, ay, bx, by, cx, cy] in shape.triangles.as_chunks::<6>().0 {
+        let first = mesh.vertices.len() as u32;
+        for (x, y) in [(ax, ay), (bx, by), (cx, cy)] {
+            mesh.colored_vertex(pos2(*x, *y), colour);
+        }
+        mesh.add_triangle(first, first + 1, first + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    for rim in &shape.rims {
+        let points: Vec<Pos2> = rim.points.as_chunks::<2>().0.iter().map(|[x, y]| pos2(*x, *y)).collect();
+        if points.len() > 1 {
+            painter.add(egui::Shape::line(points, Stroke::new(1.0 / ppp.max(0.1), colour)));
+        }
+    }
+}
+
+/// Whether the system asks for less motion: Windows' animation effects turned off.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn reduce_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut on = windows::core::BOOL(1);
+    // reads one BOOL into `on`, which outlives the call
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_ok() && !on.as_bool()
+}
+
+/// Whether the system asks for less motion: not known here.
+#[cfg(not(windows))]
+pub fn reduce_motion() -> bool {
+    false
 }

@@ -1,24 +1,33 @@
 //! The brush library, as the Android app's (ui/BrushLibrary.kt): sets on the left, the shown set's
 //! brushes with a sample stroke on the right. Tapping a set shows it, the shown one for its menu
 //! (rename, duplicate, share, delete); tapping a brush chooses it; sliding one left shows Share,
-//! Duplicate and Delete; holding one drags it to another place or set. The plus makes a brush or a
-//! set, or brings brushes in from a file.
+//! Duplicate and Delete; holding one shows its menu (Rename, Duplicate, Share, Delete; in the Recent
+//! set Find, Pin or Unpin, Share, Clear), and moving straight on from there drags it to another
+//! place or set (the core says how long the hold is, and how soon the move must come). The plus
+//! makes a brush or a set, or brings brushes in from a file. Two fingers pinched in on a library go
+//! to every library's card, and pinched out on a card open it.
+
+use procraft_core::tr;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
-use egui::{
-    Align2, Color32, Pos2, Rect, ScrollArea, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2,
+use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
+use procraft_core::{
+    BRUSH_HOLD_SLOP, BRUSH_MENU_HOLD, BrushDrop, BrushDropOver, BrushFileReading, BrushHoldMove, BrushInfo, BrushPlace,
+    BrushPlaceChange, BrushSetInfo, CanvasSession, LibraryScroll, ReadBrushes, brush_hold_move, read_brushes_from,
 };
-use procraft_core::{BrushInfo, BrushSetInfo, CanvasSession, ReadBrushes, ToolKind, read_any_brushes};
 
 use crate::alert::{Alert, Answer};
 use crate::icons;
 use crate::look::{Look, Shade, Themed, Weight, argb, pc, text};
 use crate::menu::{self, Entry, Menu};
 use crate::panel::{self, PANEL_GLYPH, PANEL_TITLE};
+use crate::scroll::ScrollArea;
+
+mod libraries;
 
 const LIBRARY_WIDTH: f32 = 440.0;
 const SETS_WIDTH: f32 = 168.0;
@@ -47,6 +56,11 @@ const PREVIEW: (u32, u32) = (530, 162);
 const PREVIEWS_AT_A_TIME: usize = 4;
 /// How often the interface looks for sample strokes drawn while a thread is at them.
 const PREVIEW_LOOK: Duration = Duration::from_millis(16);
+/// How many sample strokes' pictures are kept on the GPU at most (each [`PREVIEW`] big, 343 KB:
+/// 22 MB in all): past it, those out of sight go, the longest unseen first (to come back drawn
+/// already, from the strokes the session keeps). Every brush's, as the library is browsed, came
+/// to 205 MB for the 598 it ships with.
+const PREVIEWS_KEPT: usize = 64;
 /// Menus stay below the top bar; the set's menu sits this far left of it.
 const MENU_TOP: f32 = 57.0;
 const SET_MENU_GAP: f32 = 6.0;
@@ -78,24 +92,78 @@ const PICKER_GLASS: menu::Glass = menu::Glass {
     corner: 26.0,
     shadow: false,
 };
-/// A press moved this far (points) has gone somewhere; held still this long, it drags the brush.
-const SLOP: f32 = 8.0;
-const HOLD: Duration = Duration::from_millis(400);
+/// A press moved this far (points) has gone somewhere; held still this long, a set lifts to be
+/// dragged (a brush's menu shows sooner: [`brush_hold`]).
+pub(crate) const SLOP: f32 = 8.0;
+pub(crate) const HOLD: Duration = Duration::from_millis(400);
+
+/// How long a brush is held still before its menu shows (the core's, as measured).
+fn brush_hold() -> Duration {
+    Duration::try_from_secs_f64(BRUSH_MENU_HOLD).unwrap_or(HOLD)
+}
+/// A dragged brush held this long over another set opens it, to be let go among its brushes
+/// (measured on the original: 1.76 s).
+const SPRING_LOAD: Duration = Duration::from_millis(1800);
 /// A press slides its brush once this far sideways (points), going this many times further
 /// sideways than up or down: a hand scrolling swings in an arc, and a slide opens onto Delete, so
 /// anything less plainly sideways is left to the list.
 const SLIDE_SLOP: f32 = 14.0;
 const SLIDE_LEAN: f32 = 2.0;
+/// Two fingers pinched on a library and let go at this much of their spread at the start (or
+/// less) go to every library's card; pinched out on a card past this much, that library opens. A
+/// trackpad's pinch is let go once it has been still this long.
+const PINCH_TO_LIBRARIES: f32 = 0.66;
+const PINCH_TO_LIBRARY: f32 = 2.0;
+const PINCH_QUIET: Duration = Duration::from_millis(200);
 
-/// A brush's sample stroke, and whether it runs under the name (which then sits on a dark pill).
+/// A brush's sample stroke, whether it runs under the name (which then sits on a dark pill), and
+/// the frame it was last in sight in.
+#[derive(Clone)]
 struct Preview {
     texture: TextureHandle,
     shaded: bool,
+    seen: u64,
 }
 
 /// A sample stroke drawn on its thread: the brush's, its picture (none if it draws nothing), and
 /// whether it runs under the name.
 type DrawnPreview = ((u32, u32), Option<(egui::ColorImage, bool)>);
+
+/// A brush file to read: where it is, its name, and whether it is taken out once read (one kept
+/// while no canvas was open).
+pub struct BrushFileIn {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub taken: bool,
+}
+
+/// What a plugin's brush engine said of a brush file it had: a title when something went wrong (to
+/// be told with an OK), and its text ("120 brushes imported.").
+pub type ImportNotice = (Option<String>, String);
+
+/// A batch of brush files read: their brushes (none if Cancel stopped it), and what plugins' brush
+/// engines said of them.
+type Imported = (Option<Vec<ReadBrushes>>, Vec<ImportNotice>);
+
+/// What reading a batch of brush files came to: whether any brushes came in, whether to say so, and
+/// what plugins' brush engines said of them.
+pub struct Added {
+    pub any: bool,
+    pub tell: bool,
+    pub notices: Vec<ImportNotice>,
+}
+
+/// A file's size as the import card shows it: "199 MB", "4.2 MB", "380 KB".
+pub fn file_size(bytes: u64) -> String {
+    let mb = bytes as f64 / f64::from(1 << 20);
+    if mb >= 10.0 {
+        format!("{mb:.0} MB")
+    } else if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{} KB", (bytes as f64 / 1024.0).round().max(1.0))
+    }
+}
 
 /// What a press on a brush turned out to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,10 +171,53 @@ enum Way {
     Undecided,
     /// Sideways: the brush slides.
     Swipe,
-    /// Held: the brush is dragged to another place or set.
+    /// Held still: the brush's menu shows.
+    Held,
+    /// Held and moved on: the brush is dragged to another place or set.
     Drag,
     /// Up or down first: the list has it, and scrolls.
     Scroll,
+}
+
+/// The brushes dragged with brush `held`: those `picked` (all of its set) and it, in their order,
+/// when it is one of them (the current brush, `selected`, counts as picked); else it alone.
+fn dragged_together(held: (u32, u32), picked: &[(u32, u32)], selected: bool) -> Vec<(u32, u32)> {
+    if picked.is_empty() || !(selected || picked.contains(&held)) {
+        return vec![held];
+    }
+    let mut going: Vec<(u32, u32)> = picked.iter().copied().filter(|p| p.0 == held.0).collect();
+    if !going.contains(&held) {
+        going.push(held);
+    }
+    going.sort_unstable();
+    going
+}
+
+/// What brushes dragged in the library are over at `at`, for the core to say where they land
+/// ([`procraft_core::brush_drop_place`]): a set's row of `sets` (by place); else, in `list` (the
+/// shown set's place, how many brushes it holds and where its list shows; none for the Recent
+/// set), the brush of `brushes` (by place) nearest up or down, on its upper or lower half, or with
+/// none there the list itself; else nothing.
+fn drop_over(
+    at: Pos2,
+    sets: &[(usize, Rect)],
+    list: Option<(u32, u32, Rect)>,
+    brushes: &[((u32, u32), Rect)],
+) -> Option<BrushDropOver> {
+    if let Some(&(set, _)) = sets.iter().find(|(_, r)| r.contains(at)) {
+        return Some(BrushDropOver::OnSet { set: u32::try_from(set).ok()? });
+    }
+    let (shown, count, area) = list?;
+    if !area.contains(at) {
+        return None;
+    }
+    // how far up or down from a row (none on it)
+    let off = |r: &Rect| (r.top() - at.y).max(at.y - r.bottom()).max(0.0);
+    let nearest = brushes.iter().filter(|((set, _), _)| *set == shown).min_by(|a, b| off(&a.1).total_cmp(&off(&b.1)));
+    Some(match nearest {
+        Some(&((_, index), r)) => BrushDropOver::OnBrush { set: shown, index, lower: at.y > r.center().y },
+        None => BrushDropOver::InList { set: shown, count },
+    })
 }
 
 /// What a press on a brush that has moved `d` (points) from where it went down is, once it can be
@@ -151,16 +262,35 @@ struct SetPress {
     spent: bool,
 }
 
+/// Two fingers pinching on the library: how far (their spread now, a part of what it was), where
+/// (in the panel), when they last moved, and whether on a touch screen (else a trackpad).
+#[derive(Clone, Copy)]
+struct Pinch {
+    zoom: f32,
+    at: Pos2,
+    last: Instant,
+    touch: bool,
+}
+
 /// What Delete asks about.
 #[derive(Clone, Copy)]
 enum Deleting {
     Set(u32),
     Brush(u32, u32),
     Picked,
+    Library(u32),
+    /// A changed brush that came with the app, back to how it came (asked as a reset, not a delete).
+    Reset(u32, u32),
 }
 
 #[derive(Default)]
 pub struct Library {
+    /// Floating in a window of its own: what its strips had done to them this frame.
+    pub chrome: panel::FloatingChrome,
+    /// Hanging from its button, whether a plugin lets it float (its grabber then shows), and while
+    /// the grabber is dragged, where the press began and where the pointer is (the window's points).
+    pub floats: bool,
+    pub undock: Option<(egui::Pos2, egui::Pos2)>,
     /// The set shown, once one is tapped (else the current brush's).
     shown_set: Option<usize>,
     /// The Recent set is shown instead (the brushes last painted with, and those pinned there);
@@ -169,6 +299,8 @@ pub struct Library {
     recent_menu: Menu,
     found: Option<(u32, u32)>,
     previews: HashMap<(u32, u32), Option<Preview>>,
+    /// The frames shown so far, by which the sample strokes are seen.
+    frames: u64,
     /// The brushes in sight without a sample stroke yet, and those being drawn on a thread of
     /// their own (the GPU takes a while over each: the list isn't held up for it).
     wanted: Vec<((u32, u32), String)>,
@@ -183,20 +315,69 @@ pub struct Library {
     picker_scrolled: bool,
     /// A set renamed in place: which, the name as typed, and whether it has been focused.
     renaming_set: Option<(usize, String, bool)>,
+    /// A brush's menu (a brush held), and for which brush (in the Recent set, whether it is
+    /// pinned there); a brush renamed in place from it: which, the name as typed, and whether it
+    /// has been focused.
+    brush_menu: Menu,
+    brush_menu_for: Option<((u32, u32), Option<bool>)>,
+    renaming_brush: Option<((u32, u32), String, bool)>,
     deleting: Alert,
     delete_what: Option<Deleting>,
+    /// Every library's card shows rather than the one in use; the title's menu; the plus's menu
+    /// over the cards; a card's menu and for which; a library renamed in place (its place, the
+    /// name as typed, and whether it has been focused); where the cards were last drawn.
+    showing_libraries: bool,
+    title_menu: Menu,
+    libraries_plus: Menu,
+    card_menu: Menu,
+    card_menu_for: Option<usize>,
+    renaming_library: Option<(usize, String, bool)>,
+    card_rects: Vec<(usize, Rect)>,
+    /// The cards' brush strokes, drawn small, by library, set and place (none: it can't be).
+    card_previews: HashMap<(u32, u32, u32), Option<TextureHandle>>,
+    /// Strokes forgotten in the middle of a frame that may still draw them: let go at the next.
+    card_retired: Vec<TextureHandle>,
+    /// The cards' strokes still to draw, and those being drawn on a thread of their own (another
+    /// library's brushes are read from its file, which can be large).
+    card_wanted: Vec<(u32, u32, u32)>,
+    card_drawing: Option<std::sync::mpsc::Receiver<libraries::CardStroke>>,
     press: Option<Press>,
     set_press: Option<SetPress>,
+    pinch: Option<Pinch>,
     /// How far each brush is slid (points, left negative), and the brush slid open.
     slid: HashMap<(u32, u32), f32>,
     swiped: Option<(u32, u32)>,
     /// The brushes of the shown set picked by sliding them right.
     picked: Vec<(u32, u32)>,
+    /// Words for the app to show over the canvas (Combine refused), taken by it.
+    pub notice: Option<String>,
+    /// The brushes a dragged one takes with it (it among them, those picked in its set), in their
+    /// order, and the dragged cell's size (its row may go as another set opens); the set it is
+    /// over, and since when (held there a moment, it opens).
+    dragged_with: Vec<(u32, u32)>,
+    dragged_size: Vec2,
+    spring: Option<(usize, Instant)>,
     /// How far the brushes list is scrolled.
     list_at: f32,
-    /// Where the sets and the shown set's brushes were last drawn, for a dragged brush to land.
+    /// Where the lists stood as the frame that last showed them ended (kept as the library closes,
+    /// see [`CanvasSession::library_closed`]), and where they start as it opens, once the lists
+    /// show: as they stood (some), or with the shown set and the brush in use scrolled into sight
+    /// (none).
+    lists_spot: Option<LibraryScroll>,
+    opening: Option<Option<LibraryScroll>>,
+    /// A dragged brush reaching past the top or bottom of the list scrolls it: which way (-1 up,
+    /// 1 down), since when (the interface's time, seconds) and how far it has gone since (points).
+    edge_scroll: Option<(i32, f64, f64)>,
+    /// Where the sets and the shown set's brushes were last drawn, for a dragged brush to land; and
+    /// the shown set's list (its place, how many brushes it holds, where it shows), not the Recent
+    /// set's.
     set_rects: Vec<(usize, Rect)>,
     brush_rects: Vec<((u32, u32), Rect)>,
+    brush_list: Option<(u32, u32, Rect)>,
+    /// Where the search's results were last drawn (none while it isn't in use).
+    result_rects: Vec<((u32, u32), Rect)>,
+    /// The brush shown highlighted last frame: the one in use, where it is listed.
+    highlighted: Option<(u32, u32)>,
     /// The library changed: the app keeps it; its sample strokes are drawn again next frame (not
     /// dropped in the middle of one that shows them).
     pub changed: bool,
@@ -204,21 +385,73 @@ pub struct Library {
     /// The studio asked for: on the brush now chosen, or on one just made (Cancel throws it away).
     pub studio: Option<Option<(u32, u32)>>,
     /// Brush files read on threads of their own (another app's big ones take a while): each
-    /// batch's brushes come back (a file that held none left out), and whether to say that they
-    /// came in.
-    importing: Vec<(std::sync::mpsc::Receiver<Vec<ReadBrushes>>, bool)>,
+    /// batch's brushes come back (a file that held none left out; none at all if Cancel stopped
+    /// it) with what plugins' brush engines said of them, and whether to say that they came in.
+    importing: Vec<(std::sync::mpsc::Receiver<Imported>, bool)>,
+    /// A brush file picked from a "+" menu, to be read (with the import card, which the app
+    /// shows), and whether to say that its brushes came in.
+    picked_file: Option<(std::path::PathBuf, String, bool)>,
     /// The search: what is typed, whether its field has the keys, whether it has come down into
     /// sight, and whether the sets and the brushes were at their tops last frame.
     query: String,
     searching: bool,
     search_down: bool,
     lists_top: (bool, bool),
+    /// What the sample strokes are tinted with as a plugin colours them (each brush's, then the
+    /// brush in use's), as this frame began; none, as the interface draws them.
+    tints: [Option<Color32>; 2],
+    /// Whether it was shown this frame and the last (see [`Library::after_frame`]).
+    shown_now: bool,
+    shown_last: bool,
+}
+
+/// A colour (0xRRGGBB) to draw.
+pub(crate) fn opaque(rgb: u32) -> Color32 {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Color32::from_rgb(r, g, b)
 }
 
 impl Library {
+    /// The tint of a sample stroke on a row (`selected`: the brush in use's, on the accent), as a
+    /// plugin colours it, or as the interface draws it: white, black on the light interface's
+    /// rows.
+    pub(crate) fn tint(&self, selected: bool) -> Color32 {
+        let [each, in_use] = self.tints;
+        match if selected { in_use } else { each } {
+            Some(tint) => tint,
+            None if crate::look::light() && !selected => Color32::BLACK,
+            None => Color32::WHITE,
+        }
+    }
+
     /// The tool changed: the library shows its brush's set again.
     pub fn tool_changed(&mut self) {
         self.shown_set = None;
+    }
+
+    /// The library opens: on the current brush's set (or the Recent set, if that was shown), not
+    /// on one tapped last time that the brush didn't come from; its lists as they stood when it
+    /// closed on that set, else with the set and the brush in use scrolled into sight.
+    pub fn opens(&mut self, session: &CanvasSession) {
+        if !self.recent {
+            self.shown_set = None;
+        }
+        let shown = if self.recent { -1 } else { i32::try_from(session.current_brush().set).unwrap_or(i32::MAX) };
+        self.opening = Some(session.library_opens(shown));
+    }
+
+    /// A frame ends: the library shown last frame and not in this one has closed (hanging from its
+    /// button or floating alike), and the core lets go of the canvas its sample strokes are drawn
+    /// on. Its strokes stay, so it opens again at once.
+    pub fn after_frame(&mut self, session: &CanvasSession) {
+        let shown = std::mem::take(&mut self.shown_now);
+        if self.shown_last && !shown {
+            if let Some(spot) = self.lists_spot {
+                session.library_closed(spot);
+            }
+            session.let_go_of_previews();
+        }
+        self.shown_last = shown;
     }
 
     /// A menu or question of the library's is up: a press elsewhere only closes it.
@@ -227,42 +460,122 @@ impl Library {
             || self.set_menu.is_open()
             || self.recent_menu.is_open()
             || self.icon_picker.is_open()
+            || self.brush_menu.is_open()
             || self.deleting.is_open()
+            || self.title_menu.is_open()
+            || self.libraries_plus.is_open()
+            || self.card_menu.is_open()
     }
 
-    /// Brush files' `(bytes, name)` read on a thread of their own, their brushes added to the
-    /// library once read (`added`). `tell`: say that they came in (else only that they held none).
-    pub fn add_brushes(&mut self, files: Vec<(Vec<u8>, String)>, tell: bool) {
+    /// Brush files read where they are on a thread of their own (a brush, set or library file a
+    /// brush at a time, never held whole), `card` showing how far it has come (its Cancel stops
+    /// it) unless an export has it; their brushes added to the library once read (`added`).
+    /// `tell`: say that they came in (else only that they held none).
+    pub fn add_brushes(
+        &mut self,
+        session: &CanvasSession,
+        files: Vec<BrushFileIn>,
+        tell: bool,
+        card: &mut crate::export_card::ExportCard,
+    ) {
         if files.is_empty() {
             return;
         }
         let (done, importing) = std::sync::mpsc::channel();
+        // plugins' brush engines make theirs of the files there too, with what an import may take;
+        // the card says so while they do, with the file's name and size, its pie how much of the
+        // file they have read
+        let engines = session.brush_engines();
+        let reading = BrushFileReading::new();
+        let on = Arc::new(std::sync::Mutex::new(String::new()));
+        let (shown, named) = (Arc::clone(&reading), Arc::clone(&on));
+        let progress = move || match shown.engine_size() {
+            0 => shown.progress(),
+            _ => shown.engine_progress(),
+        };
+        let shown = Arc::clone(&reading);
+        let detail: crate::export_card::Detail = Box::new(move || {
+            let size = shown.engine_size();
+            let name = named.lock().map(|n| n.clone()).unwrap_or_default();
+            (size > 0).then(|| ("Importing brushes", format!("{name} · {}", file_size(size))))
+        });
+        let exporting = (!card.busy()).then(|| card.start_importing(progress, detail));
         std::thread::spawn(move || {
-            let read = files.into_iter().filter_map(|(bytes, name)| read_any_brushes(&bytes, Some(name))).collect();
-            let _ = done.send(read);
+            let (read, notices): (Vec<ReadBrushes>, Vec<ImportNotice>) = std::thread::scope(|scope| {
+                let (files, reading) = (&files, &reading);
+                let worker = scope.spawn(move || {
+                    let (mut read, mut notices) = (Vec::new(), Vec::new());
+                    for file in files {
+                        if let Ok(mut name) = on.lock() {
+                            name.clone_from(&file.name);
+                        }
+                        if let Some(brushes) = read_brushes_from(&file.path, Some(file.name.clone()), reading) {
+                            read.push(engines.make_following(brushes, reading));
+                        }
+                        // what came of it, or why none came (a picture without codes read)
+                        notices.extend(reading.notice().map(|text| (reading.notice_title(), text)));
+                        if file.taken && !reading.cancelled() {
+                            let _ = std::fs::remove_file(&file.path);
+                        }
+                    }
+                    (read, notices)
+                });
+                // Cancel on the card stops the reading at its next brush
+                while !worker.is_finished() {
+                    if exporting.as_ref().is_some_and(crate::export_card::Exporting::cancelled) {
+                        reading.cancel();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                worker.join().unwrap_or_default()
+            });
+            let cancelled = reading.cancelled();
+            if let Some(exporting) = &exporting {
+                exporting.ended(!cancelled && !read.is_empty());
+            }
+            let notices = if cancelled { vec![(None, procraft_core::IMPORT_CANCELLED.to_owned())] } else { notices };
+            let _ = done.send(((!cancelled).then_some(read), notices));
         });
         self.importing.push((importing, tell));
+    }
+
+    /// A brush file picked from a "+" menu, waiting to be read, and whether to say that its
+    /// brushes came in.
+    pub fn take_picked_file(&mut self) -> Option<(std::path::PathBuf, String, bool)> {
+        self.picked_file.take()
     }
 
     /// Brushes read meanwhile added to the library, each batch's set shown: whether any came in,
     /// and whether to say so. Not while the library holds brushes or sets by their places (a
     /// menu, a question, a set being renamed, a brush pressed, the studio asked for or open:
     /// `studio_open`), which brushes added at the top would move; they wait for that to end.
-    pub fn added(&mut self, session: &CanvasSession, studio_open: bool) -> Vec<(bool, bool)> {
-        let holding = self.modal() || self.renaming_set.is_some() || self.press.is_some() || self.studio.is_some();
+    pub fn added(&mut self, session: &CanvasSession, studio_open: bool) -> Vec<Added> {
+        let holding = self.modal()
+            || self.renaming_set.is_some()
+            || self.renaming_brush.is_some()
+            || self.press.is_some()
+            || self.studio.is_some();
         if studio_open || holding {
             return Vec::new();
         }
         let mut came = Vec::new();
+        let mut stopped = Vec::new();
         self.importing.retain(|(r, tell)| match r.try_recv() {
-            Ok(read) => {
-                came.push((read, *tell));
+            Ok((Some(read), notices)) => {
+                came.push((read, *tell, notices));
+                false
+            }
+            // stopped with Cancel: nothing to add, only that
+            Ok((None, notices)) => {
+                stopped.push(Added { any: false, tell: false, notices });
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
         });
-        came.into_iter().map(|(read, tell)| (self.add_read(session, read), tell)).collect()
+        let added =
+            came.into_iter().map(|(read, tell, notices)| Added { any: self.add_read(session, read), tell, notices });
+        added.chain(stopped).collect()
     }
 
     /// Brushes read from files added one after another, each into the set the library shows (or
@@ -293,19 +606,90 @@ impl Library {
     /// they are kept with the rest).
     pub fn finish_importing(&mut self, session: &CanvasSession) {
         for (importing, _) in std::mem::take(&mut self.importing) {
-            if let Ok(read) = importing.recv() {
+            if let Ok((Some(read), _)) = importing.recv() {
                 self.add_read(session, read);
             }
         }
     }
 
+    /// A brush dragged until it reaches past the top or the bottom of the shown `list` scrolls it
+    /// that way, slowly at first and faster the longer it is held there (the core's rule): where
+    /// the list is held then, if it is.
+    fn edge_scroll(&mut self, ctx: &egui::Context, list: Rect) -> Option<f32> {
+        let size = self.dragged_size;
+        let Some(p) = self.press.as_mut().filter(|p| p.way == Way::Drag) else {
+            self.edge_scroll = None;
+            return None;
+        };
+        let row = Rect::from_min_size(p.last - p.grab, size);
+        let way = procraft_core::drag_edge_way(row.top(), row.bottom(), list.top(), list.bottom());
+        if way == 0 {
+            self.edge_scroll = None;
+            return None;
+        }
+        let now = ctx.input(|i| i.time);
+        let (since, gone) = match self.edge_scroll {
+            Some((w, since, gone)) if w == way => (since, gone),
+            _ => (now, 0.0),
+        };
+        let scrolled = procraft_core::drag_edge_scrolled(now - since);
+        p.list = (p.list + way as f32 * (scrolled - gone) as f32).max(0.0);
+        self.edge_scroll = Some((way, since, scrolled));
+        ctx.request_repaint();
+        Some(p.list)
+    }
+
+    /// Where the brushes dragged by `p` land let go at `at` (none: nowhere; see [`drop_over`]).
+    fn drop_place(&self, p: Press, at: Pos2) -> Option<BrushDrop> {
+        let over = drop_over(at, &self.set_rects, self.brush_list, &self.brush_rects)?;
+        procraft_core::brush_drop_place(p.key.0, self.dragged_indices(p), over)
+    }
+
+    /// The places in their set of the brushes `p` drags (it, and those going with it).
+    fn dragged_indices(&self, p: Press) -> Vec<u32> {
+        if self.dragged_with.is_empty() {
+            vec![p.key.1]
+        } else {
+            self.dragged_with.iter().filter(|k| k.0 == p.key.0).map(|k| k.1).collect()
+        }
+    }
+
+    /// Whether the brushes dragged by `p` would be copied where the pointer is now (onto another
+    /// set, or among the brushes of another set it opened), as the green plus on them says.
+    fn drop_copies(&self, p: Press) -> bool {
+        self.drop_place(p, p.last).is_some_and(|d| d.copies)
+    }
+
     /// The library changed: its sample strokes are drawn again (they go by place), and it is kept.
     pub fn library_changed(&mut self) {
         self.stale = true;
+        self.forget_cards();
         self.slid.clear();
         self.swiped = None;
         self.picked.clear();
+        self.brush_menu.close();
         self.changed = true;
+    }
+
+    /// The library changed by brushes dropped in it, which moved its brushes' places as `changes`
+    /// say (the core's): as [`Self::library_changed`], but each sample stroke drawn goes with its
+    /// brush (a copy takes its original's) rather than every row going blank while all are drawn
+    /// again.
+    fn library_changed_keeping(&mut self, changes: &[BrushPlaceChange]) {
+        let previews = &self.previews;
+        let moved: HashMap<(u32, u32), Option<Preview>> = changes
+            .iter()
+            .filter_map(|c| {
+                let p = previews.get(&(c.was.set, c.was.index))?.as_ref()?;
+                Some(((c.now.set, c.now.index), Some(p.clone())))
+            })
+            .collect();
+        self.library_changed();
+        self.stale = false;
+        self.previews = moved;
+        // strokes still being drawn, or asked for, were by the places as they were
+        self.drawing = None;
+        self.wanted.clear();
     }
 
     /// Shows the library hanging from `button`; returns where it is (points).
@@ -314,23 +698,45 @@ impl Library {
         ctx: &egui::Context,
         look: &mut Look,
         session: &Arc<CanvasSession>,
-        tool: ToolKind,
-        button: Rect,
+        hang: panel::Hang,
         backdrops: &mut Vec<f32>,
     ) -> Rect {
-        let screen = ctx.content_rect();
-        let (left, arrow_x) = panel::place(ctx, LIBRARY_WIDTH, button.center().x);
+        let screen = panel::screen(ctx);
         let top = screen.top() + pc::BAR_HEIGHT;
-        let rect = Rect::from_min_size(
-            pos2(left, top),
-            vec2(LIBRARY_WIDTH, (screen.bottom() - BOTTOM_MARGIN - top).max(200.0)),
-        );
+        let (rect, arrow_x, area) = match hang {
+            panel::Hang::Button(button) => {
+                let (left, arrow_x) = panel::place(ctx, LIBRARY_WIDTH, button.center().x);
+                let rect = Rect::from_min_size(
+                    pos2(left, top),
+                    vec2(LIBRARY_WIDTH, (screen.bottom() - BOTTOM_MARGIN - top).max(200.0)),
+                );
+                let rect = panel::hung_rect(ctx, rect, f32::INFINITY, BOTTOM_MARGIN);
+                (rect, arrow_x, panel::area(ctx, egui::Id::unique("brush library"), rect))
+            }
+            panel::Hang::Floating(window) => (
+                panel::floating_rect(window),
+                0.0,
+                panel::floating_area(ctx, egui::Id::unique("floating brush library"), window),
+            ),
+        };
+        self.shown_now = true;
+        // the cards' strokes forgotten last frame are drawn no more
+        self.card_retired.clear();
+        // nor the sample strokes out of sight past those kept (before any is drawn this frame)
+        self.keep_previews_seen(PREVIEWS_KEPT);
+        self.frames += 1;
+        // tinted as the plugins say by the colour now, the strokes themselves drawn once
+        self.tints = [false, true].map(|chosen| session.brush_preview_colour(chosen).map(opaque));
         if std::mem::take(&mut self.stale) {
             self.previews.clear();
             self.drawing = None;
         }
         self.wanted.clear();
         let library = session.brush_library();
+        let libraries = session.brush_libraries();
+        let place = libraries.iter().position(|l| l.current).unwrap_or(0);
+        // every library's card, or the one in use with no sets yet, in place of the lists
+        let cards = self.showing_libraries || library.is_empty();
         let current = session.current_brush();
         // with the Recent set shown, the current brush's set takes new brushes
         let shown = self
@@ -345,7 +751,7 @@ impl Library {
         // the set a dragged brush or set is over
         let dragging = self.press.filter(|p| p.way == Way::Drag);
         let lifted = self.set_press.filter(|p| p.lifted);
-        let taken = self.press.is_some_and(|p| matches!(p.way, Way::Swipe | Way::Drag));
+        let taken = self.press.is_some_and(|p| matches!(p.way, Way::Swipe | Way::Held | Way::Drag));
         // a press on a brush holds the list where it was (stopping it if it was running on) until
         // it has gone up or down
         let held_at = self.press.filter(|p| p.way != Way::Scroll).map(|p| p.list);
@@ -354,236 +760,346 @@ impl Library {
             .or(lifted.map(|p| p.last))
             .and_then(|at| self.set_rects.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i))
             .filter(|i| lifted.is_none_or(|p| p.set != *i));
+        // a dragged brush held over another set a moment opens it, as a tap on it would: the
+        // brush last chosen in it (its first, if none) becomes the one in use
+        match (dragging, over_set) {
+            (Some(_), Some(i)) if i != shown || recent => match self.spring {
+                Some((j, since)) if j == i => {
+                    if since.elapsed() >= SPRING_LOAD {
+                        self.spring = None;
+                        self.shown_set = Some(i);
+                        self.recent = false;
+                        if let Some(b) = session.brush_set_choice(i as u32) {
+                            session.select_brush(b.set, b.index);
+                            self.changed = true;
+                        }
+                    } else {
+                        ctx.request_repaint_after(SPRING_LOAD.saturating_sub(since.elapsed()));
+                    }
+                }
+                _ => {
+                    self.spring = Some((i, Instant::now()));
+                    ctx.request_repaint_after(SPRING_LOAD);
+                }
+            },
+            _ => self.spring = None,
+        }
         let mut set_rects = Vec::new();
         let mut brush_rects = Vec::new();
+        let mut brush_list = None;
+        let mut highlighted = None;
         let mut plus = Rect::NOTHING;
         let mut lists = Rect::NOTHING;
         let mut set_tapped = None;
+        // a brush tapped among the search's results
+        let mut found_tapped = None;
         let mut recent_row = None;
         let mut recent_tapped = false;
         let mut brush_tapped = None;
         let mut swipe_chose = None;
-        egui::Area::new(egui::Id::unique("brush library")).fixed_pos(rect.min).order(egui::Order::Foreground).show(
-            ctx,
-            |ui| {
-                // nothing under the panel takes a touch
-                ui.allocate_rect(rect, Sense::click());
-                panel::frame(ui, look, "library frame", rect, arrow_x, backdrops);
-                let body = panel::body(rect);
-                let title = match tool {
-                    ToolKind::Erase => "Erase library",
-                    ToolKind::Smudge => "Smudge library",
-                    ToolKind::Paint => "Brush library",
-                    ToolKind::Blur => "Blur library",
-                };
-                panel::header(ui, look, body, title, 20.0, true, false);
-                // the plus: new brushes and sets, and importing
-                plus = Rect::from_min_size(pos2(body.right() - 12.0 - 41.0, body.top() + 12.0), vec2(41.0, 40.0));
-                if self.picked.is_empty() {
-                    look.icon(ui, &icons::PLUS_MEDIUM, plus.center(), 41.0, argb(PANEL_GLYPH));
-                    if ui.interact(plus, ui.scope_id().with("plus"), Sense::click()).clicked() {
+        let mut title_row = Rect::NOTHING;
+        area.show(ctx, |ui| {
+            // nothing under the panel takes a touch
+            match hang {
+                panel::Hang::Button(_) => {
+                    ui.allocate_rect(rect, Sense::click());
+                    panel::frame(ui, look, "library frame", rect, arrow_x, backdrops);
+                    let body = panel::body_in(ui.ctx(), rect);
+                    self.undock = if self.floats { panel::undock_grabber(ui, body) } else { None };
+                }
+                panel::Hang::Floating(window) => {
+                    ui.allocate_rect(window, Sense::click());
+                    panel::floating_panel_frame(ui, look, "floating library frame", window, backdrops);
+                    self.chrome = panel::floating_chrome(ui, window);
+                }
+            }
+            let body = panel::body_in(ui.ctx(), rect);
+            // the library in use's name (typed over while it is renamed), or every library's
+            let name = libraries.get(place).map_or("Brush library", |l| l.name.as_str());
+            let renaming = !self.showing_libraries && self.renaming_library.as_ref().is_some_and(|r| r.0 == place);
+            let heading = match (self.showing_libraries, renaming) {
+                (true, _) => tr("Brush libraries"),
+                (false, true) => "",
+                (false, false) => name,
+            };
+            let (tapped, at) = panel::header_title(ui, look, body, heading, 20.0, true, self.title_menu.is_open());
+            title_row = at;
+            if tapped {
+                self.title_menu.open();
+            }
+            if renaming {
+                let field = Rect::from_min_size(pos2(body.left() + 20.0, body.top() + 17.0), vec2(300.0, 30.0));
+                self.rename_field(ui, session, place, field, 24.0);
+            }
+            // the plus: new brushes and sets, and importing; over the cards, a new library
+            plus = Rect::from_min_size(pos2(body.right() - 12.0 - 41.0, body.top() + 12.0), vec2(41.0, 40.0));
+            if self.picked.is_empty() || self.showing_libraries {
+                look.icon(ui, &icons::PLUS_MEDIUM, plus.center(), 41.0, argb(PANEL_GLYPH));
+                if ui.interact(plus, ui.scope_id().with("plus"), Sense::click()).clicked() {
+                    if self.showing_libraries {
+                        self.libraries_plus.open();
+                    } else {
                         self.plus_menu.open();
                     }
-                } else {
-                    self.picked_actions(ui, session, plus);
                 }
+            } else {
+                self.picked_actions(ui, session, plus);
+            }
 
-                lists = Rect::from_min_max(pos2(body.left(), body.top() + HEADER_HEIGHT), body.max);
-                // the search: out of sight at first, it comes down as a list is scrolled up past
-                // its top, and goes as they scroll down again (unless it is in use)
-                let in_use = self.searching || !self.query.is_empty();
-                // (by the wheel, or a finger or the mouse pulling a list)
-                let pulled =
-                    self.press.is_some_and(|p| p.way == Way::Scroll) || self.set_press.is_some_and(|p| p.spent);
-                let wheel = ui.input(|i| i.smooth_scroll_delta.y + if pulled { i.pointer.delta().y } else { 0.0 });
-                if !in_use && let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| lists.contains(*p)) {
-                    let at_top = if p.x < lists.left() + SETS_WIDTH { self.lists_top.0 } else { self.lists_top.1 };
-                    if wheel > 0.0 && at_top {
-                        self.search_down = true;
-                    } else if wheel < 0.0 {
-                        self.search_down = false;
-                    }
+            lists = Rect::from_min_max(pos2(body.left(), body.top() + HEADER_HEIGHT), body.max);
+            if cards {
+                self.libraries_body(ui, look, session, &libraries, lists, shown);
+                return;
+            }
+            // the search: out of sight at first, it comes down as a list is scrolled up past
+            // its top, and goes as they scroll down again (unless it is in use)
+            let in_use = self.searching || !self.query.is_empty();
+            // (by the wheel, or a finger or the mouse pulling a list)
+            let pulled = self.press.is_some_and(|p| p.way == Way::Scroll) || self.set_press.is_some_and(|p| p.spent);
+            let pull = panel::in_panel_by(ctx, ui.input(|i| i.pointer.delta())).y;
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y) + if pulled { pull } else { 0.0 };
+            let hover = ui.input(|i| i.pointer.hover_pos()).map(|p| panel::in_panel(ctx, p));
+            if !in_use && let Some(p) = hover.filter(|p| lists.contains(*p)) {
+                let at_top = if p.x < lists.left() + SETS_WIDTH { self.lists_top.0 } else { self.lists_top.1 };
+                if wheel > 0.0 && at_top {
+                    self.search_down = true;
+                } else if wheel < 0.0 {
+                    self.search_down = false;
                 }
-                let shown_down = in_use || self.search_down;
-                let down =
-                    ui.ctx().animate_bool_with_time(egui::Id::unique("library search"), shown_down, 0.2) * SEARCH_BLOCK;
-                if down > 0.0 {
-                    let block = Rect::from_min_size(
-                        pos2(lists.left(), lists.top() + down - SEARCH_BLOCK),
-                        vec2(lists.width(), SEARCH_BLOCK),
-                    );
-                    self.search_field(ui, block, lists);
+            }
+            let shown_down = in_use || self.search_down;
+            let down =
+                ui.ctx().animate_bool_with_time(egui::Id::unique("library search"), shown_down, 0.2) * SEARCH_BLOCK;
+            if down > 0.0 {
+                let block = Rect::from_min_size(
+                    pos2(lists.left(), lists.top() + down - SEARCH_BLOCK),
+                    vec2(lists.width(), SEARCH_BLOCK),
+                );
+                self.search_field(ui, block, lists);
+            }
+            lists.min.y += down;
+            if in_use {
+                if let Some(key) = self.search_results(ui, &library, (current.set, current.index), lists) {
+                    found_tapped = Some(key);
                 }
-                lists.min.y += down;
-                if in_use {
-                    if let Some(key) = self.search_results(ui, &library, (current.set, current.index), lists) {
-                        brush_tapped = Some((key, false));
-                    }
-                } else {
-                    let sets = Rect::from_min_size(lists.min, vec2(SETS_WIDTH, lists.height()));
-                    let brushes = Rect::from_min_max(pos2(lists.left() + SETS_WIDTH, lists.top()), lists.max);
-                    if SET_COLUMN.value() >> 24 != 0 {
-                        ui.painter().rect_filled(sets, 0, argb(SET_COLUMN));
-                    }
-                    let corner = panel::POPOVER_CORNER;
-                    panel::rounded(ui, look, "library brushes", brushes, [0.0, 0.0, corner, 0.0], argb(BRUSH_COLUMN));
+            } else {
+                self.result_rects.clear();
+                let sets = Rect::from_min_size(lists.min, vec2(SETS_WIDTH, lists.height()));
+                let brushes = Rect::from_min_max(pos2(lists.left() + SETS_WIDTH, lists.top()), lists.max);
+                if !recent && let (Ok(set), Some(held)) = (u32::try_from(shown), library.get(shown)) {
+                    brush_list = Some((set, u32::try_from(held.brushes.len()).unwrap_or(u32::MAX), brushes));
+                }
+                if SET_COLUMN.value() >> 24 != 0 {
+                    ui.painter().rect_filled(sets, 0, argb(SET_COLUMN));
+                }
+                let corner = panel::POPOVER_CORNER;
+                panel::rounded(ui, look, "library brushes", brushes, [0.0, 0.0, corner, 0.0], argb(BRUSH_COLUMN));
 
-                    let sets_out = ui.scope_builder(UiBuilder::new().max_rect(sets), |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("library sets")
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                            // a lifted set is dragged, not the list
-                            .scroll_source(if lifted.is_some() {
-                                egui::scroll_area::ScrollSource::NONE
-                            } else {
-                                egui::scroll_area::ScrollSource::default()
-                            })
-                            .show(ui, |ui| {
-                                ui.add_space(12.0);
-                                // the brushes last painted with, and those pinned there, above the sets
-                                let (response, at) = self.recent_row(ui, look, recent);
-                                recent_row = Some(at);
-                                recent_tapped = response.clicked();
-                                ui.add_space(12.0);
-                                for (i, set) in library.iter().enumerate() {
-                                    let fill = if over_set == Some(i) { Some(argb(pc::ACCENT)) } else { None };
-                                    // a lifted set is faint where it was
-                                    let faint = lifted.is_some_and(|p| p.set == i);
-                                    let (response, at) = ui
-                                        .scope(|ui| {
-                                            if faint {
-                                                ui.multiply_opacity(0.3);
-                                            }
-                                            self.set_row(ui, look, session, i, set, i == shown && !recent, fill)
-                                        })
-                                        .inner;
-                                    set_rects.push((i, at));
-                                    if self.set_press.is_none()
-                                        && self.press.is_none()
-                                        && response.is_pointer_button_down_on()
-                                        && let Some(p) = response.interact_pointer_pos()
-                                    {
-                                        self.set_press = Some(SetPress {
-                                            set: i,
-                                            origin: p,
-                                            since: Instant::now(),
-                                            grab: p - at.min,
-                                            last: p,
-                                            lifted: false,
-                                            spent: false,
-                                        });
-                                    }
-                                    if response.clicked() {
-                                        set_tapped = Some(i);
-                                    }
-                                    ui.add_space(12.0);
-                                }
-                            })
-                    });
-                    let brushes_out = ui.scope_builder(UiBuilder::new().max_rect(brushes), |ui| {
-                        let list = ScrollArea::vertical()
-                            .id_salt(("library brushes", if recent { usize::MAX } else { shown }))
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                            // the list follows a press itself, and carries on when flicked; a brush
-                            // slid or dragged keeps it still
-                            .scroll_source(if taken {
-                                egui::scroll_area::ScrollSource::NONE
-                            } else {
-                                egui::scroll_area::ScrollSource::ALL
-                            });
-                        let list = match held_at {
-                            Some(at) => list.vertical_scroll_offset(at),
-                            None => list,
-                        };
-                        list.show(ui, |ui| {
-                            ui.add_space(9.75);
-                            // the Recent set's brushes (pinned there or not), or the shown set's
-                            let listed: Vec<(&BrushInfo, Option<bool>)> = if recent {
-                                recents
-                                    .iter()
-                                    .filter_map(|r| {
-                                        let b = library.get(r.set as usize)?.brushes.get(r.index as usize)?;
-                                        Some((b, Some(r.pinned)))
-                                    })
-                                    .collect()
-                            } else {
-                                library
-                                    .get(shown)
-                                    .map(|set| set.brushes.iter().map(|b| (b, None)).collect())
-                                    .unwrap_or_default()
-                            };
-                            let chosen = library.get(shown).and_then(|set| set.chosen);
-                            for (b, pinned) in listed {
-                                // the current brush, or the brush last chosen in this set (in the
-                                // Recent set the current brush alone)
-                                let selected = (b.set, b.index) == (current.set, current.index)
-                                    || (!recent && chosen == Some(b.index));
-                                let (response, cell) = self.brush_row(ui, look, b, selected, pinned);
-                                // a brush found from the Recent set is scrolled to in its own
-                                if self.found == Some((b.set, b.index)) {
-                                    self.found = None;
-                                    ui.scroll_to_rect(cell, Some(egui::Align::Center));
-                                }
-                                brush_rects.push(((b.set, b.index), cell));
-                                if let Some(r) = response {
-                                    if r.0 {
-                                        brush_tapped = Some(((b.set, b.index), selected));
-                                    }
-                                    if let Some(chose) = r.1 {
-                                        swipe_chose = Some(((b.set, b.index), b.name.clone(), chose));
-                                    }
-                                }
-                                ui.add_space(BRUSH_GAP);
-                            }
-                            ui.add_space(12.0 - BRUSH_GAP);
+                // as it opens: the lists as they stood, or the shown set and the brush in use brought
+                // into sight as little as it takes
+                let (restore, reveal) = match self.opening.take() {
+                    Some(Some(spot)) => (Some(spot), false),
+                    Some(None) => (None, true),
+                    None => (None, false),
+                };
+                let sets_out = ui.scope_builder(UiBuilder::new().max_rect(sets), |ui| {
+                    let list = ScrollArea::vertical();
+                    let list = match restore {
+                        Some(spot) => list.vertical_scroll_offset(spot.sets_offset),
+                        None => list,
+                    };
+                    list.id_salt("library sets")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        // a lifted set is dragged, not the list
+                        .scroll_source(if lifted.is_some() {
+                            egui::scroll_area::ScrollSource::NONE
+                        } else {
+                            egui::scroll_area::ScrollSource::default()
                         })
-                    });
-                    self.list_at = brushes_out.inner.state.clamped_offset().y;
-                    self.lists_top = (
-                        sets_out.inner.state.clamped_offset().y <= 0.5,
-                        brushes_out.inner.state.clamped_offset().y <= 0.5,
-                    );
+                        .show(ui, |ui| {
+                            ui.add_space(12.0);
+                            // the brushes last painted with, and those pinned there, above the sets
+                            let (response, at) = self.recent_row(ui, look, recent);
+                            if reveal && recent {
+                                ui.scroll_to_rect(at, None);
+                            }
+                            recent_row = Some(at);
+                            recent_tapped = response.clicked();
+                            ui.add_space(12.0);
+                            for (i, set) in library.iter().enumerate() {
+                                let fill = if over_set == Some(i) { Some(argb(pc::ACCENT)) } else { None };
+                                // a lifted set is faint where it was
+                                let faint = lifted.is_some_and(|p| p.set == i);
+                                let (response, at) = ui
+                                    .scope(|ui| {
+                                        if faint {
+                                            ui.multiply_opacity(0.3);
+                                        }
+                                        self.set_row(ui, look, session, i, set, i == shown && !recent, fill)
+                                    })
+                                    .inner;
+                                set_rects.push((i, at));
+                                // a brush found (from a search, or the Recent set) shows its set, as
+                                // the library opening does
+                                if self.found.is_some_and(|f| f.0 as usize == i) || (reveal && !recent && i == shown) {
+                                    ui.scroll_to_rect(at, None);
+                                }
+                                if self.set_press.is_none()
+                                    && self.press.is_none()
+                                    && response.is_pointer_button_down_on()
+                                    && let Some(p) = response.interact_pointer_pos()
+                                {
+                                    self.set_press = Some(SetPress {
+                                        set: i,
+                                        origin: p,
+                                        since: Instant::now(),
+                                        grab: p - at.min,
+                                        last: p,
+                                        lifted: false,
+                                        spent: false,
+                                    });
+                                }
+                                if response.clicked() {
+                                    set_tapped = Some(i);
+                                }
+                                ui.add_space(12.0);
+                            }
+                        })
+                });
+                let brushes_out = ui.scope_builder(UiBuilder::new().max_rect(brushes), |ui| {
+                    let list = ScrollArea::vertical()
+                        .id_salt(("library brushes", if recent { usize::MAX } else { shown }))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        // the list follows a press itself, and carries on when flicked; a brush
+                        // slid or dragged keeps it still
+                        .scroll_source(if taken {
+                            egui::scroll_area::ScrollSource::NONE
+                        } else {
+                            egui::scroll_area::ScrollSource::ALL
+                        });
+                    // a dragged brush past the list's top or bottom scrolls it, held where it goes
+                    let held_at = self.edge_scroll(ui.ctx(), brushes).or(held_at);
+                    let list = match (held_at, restore) {
+                        (Some(at), _) => list.vertical_scroll_offset(at),
+                        (None, Some(spot)) => list.vertical_scroll_offset(spot.brushes_offset),
+                        (None, None) => list,
+                    };
+                    list.show(ui, |ui| {
+                        ui.add_space(9.75);
+                        // the Recent set's brushes (pinned there or not), or the shown set's
+                        let listed: Vec<(&BrushInfo, Option<bool>)> = if recent {
+                            recents
+                                .iter()
+                                .filter_map(|r| {
+                                    let b = library.get(r.set as usize)?.brushes.get(r.index as usize)?;
+                                    Some((b, Some(r.pinned)))
+                                })
+                                .collect()
+                        } else {
+                            library
+                                .get(shown)
+                                .map(|set| set.brushes.iter().map(|b| (b, None)).collect())
+                                .unwrap_or_default()
+                        };
+                        for (b, pinned) in listed {
+                            // the brush in use, alone: a set opened brings back its own last
+                            // choice as the brush, so another set's choice never shows chosen
+                            let selected = (b.set, b.index) == (current.set, current.index);
+                            if selected {
+                                highlighted = Some((b.set, b.index));
+                            }
+                            let (response, cell) = self.brush_row(ui, look, session, b, selected, pinned);
+                            // a brush found from the Recent set is scrolled to in its own; the brush in
+                            // use, as the library opens
+                            if self.found == Some((b.set, b.index)) {
+                                self.found = None;
+                                ui.scroll_to_rect(cell, Some(egui::Align::Center));
+                            } else if reveal && selected {
+                                ui.scroll_to_rect(cell, None);
+                            }
+                            brush_rects.push(((b.set, b.index), cell));
+                            if let Some(r) = response {
+                                if r.0 {
+                                    brush_tapped = Some(((b.set, b.index), selected));
+                                }
+                                if let Some(chose) = r.1 {
+                                    swipe_chose = Some(((b.set, b.index), b.name.clone(), chose));
+                                }
+                            }
+                            ui.add_space(BRUSH_GAP);
+                        }
+                        ui.add_space(12.0 - BRUSH_GAP);
+                    })
+                });
+                self.list_at = brushes_out.inner.state.clamped_offset().y;
+                // (scrolled no further than the list goes)
+                if let Some(p) = self.press.as_mut().filter(|p| p.way == Way::Drag) {
+                    p.list = self.list_at;
                 }
-                // the dragged brush follows the pointer, over the lists
-                if let Some(p) = dragging
-                    && let Some(b) = library.iter().flat_map(|s| &s.brushes).find(|b| (b.set, b.index) == p.key)
-                {
-                    let size = self
-                        .brush_rects
-                        .iter()
-                        .find(|(k, _)| *k == p.key)
-                        .map_or(vec2(240.0, BRUSH_HEIGHT), |(_, r)| r.size());
-                    let at = Rect::from_min_size(p.last - p.grab, size);
-                    let painter = ui.painter_at(lists);
-                    painter.rect_filled(at, 12, argb(pc::ACCENT).gamma_multiply(0.9));
-                    self.preview_in(&painter, (b.set, b.index), at, true);
-                    let name = one_line(ui, &b.name, 14.0, Weight::SemiBold, Color32::WHITE, at.width() - 28.0);
-                    painter.galley(at.min + vec2(18.0, 11.0), name, Color32::WHITE);
-                    ctx.request_repaint();
+                self.lists_spot = Some(LibraryScroll {
+                    shown_set: if recent { -1 } else { i32::try_from(shown).unwrap_or(i32::MAX) },
+                    sets_first: 0,
+                    sets_offset: sets_out.inner.state.clamped_offset().y,
+                    brushes_first: 0,
+                    brushes_offset: self.list_at,
+                });
+                self.lists_top =
+                    (sets_out.inner.state.clamped_offset().y <= 0.5, brushes_out.inner.state.clamped_offset().y <= 0.5);
+            }
+            // the dragged brush follows the pointer, over the lists
+            if let Some(p) = dragging
+                && let Some(b) = library.iter().flat_map(|s| &s.brushes).find(|b| (b.set, b.index) == p.key)
+            {
+                let at = Rect::from_min_size(p.last - p.grab, self.dragged_size);
+                let painter = ui.painter_at(lists);
+                painter.rect_filled(at, 12, argb(pc::ACCENT).gamma_multiply(0.9));
+                self.preview_in(&painter, (b.set, b.index), at, true);
+                let name = one_line(ui, &b.name, 14.0, Weight::SemiBold, Color32::WHITE, at.width() - 28.0);
+                crate::look::draw_layout(&painter, at.min + vec2(18.0, 11.0), name, Color32::WHITE);
+                // several going together: how many
+                if self.dragged_with.len() > 1 {
+                    let badge = pos2(at.right() - 20.0, at.top() + 20.0);
+                    painter.circle_filled(badge, 12.0, Color32::WHITE);
+                    let count = self.dragged_with.len().to_string();
+                    text(&painter, badge, Align2::CENTER_CENTER, &count, 13.0, Weight::SemiBold, argb(pc::ACCENT));
                 }
-                // and the lifted set
-                if let Some(p) = lifted
-                    && let Some(set) = library.get(p.set)
-                {
-                    let size = self
-                        .set_rects
-                        .iter()
-                        .find(|(s, _)| *s == p.set)
-                        .map_or(vec2(SETS_WIDTH - 24.0, SET_HEIGHT), |(_, r)| r.size());
-                    let at = Rect::from_min_size(p.last - p.grab, size);
-                    let painter = ui.painter_at(lists);
-                    painter.rect_filled(at, 12, argb(pc::ACCENT).gamma_multiply(0.9));
-                    let icon = icons::SET_ICONS.get(set.icon as usize).unwrap_or(&icons::BRUSH_SET);
-                    look.icon(ui, icon, pos2(at.left() + 24.0, at.center().y), 40.0, Color32::WHITE);
-                    let left = at.left() + 4.0 + 40.0 + 1.0;
-                    let name = one_line(ui, &set.name, 14.0, Weight::SemiBold, Color32::WHITE, at.right() - 8.0 - left);
-                    painter.galley(pos2(left, at.center().y - name.size().y / 2.0), name, Color32::WHITE);
-                    ctx.request_repaint();
+                // over another set they would be copied into: a green plus on its corner
+                if self.drop_copies(p) {
+                    let lands = ui.painter_at(lists.expand(12.0));
+                    lands.circle_filled(at.right_top(), 12.0, argb(crate::held_layers::LANDS));
+                    text(&lands, at.right_top(), Align2::CENTER_CENTER, "+", 15.0, Weight::Medium, Color32::WHITE);
                 }
-            },
-        );
+                ctx.request_repaint();
+            }
+            // and the lifted set
+            if let Some(p) = lifted
+                && let Some(set) = library.get(p.set)
+            {
+                let size = self
+                    .set_rects
+                    .iter()
+                    .find(|(s, _)| *s == p.set)
+                    .map_or(vec2(SETS_WIDTH - 24.0, SET_HEIGHT), |(_, r)| r.size());
+                let at = Rect::from_min_size(p.last - p.grab, size);
+                let painter = ui.painter_at(lists);
+                painter.rect_filled(at, 12, argb(pc::ACCENT).gamma_multiply(0.9));
+                let icon = icons::SET_ICONS.get(set.icon as usize).unwrap_or(&icons::BRUSH_SET);
+                look.icon(ui, icon, pos2(at.left() + 24.0, at.center().y), 40.0, Color32::WHITE);
+                let left = at.left() + 4.0 + 40.0 + 1.0;
+                let name = one_line(ui, &set.name, 14.0, Weight::SemiBold, Color32::WHITE, at.right() - 8.0 - left);
+                crate::look::draw_layout(
+                    &painter,
+                    pos2(left, at.center().y - name.size().y / 2.0),
+                    name,
+                    Color32::WHITE,
+                );
+                ctx.request_repaint();
+            }
+        });
         self.set_rects = set_rects;
         self.brush_rects = brush_rects;
+        self.brush_list = brush_list;
+        self.highlighted = highlighted;
         self.draw_previews(ctx, session);
         self.follow_press(ctx, session);
         // a set let go after it was lifted was dragged, not tapped
@@ -598,6 +1114,11 @@ impl Library {
             } else {
                 self.shown_set = Some(i);
                 self.recent = false;
+                // the brush last chosen in it becomes the one in use, as it shows highlighted
+                if let Some(b) = session.brush_set_choice(i as u32) {
+                    session.select_brush(b.set, b.index);
+                    self.changed = true;
+                }
             }
         }
         if recent_tapped {
@@ -617,18 +1138,31 @@ impl Library {
             } else {
                 session.select_brush(key.0, key.1);
                 self.changed = true;
-                // a highlighted brush opens in the studio
+                // the brush in use opens in the studio; another becomes the brush
                 if selected {
                     self.studio = Some(None);
                 }
             }
+        }
+        // picked from the search, a brush ends it and shows in its own set, chosen there and
+        // scrolled to (as the original)
+        if let Some(key) = found_tapped {
+            self.query.clear();
+            self.searching = false;
+            self.search_down = false;
+            ctx.memory_mut(|m| m.stop_text_input());
+            self.recent = false;
+            self.shown_set = Some(key.0 as usize);
+            self.found = Some(key);
+            session.select_brush(key.0, key.1);
+            self.changed = true;
         }
         if let Some((key, name, chose)) = swipe_chose {
             self.swiped = None;
             match chose {
                 Swiped::Share => {
                     if let Some(bytes) = session.brush_as_file(key.0, key.1) {
-                        crate::files::save_file(&bytes, &name, "brush", "Brush");
+                        crate::files::save_file(&bytes, &name, "brush", tr("Brush"));
                     }
                 }
                 Swiped::Duplicate => {
@@ -637,6 +1171,7 @@ impl Library {
                     }
                 }
                 Swiped::Delete => self.ask_delete(Deleting::Brush(key.0, key.1)),
+                Swiped::Reset => self.ask_delete(Deleting::Reset(key.0, key.1)),
                 // shown in its own set, chosen there
                 Swiped::Find => {
                     self.recent = false;
@@ -653,9 +1188,14 @@ impl Library {
         }
         self.plus_menu(ctx, look, session, plus, shown, backdrops);
         self.set_menu(ctx, look, session, &library, backdrops);
+        self.title_menu(ctx, look, session, title_row, &libraries, backdrops);
         if let Some(row) = recent_row {
             self.recent_menu(ctx, look, session, row, backdrops);
         }
+        self.brush_menu(ctx, look, session, backdrops);
+        self.libraries_plus_menu(ctx, look, session, plus, backdrops);
+        self.card_menu(ctx, look, session, &libraries, backdrops);
+        self.follow_pinch(ctx, session, rect, &libraries);
         if self.deleting.show(ctx, look) == Some(Answer::Action) {
             match self.delete_what.take() {
                 Some(Deleting::Set(i)) => {
@@ -674,10 +1214,22 @@ impl Library {
                     }
                     self.library_changed();
                 }
-                Some(Deleting::Brush(..)) | None => {}
+                Some(Deleting::Library(i)) if session.delete_brush_library(i) => {
+                    // the one in use may be another now
+                    self.shown_set = None;
+                    self.library_changed();
+                }
+                Some(Deleting::Reset(set, index)) if session.reset_brush(set, index) => {
+                    self.library_changed();
+                    self.changed = true;
+                }
+                Some(Deleting::Brush(..) | Deleting::Library(_) | Deleting::Reset(..)) | None => {}
             }
         }
-        rect
+        match hang {
+            panel::Hang::Button(_) => rect,
+            panel::Hang::Floating(window) => window,
+        }
     }
 
     /// In the place of the `plus`: Delete for the picked brushes, and Combine beside it
@@ -687,38 +1239,51 @@ impl Library {
         let word = |ui: &Ui, text: &str, at: Rect, salt: &str| {
             let galley = one_line(ui, text, 15.0, Weight::Regular, argb(SWIPE_INK), at.width());
             let middle = at.center() - galley.size() / 2.0;
-            ui.painter().galley(middle, galley, argb(SWIPE_INK));
+            crate::look::draw_layout(ui.painter(), middle, galley, argb(SWIPE_INK));
             ui.interact(at, ui.scope_id().with(salt), Sense::click()).clicked()
         };
         let delete = Rect::from_min_size(pos2(right - 63.0, top), vec2(63.0, 32.0));
         if word(ui, "Delete", delete, "delete picked") {
             self.ask_delete(Deleting::Picked);
         }
+        // two picked (the current brush counts): Combine, which a combined one among them refuses
         let current = session.current_brush();
         let pair = match self.picked[..] {
             [(set, index)] if set == current.set => Some(index),
             _ => None,
         };
-        let pair = pair
-            .filter(|i| !session.brush_is_dual(current.set, *i) && !session.brush_is_dual(current.set, current.index));
         if let Some(second) = pair {
             let combine = Rect::from_min_size(pos2(delete.left() - 4.0 - 80.0, top), vec2(80.0, 32.0));
-            if word(ui, "Combine", combine, "combine picked")
-                && session.combine_brushes(current.set, current.index, second)
-            {
-                self.library_changed();
+            if word(ui, "Combine", combine, "combine picked") {
+                if let Some(refusal) = session.combine_refusal(current.set, current.index, second) {
+                    self.notice = Some(refusal);
+                } else if session.combine_brushes(current.set, current.index, second) {
+                    self.library_changed();
+                }
             }
         }
     }
 
     fn ask_delete(&mut self, what: Deleting) {
         let title = match what {
-            Deleting::Set(_) => "Delete this set and its brushes?",
-            Deleting::Brush(..) => "Delete this brush?",
-            Deleting::Picked => "Delete these brushes?",
+            Deleting::Set(_) => tr("Delete this set and its brushes?"),
+            Deleting::Brush(..) => tr("Delete this brush?"),
+            Deleting::Picked => tr("Delete these brushes?"),
+            Deleting::Library(_) => tr("Delete this library?"),
+            Deleting::Reset(..) => procraft_core::tr("Reset brush?"),
         };
+        let reset = matches!(what, Deleting::Reset(..));
         self.delete_what = Some(what);
-        self.deleting.open(title, "It can't be brought back.", "Delete", Some(&icons::TRASH));
+        if reset {
+            self.deleting.open(
+                title,
+                procraft_core::tr("Its settings go back to how it came. It can't be undone."),
+                "Reset",
+                None,
+            );
+        } else {
+            self.deleting.open(title, tr("It can't be brought back."), tr("Delete"), Some(&icons::TRASH));
+        }
     }
 
     /// The plus's menu, hanging below it, their right edges in line: a new brush, a new set, or
@@ -736,10 +1301,10 @@ impl Library {
         let ink = menu::INK;
         // the Recent set holds no brushes of its own to add one to
         let mut entries = vec![
-            Entry::Item(&icons::MENU_NEW_BRUSH, "Create new brush", ink),
-            Entry::Item(&icons::MENU_NEW_SET, "Create new set", ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Create new brush"), ink),
+            Entry::Item(&icons::MENU_NEW_SET, procraft_core::message!("Create new set"), ink),
             Entry::Rule(11.0),
-            Entry::Item(&icons::MENU_FOLDER, "Import from Files", ink),
+            Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("Import from Files"), ink),
         ];
         if self.recent {
             entries.remove(0);
@@ -770,9 +1335,9 @@ impl Library {
                 self.library_changed();
             }
             _ => {
-                let Some(file) = crate::files::pick_file("Import brushes") else { return };
+                let Some((path, name)) = crate::files::pick_path(tr("Import brushes")) else { return };
                 self.shown_set = Some(shown);
-                self.add_brushes(vec![file], false);
+                self.picked_file = Some((path, name, false));
             }
         }
     }
@@ -792,19 +1357,18 @@ impl Library {
         let ink = menu::INK;
         let own = library.get(i).map_or(0, |s| s.icon as usize);
         let set_icon = icons::SET_ICONS.get(own).unwrap_or(&icons::BRUSH_SET);
-        let mut entries = vec![
-            Entry::Item(&icons::MENU_RENAME, "Rename", ink),
-            Entry::Item(&icons::MENU_DUPLICATE, "Duplicate", ink),
-            Entry::More(set_icon, "Customize icon", ink),
+        let entries = [
+            Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
+            Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink),
+            Entry::More(set_icon, procraft_core::message!("Customize icon"), ink),
             menu::DIVIDER,
-            Entry::Item(&icons::MENU_SHARE, "Share", ink),
+            Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink),
+            // the only set too: the library is then left with none
+            menu::DIVIDER,
+            Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER),
         ];
-        if library.len() > 1 {
-            entries.push(menu::DIVIDER);
-            entries.push(Entry::Item(&icons::MENU_TRASH, "Delete", menu::DANGER));
-        }
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
-        let screen = ctx.content_rect();
+        let screen = panel::screen(ctx);
         let top = (set_rect.center().y - size.y / 2.0)
             .clamp(screen.top() + MENU_TOP, (screen.bottom() - size.y).max(screen.top() + MENU_TOP));
         let rect = Rect::from_min_size(pos2(set_rect.left() - SET_MENU_GAP - size.x, top), size);
@@ -863,10 +1427,86 @@ impl Library {
             "Share" => {
                 let name = library.get(i).map_or("Brushes", |s| s.name.as_str());
                 if let Some(bytes) = session.brush_set_as_file(i as u32) {
-                    crate::files::save_file(&bytes, name, "brushset", "Brush set");
+                    crate::files::save_file(&bytes, name, "brushset", tr("Brush set"));
                 }
             }
             _ => self.ask_delete(Deleting::Set(i as u32)),
+        }
+    }
+
+    /// A held brush's menu, under it, their left edges in line: Rename, Duplicate, Share and
+    /// Delete; in the Recent set Find, Pin or Unpin, Share and Clear.
+    fn brush_menu(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, backdrops: &mut Vec<f32>) {
+        let Some((key, pinned)) = self.brush_menu_for else { return };
+        let Some(cell) = self.brush_rects.iter().find(|(k, _)| *k == key).map(|(_, r)| *r) else {
+            self.brush_menu.close();
+            return;
+        };
+        let ink = menu::INK;
+        let mut entries = match pinned {
+            Some(pinned) => vec![
+                Entry::Item(&icons::SWIPE_FIND, procraft_core::message!("Find"), ink),
+                if pinned {
+                    Entry::Item(&icons::SWIPE_UNPIN, procraft_core::message!("Unpin"), ink)
+                } else {
+                    Entry::Item(&icons::SWIPE_PIN, procraft_core::message!("Pin"), ink)
+                },
+            ],
+            None => {
+                vec![
+                    Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
+                    Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink),
+                ]
+            }
+        };
+        entries.extend([
+            menu::DIVIDER,
+            Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink),
+            menu::DIVIDER,
+        ]);
+        entries.push(match pinned {
+            Some(_) => Entry::Item(&icons::MENU_CLEAR, procraft_core::message!("Clear"), ink),
+            None => Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER),
+        });
+        let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
+        let screen = panel::screen(ctx);
+        let top = cell.bottom().clamp(screen.top() + MENU_TOP, (screen.bottom() - size.y).max(screen.top() + MENU_TOP));
+        let rect = Rect::from_min_size(pos2(cell.left(), top), size);
+        let mut tapped = None;
+        self.brush_menu.show(ctx, "library brush menu", rect, rect.left_top(), menu::OVER_A_PANEL, backdrops, |ui| {
+            tapped = menu::entries(ui, look, rect, &entries);
+        });
+        let Some(Entry::Item(_, label, _)) = tapped.and_then(|t| entries.get(t)) else { return };
+        self.brush_menu.close();
+        let name = session
+            .brush_library()
+            .get(key.0 as usize)
+            .and_then(|s| s.brushes.get(key.1 as usize))
+            .map(|b| b.name.clone());
+        let Some(name) = name else { return };
+        match *label {
+            "Rename" => self.renaming_brush = Some((key, name, false)),
+            "Duplicate" => {
+                if session.duplicate_brush(key.0, key.1).is_some() {
+                    self.library_changed();
+                }
+            }
+            "Share" => {
+                if let Some(bytes) = session.brush_as_file(key.0, key.1) {
+                    crate::files::save_file(&bytes, &name, "brush", tr("Brush"));
+                }
+            }
+            "Delete" => self.ask_delete(Deleting::Brush(key.0, key.1)),
+            // shown in its own set, chosen there
+            "Find" => {
+                self.recent = false;
+                self.shown_set = Some(key.0 as usize);
+                self.found = Some(key);
+                session.select_brush(key.0, key.1);
+                self.changed = true;
+            }
+            "Pin" | "Unpin" => self.changed |= session.pin_recent_brush(key.0, key.1, *label == "Pin"),
+            _ => self.changed |= session.clear_recent_brush(key.0, key.1),
         }
     }
 
@@ -879,9 +1519,9 @@ impl Library {
         row: Rect,
         backdrops: &mut Vec<f32>,
     ) {
-        let entries = [Entry::Item(&icons::MENU_CLEAR, "Clear", menu::INK)];
+        let entries = [Entry::Item(&icons::MENU_CLEAR, procraft_core::message!("Clear"), menu::INK)];
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries) + RECENT_MENU_EXTRA);
-        let screen = ctx.content_rect();
+        let screen = panel::screen(ctx);
         let top = (row.center().y - size.y / 2.0)
             .clamp(screen.top() + MENU_TOP, (screen.bottom() - size.y).max(screen.top() + MENU_TOP));
         let rect = Rect::from_min_size(pos2(row.left() - SET_MENU_GAP - size.x, top), size);
@@ -926,12 +1566,14 @@ impl Library {
     }
 
     /// Follows the press on a brush: moved sideways it slides the brush (let go past a third of
-    /// the way, it stays open); moved up or down, the list scrolls; held still, the brush is dragged
-    /// and, let go, goes to the top of the set it is over, or to the place of the brush it is over.
+    /// the way, it stays open); moved up or down, the list scrolls; held still, its menu shows, and
+    /// moved on from there, however long it was held, the brush is dragged and, let go, goes to the
+    /// top of the set it is over, or to the place of the brush it is over (a Recent brush stays: the
+    /// list scrolls under the menu, which stays).
     fn follow_press(&mut self, ctx: &egui::Context, session: &CanvasSession) {
         let Some(mut p) = self.press else { return };
         let (at, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
-        let at = at.unwrap_or(p.last);
+        let at = at.map_or(p.last, |at| panel::in_panel(ctx, at));
         let d = at - p.origin;
         let width = self.brush_rects.iter().find(|(k, _)| *k == p.key).map_or(0.0, |(_, r)| r.width());
         if down {
@@ -939,14 +1581,36 @@ impl Library {
                 Way::Undecided => {
                     if let Some(way) = way_moved(d) {
                         p.way = way;
-                    } else if d.length() > SLOP {
+                    } else if d.length() > BRUSH_HOLD_SLOP {
                         // going somewhere, not yet plain which way: it is no hold
-                    } else if p.since.elapsed() >= HOLD && !self.recent {
-                        // (the Recent set's brushes stay where they are)
-                        p.way = Way::Drag;
+                    } else if p.since.elapsed() >= brush_hold() {
+                        // held still: its menu shows
+                        p.way = Way::Held;
                         self.swiped = None;
+                        self.open_brush_menu(session, p.key);
                     } else {
-                        ctx.request_repaint_after(HOLD.saturating_sub(p.since.elapsed()));
+                        ctx.request_repaint_after(brush_hold().saturating_sub(p.since.elapsed()));
+                    }
+                }
+                // moved on from there, however long it was held, the menu goes and the brush is
+                // dragged (the Recent set's brushes stay where they are: the list has the press and
+                // scrolls, the menu staying)
+                Way::Held => {
+                    let what = brush_hold_move(d.length(), BRUSH_HOLD_SLOP, !self.recent);
+                    if what == BrushHoldMove::Leaves {
+                        p.way = Way::Scroll;
+                    } else if what == BrushHoldMove::Drags {
+                        p.way = Way::Drag;
+                        self.brush_menu.close();
+                        let current = session.current_brush();
+                        let selected = (current.set, current.index) == p.key;
+                        self.dragged_with = dragged_together(p.key, &self.picked, selected);
+                        self.dragged_size = self
+                            .brush_rects
+                            .iter()
+                            .find(|(k, _)| *k == p.key)
+                            .map_or(vec2(240.0, BRUSH_HEIGHT), |(_, r)| r.size());
+                        ctx.request_repaint();
                     }
                 }
                 Way::Swipe => {
@@ -982,21 +1646,108 @@ impl Library {
                 }
             }
             Way::Drag => {
-                // onto a set: to its top; onto a brush of this set: to its place
-                let (set, index) = p.key;
-                let moved = if let Some(&(to, _)) = self.set_rects.iter().find(|(_, r)| r.contains(at)) {
-                    to as u32 != set && session.move_brush(set, index, to as u32, 0)
-                } else if let Some(&(target, _)) = self.brush_rects.iter().find(|(_, r)| r.contains(at)) {
-                    target != p.key && session.move_brush(set, index, target.0, target.1)
-                } else {
-                    false
-                };
-                if moved {
-                    self.library_changed();
+                // onto another set: copied to its top; onto a brush of the set shown not among
+                // them: above it or below it as the pointer is on its upper or lower half (the
+                // first of them there, the rest after it), copied there from another set, moved
+                // along their own; into a list away from its brushes, after the last
+                let over = drop_over(at, &self.set_rects, self.brush_list, &self.brush_rects);
+                let indices = self.dragged_indices(p);
+                self.dragged_with.clear();
+                // the sample strokes drawn go with their brushes, none drawn again
+                let kept: Vec<BrushPlace> = self
+                    .previews
+                    .iter()
+                    .filter(|(_, drawn)| drawn.is_some())
+                    .map(|(k, _)| BrushPlace { set: k.0, index: k.1 })
+                    .collect();
+                if let Some(changes) =
+                    over.and_then(|over| session.drop_brushes_over_keeping(p.key.0, indices, over, kept))
+                {
+                    self.library_changed_keeping(&changes);
                 }
             }
-            Way::Undecided | Way::Scroll => {}
+            Way::Undecided | Way::Held | Way::Scroll => {}
         }
+    }
+
+    /// Two fingers pinching on the library at `rect` (a touch screen's, or a trackpad's under the
+    /// pointer): let go pinched in to [`PINCH_TO_LIBRARIES`], every library's card shows; pinched
+    /// out past [`PINCH_TO_LIBRARY`] over a card, that library opens. Not while a menu is up.
+    fn follow_pinch(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        rect: Rect,
+        libraries: &[procraft_core::BrushLibraryInfo],
+    ) {
+        let (touch, trackpad, pointer) = ctx.input(|i| {
+            let zooms: Vec<f32> =
+                i.events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
+            let trackpad = (!zooms.is_empty()).then(|| zooms.iter().product::<f32>());
+            (i.multi_touch(), trackpad, i.pointer.hover_pos())
+        });
+        let now = Instant::now();
+        let modal = self.modal() || self.press.is_some() || self.set_press.is_some();
+        match (touch, trackpad) {
+            (Some(t), _) => {
+                let at = panel::in_panel(ctx, t.center_pos);
+                match self.pinch.as_mut().filter(|p| p.touch) {
+                    Some(p) => {
+                        p.zoom *= t.zoom_delta;
+                        p.at = at;
+                        p.last = now;
+                    }
+                    None if !modal && rect.contains(panel::in_panel(ctx, t.start_pos)) => {
+                        self.pinch = Some(Pinch { zoom: t.zoom_delta, at, last: now, touch: true });
+                    }
+                    None => {}
+                }
+                return;
+            }
+            (None, Some(z)) => {
+                let Some(at) = pointer.map(|p| panel::in_panel(ctx, p)) else { return };
+                match self.pinch.as_mut().filter(|p| !p.touch) {
+                    Some(p) => {
+                        p.zoom *= z;
+                        p.last = now;
+                    }
+                    None if !modal && rect.contains(at) => {
+                        self.pinch = Some(Pinch { zoom: z, at, last: now, touch: false });
+                    }
+                    None => {}
+                }
+                ctx.request_repaint_after(PINCH_QUIET);
+                return;
+            }
+            (None, None) => {}
+        }
+        // the fingers lifted (a trackpad's pinch still for a while): where it ended up
+        let Some(p) = self.pinch else { return };
+        if !p.touch && p.last.elapsed() < PINCH_QUIET {
+            ctx.request_repaint_after(PINCH_QUIET.saturating_sub(p.last.elapsed()));
+            return;
+        }
+        self.pinch = None;
+        if self.showing_libraries {
+            if p.zoom > PINCH_TO_LIBRARY
+                && let Some(&(i, _)) = self.card_rects.iter().find(|(_, r)| r.contains(p.at))
+            {
+                self.open_library(session, libraries, i);
+            }
+        } else if p.zoom <= PINCH_TO_LIBRARIES {
+            self.showing_libraries = true;
+            self.renaming_set = None;
+            self.renaming_brush = None;
+        }
+    }
+
+    /// Brush `key`'s menu opens (a brush held, or clicked with the secondary button).
+    fn open_brush_menu(&mut self, session: &CanvasSession, key: (u32, u32)) {
+        let pinned = self
+            .recent
+            .then(|| session.recent_brushes().iter().find(|r| (r.set, r.index) == key).is_some_and(|r| r.pinned));
+        self.brush_menu_for = Some((key, pinned));
+        self.brush_menu.open();
     }
 
     /// Follows the press on a set: moved first, it is left to the list; held still, the set lifts
@@ -1005,7 +1756,7 @@ impl Library {
     fn follow_set_press(&mut self, ctx: &egui::Context, session: &CanvasSession, shown: usize) -> bool {
         let Some(mut p) = self.set_press else { return false };
         let (at, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
-        let at = at.unwrap_or(p.last);
+        let at = at.map_or(p.last, |at| panel::in_panel(ctx, at));
         if down {
             if p.lifted {
                 ctx.request_repaint();
@@ -1054,7 +1805,7 @@ impl Library {
         look.icon(ui, &icons::RECENT_SET, pos2(rect.left() + 24.0, rect.center().y), 40.0, ink);
         let name = one_line(ui, "Recent", 14.0, Weight::SemiBold, ink, rect.width() - 53.0);
         let left = rect.left() + 4.0 + 40.0 + 1.0;
-        ui.painter().galley(pos2(left, rect.center().y - name.size().y / 2.0), name, ink);
+        crate::look::draw_layout(ui.painter(), pos2(left, rect.center().y - name.size().y / 2.0), name, ink);
         (response, rect)
     }
 
@@ -1116,21 +1867,22 @@ impl Library {
             break_anywhere: false,
             overflow_character: Some('…'),
         };
-        let galley = ui.painter().layout_job(job);
+        let galley = crate::look::layout_job(ui.painter(), job);
         let at = Align2::LEFT_CENTER.anchor_size(pos2(left, rect.center().y), galley.size());
-        ui.painter().galley(at.min, galley, ink);
+        crate::look::draw_layout(ui.painter(), at.min, galley, ink);
         (response, rect)
     }
 
     /// A brush: its sample stroke filling the cell's height (its ends past the cell's sides), under
-    /// its name; slid left, its buttons behind it. `pinned`: in the Recent set, whether it is pinned
-    /// there (marked so). Returns whether it was tapped and which of its buttons was, and where its
-    /// cell is.
+    /// its name (typed over while it is renamed); slid left, its buttons behind it. `pinned`: in the
+    /// Recent set, whether it is pinned there (marked so). Returns whether it was tapped and which
+    /// of its buttons was, and where its cell is. Clicked with the secondary button, its menu opens.
     #[allow(clippy::too_many_arguments)]
     fn brush_row(
         &mut self,
         ui: &mut Ui,
         look: &mut Look,
+        session: &CanvasSession,
         b: &BrushInfo,
         selected: bool,
         pinned: Option<bool>,
@@ -1146,13 +1898,15 @@ impl Library {
         let at = cell.translate(vec2(slide, 0.0));
         let mut chose = None;
         if slide < 0.0 {
-            chose = swipe_buttons(ui, look, cell, key, pinned);
+            // a changed brush that came with the app offers Reset too
+            let resettable = pinned.is_none() && session.brush_resettable(key.0, key.1);
+            chose = swipe_buttons(ui, look, cell, slide, key, pinned, resettable);
         }
         // (only a click: a drag goes through to the list, which scrolls by itself)
         let response = ui.interact(at.intersect(cell), ui.scope_id().with(("brush", key)), Sense::click());
         if response.is_pointer_button_down_on()
             && self.press.is_none()
-            && let Some(origin) = ui.input(|i| i.pointer.interact_pos())
+            && let Some(origin) = ui.input(|i| i.pointer.interact_pos()).map(|p| panel::in_panel(ui.ctx(), p))
         {
             let since = Instant::now();
             self.press = Some(Press {
@@ -1168,8 +1922,8 @@ impl Library {
         }
         self.want_preview(ui, b, cell);
         let painter = ui.painter_at(cell);
-        // the dragged brush is faint where it was
-        let faint = self.press.is_some_and(|p| p.key == key && p.way == Way::Drag);
+        // the dragged brushes are faint where they were
+        let faint = self.press.is_some_and(|p| p.way == Way::Drag) && self.dragged_with.contains(&key);
         let alpha = if faint { 0.3 } else { 1.0 };
         let picked = self.picked.contains(&key);
         if selected {
@@ -1181,13 +1935,22 @@ impl Library {
         faded.multiply_opacity(alpha);
         let shaded = self.preview_in(&faded, key, at, selected);
         let ink = if selected || picked { Color32::WHITE } else { argb(PANEL_TITLE) }.gamma_multiply(alpha);
-        let galley = one_line(ui, &b.name, 14.0, Weight::SemiBold, ink, at.width() - 18.0 - 10.0);
         let name_at = at.min + vec2(18.0, 11.75);
-        if shaded {
-            let pill = Rect::from_min_size(name_at, galley.size()).expand2(vec2(6.0, 2.0));
-            painter.rect_filled(pill, pill.height() / 2.0, argb(NAME_PILL).gamma_multiply(alpha));
+        if self.renaming_brush.as_ref().is_some_and(|(k, _, _)| *k == key) {
+            let field = Rect::from_min_size(name_at, vec2(at.width() - 18.0 - 12.0, 18.0));
+            self.brush_name_field(ui, session, field, ink);
+        } else {
+            let galley = one_line(ui, &b.name, 14.0, Weight::SemiBold, ink, at.width() - 18.0 - 10.0);
+            if shaded {
+                let pill = Rect::from_min_size(name_at, galley.size()).expand2(vec2(6.0, 2.0));
+                painter.rect_filled(pill, pill.height() / 2.0, argb(NAME_PILL).gamma_multiply(alpha));
+            }
+            crate::look::draw_layout(&painter, name_at, galley, ink);
         }
-        painter.galley(name_at, galley, ink);
+        if response.secondary_clicked() {
+            self.swiped = None;
+            self.open_brush_menu(session, key);
+        }
         // a pinned brush's mark, at the cell's top right
         if pinned == Some(true) {
             let mut marked = ui.new_child(UiBuilder::new().max_rect(cell));
@@ -1198,12 +1961,98 @@ impl Library {
         (Some((tapped, chose)), cell)
     }
 
-    /// Asks for a brush's sample stroke when it is in sight and not drawn yet.
+    /// The brush being renamed: its name typed over at `field`, all of it chosen to start with; the
+    /// name it has when the field lets go of the keys is its own.
+    fn brush_name_field(&mut self, ui: &mut Ui, session: &CanvasSession, field: Rect, ink: Color32) {
+        let Some((key, typed, focused)) = self.renaming_brush.as_mut() else { return };
+        let mut output = egui::TextEdit::singleline(typed)
+            .font(Weight::SemiBold.font(14.0))
+            .text_color(ink)
+            .frame(egui::Frame::NONE)
+            .margin(vec2(0.0, 0.0))
+            .desired_width(field.width())
+            .show(&mut ui.new_child(UiBuilder::new().max_rect(field)));
+        if !*focused {
+            // the whole name chosen, to type over
+            output.response.request_focus();
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(typed.chars().count()));
+            output.state.cursor.set_char_range(Some(all));
+            output.state.store(ui.ctx(), output.response.id);
+            *focused = true;
+        } else if output.response.lost_focus() {
+            let (key, name) = (*key, typed.clone());
+            self.renaming_brush = None;
+            if session.rename_brush(key.0, key.1, name) {
+                self.library_changed();
+            }
+        }
+    }
+
+    /// Asks for a brush's sample stroke when it is in sight and not drawn yet (one drawn is seen).
     fn want_preview(&mut self, ui: &Ui, b: &BrushInfo, cell: Rect) {
         let key = (b.set, b.index);
-        if !self.previews.contains_key(&key) && ui.is_rect_visible(cell) {
-            self.wanted.push((key, b.name.clone()));
+        if !ui.is_rect_visible(cell) {
+            return;
         }
+        match self.previews.get_mut(&key) {
+            Some(Some(p)) => p.seen = self.frames,
+            Some(None) => {}
+            None => self.wanted.push((key, b.name.clone())),
+        }
+    }
+
+    /// Lets go of the sample strokes' pictures out of sight last frame past `most` kept, the
+    /// longest unseen first: one scrolled back into sight is asked for again (and comes from the
+    /// strokes the session keeps, drawn already).
+    fn keep_previews_seen(&mut self, most: usize) {
+        let held = self.previews.values().filter(|p| p.is_some()).count();
+        if held <= most {
+            return;
+        }
+        // (called before the frame's count goes up: those seen last frame were seen at it)
+        let last = self.frames;
+        let mut unseen: Vec<(u64, (u32, u32))> = self
+            .previews
+            .iter()
+            .filter_map(|(k, p)| p.as_ref().filter(|p| p.seen < last).map(|p| (p.seen, *k)))
+            .collect();
+        unseen.sort_unstable();
+        for (_, key) in unseen.into_iter().take(held - most) {
+            self.previews.remove(&key);
+        }
+    }
+
+    /// Lets go of every sample stroke's picture, the cards' too (the GPU short of memory): those in
+    /// sight are asked for again, and come from the strokes the session keeps. Between frames only,
+    /// as one may draw them.
+    pub fn let_go_of_previews(&mut self) {
+        self.previews.clear();
+        self.card_previews.clear();
+        self.card_retired.clear();
+    }
+
+    /// How many sample strokes' pictures are held.
+    #[cfg(test)]
+    fn previews_held(&self) -> usize {
+        self.previews.values().filter(|p| p.is_some()).count()
+    }
+
+    /// The sample strokes of `brushes` (their places and names) for a plugin's panel, as drawn so
+    /// far: those not drawn yet are drawn on the library's thread, a frame asked for as they come.
+    pub fn panel_strokes(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        brushes: &[((u32, u32), String)],
+    ) -> crate::actions::Strokes {
+        for (key, name) in brushes {
+            if !self.previews.contains_key(key) && !self.wanted.iter().any(|(k, _)| k == key) {
+                self.wanted.push((*key, name.clone()));
+            }
+        }
+        self.draw_previews(ctx, session);
+        let drawn = |(key, _): &((u32, u32), String)| Some((*key, self.previews.get(key)?.as_ref()?.texture.id()));
+        brushes.iter().filter_map(drawn).collect()
     }
 
     /// Takes the sample strokes drawn so far, and has those wanted drawn on a thread of their own.
@@ -1214,7 +2063,7 @@ impl Library {
                     Ok((key, drawn)) => {
                         let preview = drawn.map(|(image, shaded)| {
                             let texture = ctx.load_texture(format!("brush {key:?}"), image, TextureOptions::LINEAR);
-                            Preview { texture, shaded }
+                            Preview { texture, shaded, seen: self.frames }
                         });
                         self.previews.insert(key, preview);
                     }
@@ -1277,7 +2126,7 @@ impl Library {
             pos2(clear.map_or(field.right() - 8.0, |r| r.left() - 6.0), field.bottom()),
         );
         if self.query.is_empty() {
-            text(&painter, words.left_center(), Align2::LEFT_CENTER, "Search", 17.0, Weight::Regular, hint);
+            text(&painter, words.left_center(), Align2::LEFT_CENTER, tr("Search"), 17.0, Weight::Regular, hint);
         }
         let edit = egui::TextEdit::singleline(&mut self.query)
             .frame(egui::Frame::NONE)
@@ -1323,10 +2172,11 @@ impl Library {
         };
         if found.is_empty() {
             let at = pos2(area.center().x, area.top() + 24.0);
-            text(ui.painter(), at, Align2::CENTER_TOP, "No results", 15.0, Weight::Medium, argb(PANEL_TITLE));
+            text(ui.painter(), at, Align2::CENTER_TOP, tr("No results"), 15.0, Weight::Medium, argb(PANEL_TITLE));
             return None;
         }
         let mut tapped = None;
+        self.result_rects.clear();
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ScrollArea::vertical()
                 .id_salt("library results")
@@ -1343,6 +2193,7 @@ impl Library {
                             );
                             let key = (b.set, b.index);
                             let selected = key == current;
+                            self.result_rects.push((key, tile));
                             self.want_preview(ui, b, tile);
                             let painter = ui.painter_at(tile);
                             painter.rect_filled(tile, 12, if selected { argb(pc::ACCENT) } else { argb(RESULT_FILL) });
@@ -1354,7 +2205,7 @@ impl Library {
                                 let pill = Rect::from_min_size(name_at, galley.size()).expand2(vec2(6.0, 2.0));
                                 painter.rect_filled(pill, pill.height() / 2.0, argb(NAME_PILL));
                             }
-                            painter.galley(name_at, galley, ink);
+                            crate::look::draw_layout(&painter, name_at, galley, ink);
                             if ui.interact(tile, ui.scope_id().with(("result", key)), Sense::click()).clicked() {
                                 tapped = Some(key);
                             }
@@ -1375,8 +2226,7 @@ impl Library {
         let k = (at.width() / pw).max(at.height() / ph);
         let shown = Rect::from_center_size(at.center(), vec2(pw * k, ph * k));
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        let tint = if crate::look::light() && !selected { Color32::BLACK } else { Color32::WHITE };
-        painter.image(p.texture.id(), shown, uv, tint);
+        painter.image(p.texture.id(), shown, uv, self.tint(selected));
         p.shaded
     }
 }
@@ -1424,6 +2274,7 @@ fn icon_grid(ui: &mut Ui, look: &mut Look, rect: Rect, own: usize, scrolled: boo
 enum Swiped {
     Share,
     Duplicate,
+    Reset,
     Delete,
     Find,
     Pin,
@@ -1431,17 +2282,40 @@ enum Swiped {
     Clear,
 }
 
-/// A slid brush's buttons, filling its cell: Share, Duplicate and Delete; in the Recent set
-/// (`pinned` there or not) Find, Pin or Unpin, and Clear. Returns the one tapped.
-fn swipe_buttons(ui: &Ui, look: &mut Look, cell: Rect, key: (u32, u32), pinned: Option<bool>) -> Option<Swiped> {
-    let w = (cell.width() - SWIPE_GAP * 2.0) / 3.0;
+/// A slid brush's buttons, filling its cell: Share, Duplicate, Reset (if `resettable`: a changed
+/// brush that came with the app) and Delete; in the Recent set (`pinned` there or not) Find, Pin or
+/// Unpin, and Clear. Returns the one tapped.
+/// The buttons of a brush slid `slide` points (left negative) off its `cell`, in their places there: only
+/// the part it has slid off shows, the rest under it hidden. (They showed whole under a brush slid at
+/// all, through its clear row: all but the brush in use's, so a slide showed them at once under its
+/// name and stroke rather than the brush going off them.)
+fn swipe_buttons(
+    ui: &Ui,
+    look: &mut Look,
+    cell: Rect,
+    slide: f32,
+    key: (u32, u32),
+    pinned: Option<bool>,
+    resettable: bool,
+) -> Option<Swiped> {
+    let shown = Rect::from_min_max(pos2((cell.right() + slide).max(cell.left()), cell.top()), cell.max);
+    if shown.width() <= 0.0 {
+        return None;
+    }
+    let painter = ui.painter_at(shown);
     let buttons = match pinned {
-        None => [
-            (&icons::SWIPE_SHARE, "Share", SWIPE_FILL, SWIPE_INK, Swiped::Share),
-            (&icons::SWIPE_DUPLICATE, "Duplicate", SWIPE_FILL, SWIPE_INK, Swiped::Duplicate),
-            (&icons::SWIPE_TRASH, "Delete", SWIPE_DELETE, 0xFFFFFFFF, Swiped::Delete),
-        ],
-        Some(pinned) => [
+        None => {
+            let mut list = vec![
+                (&icons::SWIPE_SHARE, "Share", SWIPE_FILL, SWIPE_INK, Swiped::Share),
+                (&icons::SWIPE_DUPLICATE, "Duplicate", SWIPE_FILL, SWIPE_INK, Swiped::Duplicate),
+            ];
+            if resettable {
+                list.push((&icons::SWIPE_RESET, "Reset", SWIPE_FILL, SWIPE_INK, Swiped::Reset));
+            }
+            list.push((&icons::SWIPE_TRASH, "Delete", SWIPE_DELETE, 0xFFFFFFFF, Swiped::Delete));
+            list
+        }
+        Some(pinned) => vec![
             (&icons::SWIPE_FIND, "Find", SWIPE_FILL, SWIPE_INK, Swiped::Find),
             if pinned {
                 (&icons::SWIPE_UNPIN, "Unpin", SWIPE_FILL, SWIPE_INK, Swiped::Unpin)
@@ -1451,24 +2325,21 @@ fn swipe_buttons(ui: &Ui, look: &mut Look, cell: Rect, key: (u32, u32), pinned: 
             (&icons::SWIPE_CLEAR, "Clear", SWIPE_FILL, SWIPE_INK, Swiped::Clear),
         ],
     };
+    let n = buttons.len() as f32;
+    let w = (cell.width() - SWIPE_GAP * (n - 1.0)) / n;
     let mut chose = None;
     for (i, (icon, label, fill, ink, does)) in buttons.into_iter().enumerate() {
         let rect =
             Rect::from_min_size(pos2(cell.left() + (w + SWIPE_GAP) * i as f32, cell.top()), vec2(w, cell.height()));
-        ui.painter().rect_filled(rect, 16, argb(fill));
+        painter.rect_filled(rect, 16, argb(fill));
         // 19 across, the label under it, the two in the middle (5 down)
         let middle = rect.center().y + 2.5;
-        look.icon(ui, icon, pos2(rect.center().x, middle - 9.5 - 1.0), 19.0, argb(ink));
-        text(
-            ui.painter(),
-            pos2(rect.center().x, middle + 1.0),
-            Align2::CENTER_TOP,
-            label,
-            14.0,
-            Weight::Medium,
-            argb(ink),
-        );
-        if ui.interact(rect, ui.scope_id().with(("swipe", key, i)), Sense::click()).clicked() {
+        look.icon_on(ui, &painter, icon, pos2(rect.center().x, middle - 9.5 - 1.0), 19.0, argb(ink));
+        text(&painter, pos2(rect.center().x, middle + 1.0), Align2::CENTER_TOP, label, 14.0, Weight::Medium, argb(ink));
+        let touched = rect.intersect(shown);
+        if touched.is_positive()
+            && ui.interact(touched, ui.scope_id().with(("swipe", key, i)), Sense::click()).clicked()
+        {
             chose = Some(does);
         }
     }
@@ -1480,11 +2351,18 @@ fn format(size: f32, weight: Weight, colour: Color32) -> TextFormat {
 }
 
 /// Text on one line, cut short with an ellipsis past `max_width`.
-fn one_line(ui: &Ui, text: &str, size: f32, weight: Weight, colour: Color32, max_width: f32) -> Arc<egui::Galley> {
+fn one_line(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    colour: Color32,
+    max_width: f32,
+) -> crate::look::TextLayout {
     let mut job = LayoutJob::default();
     job.append(text, 0.0, format(size, weight, colour));
     job.wrap = TextWrapping { max_width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    ui.painter().layout_job(job)
+    crate::look::layout_job(ui.painter(), job)
 }
 
 /// Whether a sample stroke (`PREVIEW` big, premultiplied RGBA) runs under its name: the name's box
@@ -1534,6 +2412,11 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) {
+            self.frame_shapes(events);
+        }
+
+        /// [`Finger::frame`], with what it painted.
+        fn frame_shapes(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
@@ -1544,9 +2427,10 @@ mod tests {
             let Finger { ctx, look, library, session, .. } = self;
             let mut output = ctx.clone().run_ui(raw, |ui| {
                 let button = Rect::from_min_size(pos2(600.0, 10.0), vec2(40.0, 40.0));
-                library.show(ui.ctx(), look, session, ToolKind::Paint, button, &mut Vec::new());
+                library.show(ui.ctx(), look, session, crate::panel::Hang::Button(button), &mut Vec::new());
             });
             output.textures_delta.clear();
+            output.shapes
         }
 
         fn touch(phase: TouchPhase, pos: Pos2) -> Event {
@@ -1589,11 +2473,188 @@ mod tests {
             self.library.brush_rects.first().map_or(0.0, |(_, r)| r.top())
         }
 
-        /// A point on a brush in the middle of the list.
+        /// A point on a brush in the middle of the list as it shows (a long set's further brushes
+        /// lie past the window).
         fn on_a_brush(&self) -> Pos2 {
-            let middle = self.library.brush_rects.len() / 3;
-            self.library.brush_rects.get(middle).map_or(Pos2::ZERO, |(_, r)| r.center())
+            let shown: Vec<Pos2> = self
+                .library
+                .brush_rects
+                .iter()
+                .map(|(_, r)| r.center())
+                .filter(|c| (0.0..700.0).contains(&c.y))
+                .collect();
+            shown.get(shown.len() / 3).copied().unwrap_or(Pos2::ZERO)
         }
+    }
+
+    /// The library shown in a window of a laptop's size with its sample strokes drawn on the GPU
+    /// (one device) and shown through egui-wgpu as the window shows them (another, whose memory is
+    /// the interface's alone), scrolled by a finger.
+    struct Shown {
+        ctx: egui::Context,
+        look: Look,
+        library: Library,
+        session: Arc<CanvasSession>,
+        showing: procraft_gpu::Gpu,
+        renderer: egui_wgpu::Renderer,
+        time: f64,
+    }
+
+    impl Shown {
+        /// The window's height (points), as a laptop's of 1080 pixels at 1.25 pixels a point.
+        const HEIGHT: f32 = 820.0;
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500.0, Self::HEIGHT))),
+                time: Some(self.time),
+                events,
+                ..RawInput::default()
+            };
+            let Shown { ctx, look, library, session, .. } = self;
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                let button = Rect::from_min_size(pos2(600.0, 10.0), vec2(40.0, 40.0));
+                library.show(ui.ctx(), look, session, crate::panel::Hang::Button(button), &mut Vec::new());
+            });
+            let (device, queue) = (&self.showing.device, &self.showing.queue);
+            for (id, deltas) in &output.textures_delta.set {
+                for delta in deltas {
+                    self.renderer.update_texture(device, queue, *id, delta);
+                }
+            }
+            for id in &output.textures_delta.free {
+                self.renderer.free_texture(id);
+            }
+            output.textures_delta.clear();
+        }
+
+        /// Frames until every sample stroke in sight is drawn and shown, and the list is still.
+        fn settle(&mut self) {
+            let mut at = f32::NAN;
+            for _ in 0..20_000 {
+                self.frame(Vec::new());
+                let still = self.library.list_at == at;
+                at = self.library.list_at;
+                if still && self.library.drawing.is_none() && self.library.wanted.is_empty() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// A finger drags the brushes up the list by `by` points, slowly (no fling).
+        fn drag_up(&mut self, by: f32) {
+            let low = Self::HEIGHT - 200.0;
+            let Some(from) = self.library.brush_rects.iter().map(|(_, r)| r.center()).find(|c| c.y > low) else {
+                return;
+            };
+            let touch =
+                |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None };
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![touch(TouchPhase::Start, from), Event::PointerMoved(from), press(from, true)]);
+            let steps = (by / 8.0).ceil() as usize;
+            let mut at = from;
+            for _ in 0..steps {
+                at.y -= 8.0;
+                self.frame(vec![touch(TouchPhase::Move, at), Event::PointerMoved(at)]);
+            }
+            // held still a moment, so it isn't flicked on
+            for _ in 0..10 {
+                self.frame(vec![touch(TouchPhase::Move, at), Event::PointerMoved(at)]);
+            }
+            self.frame(vec![touch(TouchPhase::End, at), press(at, false)]);
+        }
+
+        /// What the interface's device holds, bytes.
+        fn held(&self) -> u64 {
+            self.showing.flush();
+            self.showing.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes)
+        }
+    }
+
+    /// Every set of the library as it ships browsed, scrolled from its top to its end, each brush's
+    /// sample stroke drawn and shown in turn: the pictures held on the GPU stay within those kept
+    /// ([`PREVIEWS_KEPT`]), not every brush's (all 598 of them came to 205 MB, which a laptop's
+    /// integrated GPU runs out of beside a canvas). `PREVIEWS_MEASURED=1` says what was held after
+    /// each set.
+    #[test]
+    fn browsing_every_set_holds_few_sample_strokes_on_the_gpu() {
+        use procraft_gpu::{Gpu, wgpu};
+        let (Ok(drawing), Ok(showing)) = (Gpu::headless(), Gpu::headless()) else {
+            return eprintln!("skipped: no GPU");
+        };
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(drawing.clone());
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let renderer = egui_wgpu::Renderer::new(&showing.device, format, egui_wgpu::RendererOptions::default());
+        let (ctx, look, library) = (egui::Context::default(), Look::default(), Library::default());
+        let mut shown = Shown { ctx, look, library, session, showing, renderer, time: 0.0 };
+        // laid out first, its fonts' pictures made: what the strokes hold is counted from there
+        shown.frame(Vec::new());
+        shown.frame(Vec::new());
+        let before = shown.held();
+        let drawn = |gpu: &Gpu| {
+            gpu.flush();
+            gpu.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes)
+        };
+        let drawing_before = drawn(&drawing);
+        let sets = shown.session.brush_library();
+        let measured = std::env::var_os("PREVIEWS_MEASURED").is_some();
+        let (mut most, mut seen) = (0, std::collections::HashSet::new());
+        for (i, set) in sets.iter().enumerate() {
+            shown.library.shown_set = Some(i);
+            shown.settle();
+            // scrolled down to the set's end, most of a window's height at a time
+            loop {
+                let at = shown.library.list_at;
+                seen.extend(shown.library.previews.iter().filter(|(_, p)| p.is_some()).map(|(k, _)| *k));
+                most = most.max(shown.library.previews_held());
+                shown.drag_up(Shown::HEIGHT - 300.0);
+                shown.settle();
+                if shown.library.list_at <= at + 1.0 {
+                    break;
+                }
+            }
+            seen.extend(shown.library.previews.iter().filter(|(_, p)| p.is_some()).map(|(k, _)| *k));
+            most = most.max(shown.library.previews_held());
+            if measured {
+                let mb = shown.held().saturating_sub(before) as f64 / f64::from(1 << 20);
+                let held = shown.library.previews_held();
+                println!("{:<20} {:3} brushes: {held:3} pictures held, {mb:5.1} MB", set.name, set.brushes.len());
+            }
+        }
+        let brushes: usize = sets.iter().map(|s| s.brushes.len()).sum();
+        let picture = u64::from(PREVIEW.0 * PREVIEW.1 * 4);
+        let bytes = shown.held().saturating_sub(before);
+        let drawing_bytes = drawn(&drawing).saturating_sub(drawing_before);
+        println!("the strokes' own device holds {:.1} MB more", drawing_bytes as f64 / f64::from(1 << 20));
+        println!(
+            "{} of {brushes} brushes' strokes shown in {} sets: at most {most} pictures held, {:.1} MB on the GPU after \
+             (every one's would be {:.1} MB)",
+            seen.len(),
+            sets.len(),
+            bytes as f64 / f64::from(1 << 20),
+            (seen.len() as u64 * picture) as f64 / f64::from(1 << 20)
+        );
+        // every brush's stroke shown on the way (the window shows each in turn)
+        assert!(seen.len() * 10 >= brushes * 9, "{} of {brushes} brushes' strokes shown", seen.len());
+        // those kept and those in sight at once, which is fewer
+        assert!(most <= PREVIEWS_KEPT + 16, "{most} pictures held");
+        // the pictures kept, half more for the device's alignment, and 16 MB for the meshes' buffers
+        // (34 MB on the PC it was written on; every brush's came to 205); where the device can't
+        // say, nothing to compare
+        let bound = PREVIEWS_KEPT as u64 * picture * 3 / 2 + (16 << 20);
+        assert!(bytes <= bound, "{bytes} bytes held on the GPU, past {bound}");
+        // and the strokes' own device, which draws them all on the one canvas kept for them, holds
+        // as much whatever the number drawn (102 MB there)
+        assert!(drawing_bytes <= 160 << 20, "{drawing_bytes} bytes held drawing the strokes");
+        assert_eq!(drawing.errors() + shown.showing.errors(), 0);
     }
 
     #[test]
@@ -1623,6 +2684,68 @@ mod tests {
             f.frame(Vec::new());
         }
         assert!(f.top() < lifted - 10.0, "stopped dead: {} to {}", lifted, f.top());
+    }
+
+    #[test]
+    fn the_sample_strokes_show_in_the_colour_a_plugin_gives_by_the_colour_painted_with() {
+        const ID: &str = "io.github.artcraftandroid.interface-look";
+        let dir = std::env::temp_dir().join(format!("procraft-library-tints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        // the app woken as the desktop's is, each wake drawing a frame
+        let (wake, woken) = std::sync::mpsc::channel();
+        plugins.use_platform(Arc::new(Woken(wake)));
+        let mut f = Finger::new();
+        f.session.use_plugins(Arc::clone(&plugins));
+        f.session.set_color(1.0, 0.0, 0.0);
+        f.frame(Vec::new());
+        let red = Color32::from_rgb(255, 0, 0);
+        // as the interface draws them with the plugin off (it comes so)
+        assert_ne!(f.library.tint(false), red);
+        assert_eq!(f.library.tint(true), Color32::WHITE);
+        // on: each brush's in the colour painted with, the one in use's white on the accent; with
+        // the compiler, as the interface it waits for its code to compile aside, then the app is
+        // woken and the frame drawn for it shows them so (at once on the interpreter)
+        assert!(plugins.set_on(ID.to_owned(), true));
+        assert!(plugins.set_switch(format!("{ID}.coloured_previews"), true));
+        let (asked, due) = (std::time::Instant::now(), std::time::Instant::now() + std::time::Duration::from_secs(60));
+        f.frame(Vec::new());
+        while f.library.tint(false) != red
+            && woken.recv_timeout(due.saturating_duration_since(std::time::Instant::now())).is_ok()
+        {
+            f.frame(Vec::new());
+        }
+        println!(
+            "the strokes in the plugin's colour {:.0} ms after it was turned on",
+            asked.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!((f.library.tint(false), f.library.tint(true)), (red, Color32::WHITE));
+        // the colour changed, the next frame shows it, the strokes themselves not drawn again
+        f.session.set_color(0.0, 0.0, 1.0);
+        f.frame(Vec::new());
+        assert_eq!(f.library.tint(false), Color32::from_rgb(0, 0, 255));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A test's app as plugins wake it: each wake sent on.
+    struct Woken(std::sync::mpsc::Sender<()>);
+
+    impl procraft_core::PluginPlatform for Woken {
+        fn wake(&self) {
+            let _ = self.0.send(());
+        }
+
+        fn fetch(&self, _request: procraft_core::PluginRequest) -> procraft_core::PluginResponse {
+            procraft_core::PluginResponse { status: 0, headers: Vec::new(), body: Vec::new(), error: None }
+        }
+
+        fn pick_file(&self, _plugin: String, _request: u64, _accept: Vec<String>) -> bool {
+            false
+        }
+
+        fn pick_folder(&self, _plugin: String, _request: u64) -> bool {
+            false
+        }
     }
 
     #[test]
@@ -1681,6 +2804,733 @@ mod tests {
         f.up(at);
         assert!(f.top() < start - 50.0, "the list stayed: {} to {}", start, f.top());
         assert!(f.library.swiped.is_none(), "a brush opened on a scroll");
+    }
+
+    #[test]
+    fn a_brush_held_then_moved_onto_another_takes_its_place_and_a_still_hold_shows_the_menu() {
+        let mut f = Finger::new();
+        let from = f.on_a_brush();
+        let (key, cell) = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).copied().unwrap();
+        let name = |f: &Finger, (set, index): (u32, u32)| {
+            f.session.brush_library()[set as usize].brushes[index as usize].name.clone()
+        };
+        let held = name(&f, key);
+        // the brush two places further down, as it shows: on its lower half, just below it (in its
+        // place once the held one has left its own)
+        let (target, onto) = f
+            .library
+            .brush_rects
+            .iter()
+            .find(|(k, r)| k.0 == key.0 && k.1 == key.1 + 2 && r.top() > cell.bottom())
+            .map(|(k, r)| (*k, r.center() + vec2(0.0, r.height() / 4.0)))
+            .unwrap();
+        // held still: the menu, and nothing moved
+        f.down(from);
+        std::thread::sleep(HOLD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        assert!(f.library.brush_menu.is_open());
+        // moved on and down onto the other brush, let go there: the menu went, the brush took that place
+        let steps = 6;
+        for i in 1..=steps {
+            f.to(from + (onto - from) * (i as f32 / steps as f32));
+        }
+        assert!(!f.library.brush_menu.is_open());
+        f.up(onto);
+        f.frame(Vec::new());
+        assert_eq!(name(&f, target), held);
+        assert_ne!(name(&f, key), held);
+        assert!(!f.library.brush_menu.is_open());
+    }
+
+    /// A brush dragged past the bottom of a long set's list scrolls the list down under it, slowly
+    /// at first and faster the longer it is held there (#422), and let go there it lands among the
+    /// brushes scrolled to; dragged back inside the list, it stops.
+    #[test]
+    fn a_brush_dragged_past_the_bottom_of_the_list_scrolls_it_faster_the_longer_it_is_held() {
+        let mut f = Finger::new();
+        let from = f.on_a_brush();
+        let (key, _) = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).copied().unwrap();
+        let list = f.library.brush_list.map(|(_, _, r)| r).unwrap();
+        let count = f.session.brush_library()[key.0 as usize].brushes.len();
+        assert!(count > 12, "a long set: {count}");
+        let held_name = f.session.brush_library()[key.0 as usize].brushes[key.1 as usize].name.clone();
+        f.down(from);
+        std::thread::sleep(HOLD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        // dragged down until the brush reaches past the list's bottom
+        let below = pos2(from.x, list.bottom() - 10.0);
+        for i in 1..=6 {
+            f.to(from + (below - from) * (i as f32 / 6.0));
+        }
+        assert!(f.library.press.is_some_and(|p| p.way == Way::Drag), "not dragged");
+        // (the list, drawn before the press follows the pointer, sees it there the frame after)
+        f.to(below);
+        assert!(f.library.edge_scroll.is_some_and(|(way, ..)| way == 1), "{:?}", f.library.edge_scroll);
+        let start = f.top();
+        // held there: a 60th, then a second
+        f.to(below);
+        let first = start - f.top();
+        for _ in 0..59 {
+            f.to(below);
+        }
+        let second = start - f.top();
+        assert!(first > 0.5 && first < 5.0, "the first 60th: {first}");
+        assert!(second > 300.0, "a second: {second}");
+        // the last 60th of that second went faster than the first
+        let before = f.top();
+        f.to(below);
+        let last = before - f.top();
+        assert!(last > 4.0 * first || f.library.list_at > 0.0 && last == 0.0, "{first} then {last}");
+        // back inside the list: it stays
+        let inside = pos2(from.x, list.center().y);
+        f.to(inside);
+        let held = f.top();
+        for _ in 0..30 {
+            f.to(inside);
+        }
+        assert!((f.top() - held).abs() < 0.01, "moved on from {held} to {}", f.top());
+        f.up(inside);
+        f.frame(Vec::new());
+        // let go there: further down the set than the list showed before it scrolled
+        let library = f.session.brush_library();
+        let brushes = &library[key.0 as usize].brushes;
+        assert_eq!(brushes.len(), count);
+        let landed = brushes.iter().position(|b| b.name == held_name).unwrap();
+        assert!(landed > key.1 as usize + 3, "landed at {landed} from {}", key.1);
+        eprintln!(
+            "edge scroll in the library: {first:.1} points the first 60th, {second:.0} in a second, {last:.1} its last 60th"
+        );
+    }
+
+    /// A brush held well past its menu showing (a second more, where only the first 0.37 s after it
+    /// used to lift it) and moved on is still lifted and dragged, as on the original (holds of about
+    /// 1.2 s lifted their brushes); let go on another set's row it is copied to that set's top, a
+    /// green plus on it over the row, its own set keeping it and the brush in use staying the one it
+    /// was; and the sample strokes drawn stay with their brushes, none of the rows going blank to
+    /// be drawn again (a copy shows its original's at once).
+    #[test]
+    fn a_brush_held_long_then_moved_onto_another_set_is_dragged_and_copied_to_its_top() {
+        let mut f = Finger::new();
+        let names = |f: &Finger, set: usize| -> Vec<String> {
+            f.session.brush_library()[set].brushes.iter().map(|b| b.name.clone()).collect()
+        };
+        let chosen = f.session.current_brush();
+        let from = f.on_a_brush();
+        let key = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).map(|(k, _)| *k).unwrap();
+        let shown = key.0 as usize;
+        let theirs = names(&f, shown);
+        // another set, on the screen
+        let (to, over) = f
+            .library
+            .set_rects
+            .iter()
+            .find(|(s, r)| *s != shown && (0.0..700.0).contains(&r.center().y))
+            .map(|(s, r)| (*s, r.center()))
+            .unwrap();
+        let others = names(&f, to);
+        // the shown set's brushes in sight with their sample strokes drawn, each a picture of its own
+        let in_sight: Vec<(u32, u32)> = f
+            .library
+            .brush_rects
+            .iter()
+            .filter(|(_, r)| (0.0..700.0).contains(&r.center().y))
+            .map(|(k, _)| *k)
+            .collect();
+        assert!(in_sight.contains(&key) && in_sight.len() < PREVIEWS_KEPT);
+        // (strokes asked for as it opened come back drawn as none here, with no GPU: not over these)
+        f.library.drawing = None;
+        f.library.wanted.clear();
+        let seen = f.library.frames;
+        let pictures: Vec<((u32, u32), egui::TextureId)> = in_sight
+            .iter()
+            .map(|&k| {
+                let image = egui::ColorImage::from_rgba_premultiplied([1, 1], &[255, 255, 255, 255]);
+                let texture = f.ctx.load_texture(format!("test {k:?}"), image, TextureOptions::LINEAR);
+                let id = texture.id();
+                f.library.previews.insert(k, Some(Preview { texture, shaded: false, seen }));
+                (k, id)
+            })
+            .collect();
+        f.down(from);
+        std::thread::sleep(brush_hold() + Duration::from_millis(50));
+        f.frame(Vec::new());
+        assert!(f.library.brush_menu.is_open());
+        // held on, the menu up, a second more
+        std::thread::sleep(Duration::from_secs(1));
+        f.frame(Vec::new());
+        assert!(f.library.press.is_some_and(|p| p.way == Way::Held));
+        for i in 1..=6 {
+            f.to(from + (over - from) * (i as f32 / 6.0));
+        }
+        let press = f.library.press.unwrap();
+        assert!(press.way == Way::Drag, "not lifted");
+        assert!(!f.library.brush_menu.is_open(), "the menu stayed");
+        // over another set's row, before it would open: the green plus says it would be copied
+        assert!(f.library.drop_copies(press));
+        assert_eq!(f.library.shown_set.unwrap_or(shown), shown);
+        f.up(over);
+        f.frame(Vec::new());
+        let now = names(&f, to);
+        assert_eq!(now.len(), others.len() + 1);
+        assert_eq!(now[0], theirs[key.1 as usize]);
+        assert_eq!(now[1..], others[..]);
+        assert_eq!(names(&f, shown), theirs);
+        let c = f.session.current_brush();
+        assert_eq!((c.set, c.index, c.name), (chosen.set, chosen.index, chosen.name));
+        // each picture still its brush's, and the copy's its original's: none to be drawn again
+        let held =
+            |f: &Finger, k: (u32, u32)| f.library.previews.get(&k).and_then(|p| p.as_ref()).map(|p| p.texture.id());
+        for (k, id) in &pictures {
+            assert_eq!(held(&f, *k), Some(*id), "{k:?}");
+        }
+        let original = pictures.iter().find(|(k, _)| *k == key).map(|(_, id)| *id);
+        assert_eq!(held(&f, (to as u32, 0)), original);
+    }
+
+    /// What a dragged brush is over: a set's row; in the shown set's list, the brush nearest up or
+    /// down and which half of it (a gap or the room below the last going to the nearest); an empty
+    /// list itself; nothing elsewhere or over the Recent set's list.
+    #[test]
+    fn a_dragged_brush_is_over_a_set_or_the_nearest_brush_s_upper_or_lower_half() {
+        let sets = [
+            (0, Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 50.0))),
+            (3, Rect::from_min_size(pos2(0.0, 62.0), vec2(150.0, 50.0))),
+        ];
+        let area = Rect::from_min_max(pos2(170.0, 0.0), pos2(600.0, 500.0));
+        // set 2's brushes 0 to 2, 80 tall and 8 apart
+        let rows: Vec<((u32, u32), Rect)> = (0..3)
+            .map(|i| ((2, i), Rect::from_min_size(pos2(180.0, 10.0 + 88.0 * i as f32), vec2(400.0, 80.0))))
+            .collect();
+        let list = Some((2, 3, area));
+        let over = |x: f32, y: f32| drop_over(pos2(x, y), &sets, list, &rows);
+        let brush = |index, lower| Some(BrushDropOver::OnBrush { set: 2, index, lower });
+        assert_eq!(over(60.0, 80.0), Some(BrushDropOver::OnSet { set: 3 }));
+        assert_eq!(over(60.0, 56.0), None);
+        // brush 1 (98 to 178): its upper half, its lower half
+        assert_eq!(over(300.0, 120.0), brush(1, false));
+        assert_eq!(over(300.0, 160.0), brush(1, true));
+        // in the gap under brush 0, nearer it; above the first; far below the last
+        assert_eq!(over(300.0, 92.0), brush(0, true));
+        assert_eq!(over(300.0, 4.0), brush(0, false));
+        assert_eq!(over(300.0, 450.0), brush(2, true));
+        // an empty set's list: the list itself
+        assert_eq!(
+            drop_over(pos2(300.0, 200.0), &sets, Some((5, 0, area)), &[]),
+            Some(BrushDropOver::InList { set: 5, count: 0 })
+        );
+        // off the list, or the Recent set's list (none): nothing
+        assert_eq!(over(650.0, 120.0), None);
+        assert_eq!(drop_over(pos2(300.0, 120.0), &sets, None, &rows), None);
+    }
+
+    /// A brush let go on another of its set's goes just above it from its upper half and just below
+    /// it from its lower half, the rest of the set as it was.
+    #[test]
+    fn a_brush_let_go_on_another_s_upper_half_goes_above_it_and_on_its_lower_half_below() {
+        let names = |f: &Finger, set: u32| -> Vec<String> {
+            f.session.brush_library()[set as usize].brushes.iter().map(|b| b.name.clone()).collect()
+        };
+        for lower in [false, true] {
+            let mut f = Finger::new();
+            let from = f.on_a_brush();
+            let key = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).map(|(k, _)| *k).unwrap();
+            let before = names(&f, key.0);
+            // the brush just above it: on its upper half the held one goes before it; on its lower
+            // half it stays where it is
+            let (target, onto) = f
+                .library
+                .brush_rects
+                .iter()
+                .find(|(k, _)| k.0 == key.0 && k.1 + 1 == key.1)
+                .map(|(k, r)| (*k, r.center() + vec2(0.0, if lower { 1.0 } else { -1.0 } * r.height() / 4.0)))
+                .unwrap();
+            f.down(from);
+            std::thread::sleep(HOLD + Duration::from_millis(50));
+            f.frame(Vec::new());
+            for i in 1..=6 {
+                f.to(from + (onto - from) * (i as f32 / 6.0));
+            }
+            // along its own set: no green plus
+            assert!(!f.library.drop_copies(f.library.press.unwrap()));
+            f.up(onto);
+            f.frame(Vec::new());
+            let mut after = before.clone();
+            if !lower {
+                after.swap(target.1 as usize, key.1 as usize);
+            }
+            assert_eq!(names(&f, key.0), after, "lower half {lower}");
+        }
+    }
+
+    /// A brush held over a new, empty set opens it, and let go in its list it is copied in.
+    #[test]
+    fn a_brush_held_over_an_empty_set_until_it_opens_is_copied_in_let_go_in_its_list() {
+        let mut f = Finger::new();
+        assert_eq!(f.session.new_brush_set(), 0);
+        f.library.library_changed();
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        let names = |f: &Finger, set: usize| -> Vec<String> {
+            f.session.brush_library()[set].brushes.iter().map(|b| b.name.clone()).collect()
+        };
+        let from = f.on_a_brush();
+        let key = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).map(|(k, _)| *k).unwrap();
+        assert_ne!(key.0, 0);
+        let theirs = names(&f, key.0 as usize);
+        let over = f.library.set_rects.iter().find(|(s, _)| *s == 0).map(|(_, r)| r.center()).unwrap();
+        f.down(from);
+        std::thread::sleep(HOLD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        for i in 1..=6 {
+            f.to(from + (over - from) * (i as f32 / 6.0));
+        }
+        std::thread::sleep(SPRING_LOAD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert_eq!(f.library.shown_set, Some(0));
+        assert!(f.library.brush_rects.is_empty());
+        // into its list, away from the sets
+        let (_, _, area) = f.library.brush_list.unwrap();
+        let inside = area.center();
+        for i in 1..=4 {
+            f.to(over + (inside - over) * (i as f32 / 4.0));
+        }
+        assert!(f.library.drop_copies(f.library.press.unwrap()));
+        f.up(inside);
+        f.frame(Vec::new());
+        assert_eq!(names(&f, 0), [theirs[key.1 as usize].clone()]);
+        assert_eq!(names(&f, key.0 as usize), theirs);
+    }
+
+    /// Brushes picked go with the one held and dragged; held over a set that isn't shown, the set
+    /// opens, and let go on one of its brushes they take its place there, in their order.
+    #[test]
+    fn picked_brushes_dragged_over_a_set_open_it_and_land_among_its_brushes() {
+        let mut f = Finger::new();
+        let names = |f: &Finger, set: usize| -> Vec<String> {
+            f.session.brush_library()[set].brushes.iter().map(|b| b.name.clone()).collect()
+        };
+        let from = f.on_a_brush();
+        let key = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).map(|(k, _)| *k).unwrap();
+        let other =
+            f.library.brush_rects.iter().find(|(k, _)| k.0 == key.0 && k.1 == key.1 + 1).map(|(k, _)| *k).unwrap();
+        let before = names(&f, key.0 as usize);
+        f.library.picked = vec![other, key];
+        // a set other than this one, closed
+        let (to, over) = f
+            .library
+            .set_rects
+            .iter()
+            .find(|(s, r)| *s != key.0 as usize && (0.0..700.0).contains(&r.center().y))
+            .map(|(s, r)| (*s, r.center()))
+            .unwrap();
+        let theirs = names(&f, to);
+        f.down(from);
+        std::thread::sleep(HOLD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        for i in 1..=6 {
+            f.to(from + (over - from) * (i as f32 / 6.0));
+        }
+        assert_eq!(f.library.dragged_with, vec![key, other]);
+        // over another set they would be copied there, as the green plus on them says
+        let press = f.library.press.unwrap();
+        assert!(f.library.drop_copies(press));
+        // held there a moment: it opens, its brushes shown
+        std::thread::sleep(SPRING_LOAD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert_eq!(f.library.shown_set, Some(to));
+        assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 as usize == to));
+        // let go on its second brush: both take its place
+        let onto = f.library.brush_rects.iter().find(|(k, _)| k.1 == 1).map(|(_, r)| r.center()).unwrap();
+        for i in 1..=4 {
+            f.to(over + (onto - over) * (i as f32 / 4.0));
+        }
+        f.up(onto);
+        f.frame(Vec::new());
+        let now = names(&f, to);
+        assert_eq!(now.len(), theirs.len() + 2);
+        assert_eq!(now[1..3], [before[key.1 as usize].clone(), before[other.1 as usize].clone()]);
+        // copied there: their own set keeps them
+        assert_eq!(names(&f, key.0 as usize), before);
+    }
+
+    #[test]
+    fn a_brush_held_shows_its_menu_moved_on_is_dragged_and_renamed_keeps_its_name() {
+        let mut f = Finger::new();
+        let from = f.on_a_brush();
+        let key = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).map(|(k, _)| *k).unwrap();
+        let chosen = f.session.current_brush();
+        let held = |f: &mut Finger| {
+            f.down(from);
+            std::thread::sleep(HOLD + Duration::from_millis(50));
+            f.frame(Vec::new());
+        };
+        // held still: its menu, for it
+        held(&mut f);
+        assert!(f.library.brush_menu.is_open());
+        assert_eq!(f.library.brush_menu_for.map(|(k, _)| k), Some(key));
+        // let go there, the menu stays, and nothing is chosen or moved
+        f.up(from);
+        f.frame(Vec::new());
+        assert!(f.library.brush_menu.is_open());
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (chosen.set, chosen.index));
+        // (closed as a press elsewhere would, a frame shown without it)
+        f.library.brush_menu.close();
+        f.frame(Vec::new());
+        // held and moved on: the menu goes and the brush is dragged (back to its place: it stays)
+        held(&mut f);
+        assert!(f.library.brush_menu.is_open());
+        f.to(from + vec2(0.0, 20.0));
+        assert!(!f.library.brush_menu.is_open());
+        assert!(f.library.press.is_some_and(|p| p.way == Way::Drag));
+        f.to(from);
+        f.up(from);
+        // the secondary button opens it too
+        let click = |pressed| Event::PointerButton {
+            pos: from,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        f.frame(vec![Event::PointerMoved(from), click(true)]);
+        f.frame(vec![click(false)]);
+        assert!(f.library.brush_menu.is_open());
+        f.library.brush_menu.close();
+        f.frame(Vec::new());
+        // Rename: the name typed over, kept when the field lets go
+        f.library.renaming_brush = Some((key, "old".into(), false));
+        f.frame(Vec::new());
+        f.frame(vec![Event::Text("My brush".into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        f.frame(vec![enter]);
+        f.frame(Vec::new());
+        assert!(f.library.renaming_brush.is_none());
+        let name = f.session.brush_library()[key.0 as usize].brushes[key.1 as usize].name.clone();
+        assert_eq!(name, "My brush");
+    }
+
+    /// Two fingers on a touch screen pinched about `at`, from `from` apart to `to` apart over ten
+    /// frames, then lifted.
+    fn pinch(f: &mut Finger, at: Pos2, from: f32, to: f32) {
+        let touch =
+            |id, phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None };
+        // (the first finger moving the pointer, as the window's touches do)
+        let pair = |spread: f32, phase| {
+            let first = at - vec2(spread / 2.0, 0.0);
+            vec![Event::PointerMoved(first), touch(1, phase, first), touch(2, phase, at + vec2(spread / 2.0, 0.0))]
+        };
+        f.frame(pair(from, TouchPhase::Start));
+        for k in 1..=10 {
+            f.frame(pair(from + (to - from) * k as f32 / 10.0, TouchPhase::Move));
+        }
+        f.frame(pair(to, TouchPhase::End));
+        f.frame(Vec::new());
+    }
+
+    #[test]
+    fn two_fingers_pinched_in_show_every_library_and_out_on_a_card_open_it() {
+        let mut f = Finger::new();
+        let at = f.on_a_brush();
+        // a little: nothing
+        pinch(&mut f, at, 200.0, 150.0);
+        assert!(!f.library.showing_libraries);
+        // to less than two thirds: every library's card
+        pinch(&mut f, at, 200.0, 120.0);
+        assert!(f.library.showing_libraries);
+        f.frame(Vec::new());
+        let card = f.library.card_rects.first().map(|(_, r)| r.center()).expect("a card");
+        // out a little on a card: nothing; past twice as far apart, it opens
+        pinch(&mut f, card, 60.0, 100.0);
+        assert!(f.library.showing_libraries);
+        pinch(&mut f, card, 60.0, 130.0);
+        assert!(!f.library.showing_libraries);
+    }
+
+    /// In one set with its brush, another set tapped: the brush last chosen there becomes the one
+    /// in use, and it alone shows highlighted. A tap on another of its brushes makes that the
+    /// brush (no studio); a tap on the brush in use opens the studio.
+    #[test]
+    fn a_set_tapped_brings_back_its_brush_and_a_tap_on_another_there_takes_it() {
+        let mut f = Finger::new();
+        let current = |f: &Finger| (f.session.current_brush().set, f.session.current_brush().index);
+        let set_row = |f: &Finger, set: usize| {
+            f.library.set_rects.iter().find(|(s, _)| *s == set).map(|(_, r)| r.center()).expect("the set's row")
+        };
+        let brush_cell = |f: &Finger, key: (u32, u32)| {
+            f.library.brush_rects.iter().find(|(k, _)| *k == key).map(|(_, r)| r.center()).expect("the brush's cell")
+        };
+        let tap = |f: &mut Finger, at: Pos2| {
+            f.down(at);
+            f.up(at);
+            f.frame(Vec::new());
+        };
+        // a brush chosen in set 1, then in set 0, which shows
+        assert!(f.session.select_brush(1, 2));
+        assert!(f.session.select_brush(0, 3));
+        f.library.tool_changed();
+        f.frame(Vec::new());
+        assert_eq!(f.library.highlighted, Some((0, 3)));
+        // set 1 tapped: its brush is the one in use, and the one highlighted
+        let row = set_row(&f, 1);
+        tap(&mut f, row);
+        assert_eq!(current(&f), (1, 2));
+        assert_eq!(f.library.highlighted, Some((1, 2)));
+        assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 == 1));
+        // another brush there tapped: it is the brush, and the studio stays shut
+        let other = brush_cell(&f, (1, 0));
+        tap(&mut f, other);
+        assert_eq!(current(&f), (1, 0));
+        assert_eq!(f.library.highlighted, Some((1, 0)));
+        assert!(f.library.studio.is_none());
+        // the brush in use tapped: the studio
+        tap(&mut f, other);
+        assert!(f.library.studio.is_some());
+        f.library.studio = None;
+        // back in set 0, its own again
+        let row = set_row(&f, 0);
+        tap(&mut f, row);
+        assert_eq!(current(&f), (0, 3));
+        assert_eq!(f.library.highlighted, Some((0, 3)));
+    }
+
+    /// A set on screen other than set `but`, with brushes, that nothing was chosen in: its choice
+    /// is its first brush.
+    fn never_chosen(f: &Finger, but: u32) -> usize {
+        f.library
+            .set_rects
+            .iter()
+            .filter(|(_, r)| (0.0..650.0).contains(&r.center().y))
+            .map(|(s, _)| *s)
+            .find(|&s| {
+                s as u32 != but
+                    && f.session.brush_library()[s].brushes.len() > 1
+                    && f.session.brush_set_choice(s as u32).map(|b| b.index) == Some(0)
+            })
+            .expect("a set never chosen in")
+    }
+
+    /// A set never chosen in, opened, takes its first brush as the one in use, lit (the original
+    /// keeps one brush per set, the first until one is chosen); a tap on another of its brushes
+    /// makes that the brush.
+    #[test]
+    fn a_set_never_chosen_in_opened_takes_its_first_brush_and_a_tap_takes_another() {
+        let mut f = Finger::new();
+        let start = f.session.current_brush();
+        let set = never_chosen(&f, start.set);
+        let row = f.library.set_rects.iter().find(|(s, _)| *s == set).map(|(_, r)| r.center()).unwrap();
+        f.down(row);
+        f.up(row);
+        f.frame(Vec::new());
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (set as u32, 0));
+        assert_eq!(f.library.highlighted, Some((set as u32, 0)));
+        let cell = f.library.brush_rects.iter().find(|(k, _)| k.1 == 1).map(|(_, r)| r.center()).unwrap();
+        f.down(cell);
+        f.up(cell);
+        f.frame(Vec::new());
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (set as u32, 1));
+        assert!(f.library.studio.is_none());
+    }
+
+    /// The library opens on the current brush's set: a set with no brushes, looked at last time
+    /// (the brush staying in another), isn't the one it opens on again.
+    #[test]
+    fn the_library_opens_on_the_current_brush_s_set() {
+        let mut f = Finger::new();
+        let empty = f.session.new_brush_set() as usize;
+        f.library.library_changed();
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        let start = f.session.current_brush();
+        assert_ne!(start.set as usize, empty);
+        let row = f.library.set_rects.iter().find(|(s, _)| *s == empty).map(|(_, r)| r.center()).unwrap();
+        f.down(row);
+        f.up(row);
+        f.frame(Vec::new());
+        assert_eq!(f.library.shown_set, Some(empty));
+        assert!(f.library.brush_rects.is_empty());
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (start.set, start.index));
+        // shut, and opened again
+        f.library.opens(&f.session);
+        f.frame(Vec::new());
+        assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 == start.set));
+        assert_eq!(f.library.highlighted, Some((start.set, start.index)));
+    }
+
+    /// The library opens with the brush in use in sight, as little scrolled as it takes (one in
+    /// sight already leaves its list where it is); closed and opened again on the same set, its
+    /// lists stand as they did when it closed.
+    #[test]
+    fn the_library_opens_with_the_brush_in_use_in_sight() {
+        let mut f = Finger::new();
+        let settle = |f: &mut Finger| {
+            for _ in 0..40 {
+                f.frame(Vec::new());
+            }
+        };
+        // a brush in sight already: nothing scrolls
+        let first = f.session.brush_library()[0].brushes[0].clone();
+        assert!(f.session.select_brush(first.set, first.index));
+        f.library.opens(&f.session);
+        settle(&mut f);
+        assert_eq!(f.library.list_at, 0.0);
+        // the longest set's last brush: brought into sight
+        let library = f.session.brush_library();
+        let longest = library.iter().max_by_key(|s| s.brushes.len()).unwrap();
+        let last = longest.brushes.last().unwrap().clone();
+        assert!(longest.brushes.len() > 12, "{} brushes", longest.brushes.len());
+        assert!(f.session.select_brush(last.set, last.index));
+        f.library.opens(&f.session);
+        settle(&mut f);
+        let (_, _, area) = f.library.brush_list.unwrap();
+        let lit = f.library.brush_rects.iter().find(|(k, _)| *k == (last.set, last.index)).map(|(_, r)| *r).unwrap();
+        assert!(area.expand(0.5).contains_rect(lit), "{lit:?} not in {area:?}");
+        let scrolled = f.library.list_at;
+        assert!(scrolled > 0.0);
+        // closed (a frame without it), and opened again on the same set: as it stood
+        f.library.after_frame(&f.session);
+        f.library.after_frame(&f.session);
+        let kept = f.session.library_opens(i32::try_from(last.set).unwrap()).map(|s| s.brushes_offset);
+        assert_eq!(kept, Some(scrolled));
+        f.library.opens(&f.session);
+        f.frame(Vec::new());
+        assert_eq!(f.library.list_at, scrolled);
+    }
+
+    /// A brush dragged and held over another set opens it as a tap on it would (the original's
+    /// set rows take a resting drag as their tap): the brush last chosen there becomes the one in
+    /// use, lit; let go away from the library, nothing lands and that stays the brush.
+    #[test]
+    fn a_set_a_dragged_brush_opens_brings_back_its_brush_as_a_tap_does() {
+        let mut f = Finger::new();
+        let start = f.session.current_brush();
+        let from = f.on_a_brush();
+        let key = f.library.brush_rects.iter().find(|(_, r)| r.contains(from)).map(|(k, _)| *k).unwrap();
+        // a set other than this one, on screen, its brush 2 chosen there before
+        let (to, over) = f
+            .library
+            .set_rects
+            .iter()
+            .find(|(s, r)| *s != key.0 as usize && (0.0..650.0).contains(&r.center().y))
+            .map(|(s, r)| (*s, r.center()))
+            .unwrap();
+        assert!(f.session.select_brush(to as u32, 2));
+        assert!(f.session.select_brush(start.set, start.index));
+        f.library.tool_changed();
+        f.frame(Vec::new());
+        let sizes: Vec<usize> = f.session.brush_library().iter().map(|s| s.brushes.len()).collect();
+        f.down(from);
+        std::thread::sleep(HOLD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        for i in 1..=6 {
+            f.to(from + (over - from) * (i as f32 / 6.0));
+        }
+        // not yet open: the brush as it was
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (start.set, start.index));
+        std::thread::sleep(SPRING_LOAD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert_eq!(f.library.shown_set, Some(to));
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (to as u32, 2));
+        assert_eq!(f.library.highlighted, Some((to as u32, 2)));
+        // carried off the library and let go: nothing lands anywhere
+        let away = pos2(40.0, 650.0);
+        for i in 1..=4 {
+            f.to(over + (away - over) * (i as f32 / 4.0));
+        }
+        f.up(away);
+        f.frame(Vec::new());
+        assert_eq!(f.session.brush_library().iter().map(|s| s.brushes.len()).collect::<Vec<_>>(), sizes);
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (to as u32, 2));
+    }
+
+    /// A brush picked from the search ends it and shows in its own set, chosen there and lit (as
+    /// the original), wherever the library stood.
+    #[test]
+    fn a_brush_picked_from_the_search_shows_in_its_own_set() {
+        let mut f = Finger::new();
+        let start = f.session.current_brush();
+        let library = f.session.brush_library();
+        let named = |name: &str| library.iter().flat_map(|s| &s.brushes).filter(|o| o.name == name).count();
+        // a brush of another set, not its first, with a name no other brush holds
+        let picked = library
+            .iter()
+            .flat_map(|s| &s.brushes)
+            .find(|b| b.set != start.set && b.index > 0 && named(&b.name) == 1)
+            .cloned()
+            .expect("a brush of its own name");
+        f.library.query = picked.name.clone();
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        // the results in place of the lists: the one found, first
+        assert!(f.library.brush_rects.is_empty());
+        let (key, at) = f.library.result_rects.first().map(|(k, r)| (*k, r.center())).expect("a result");
+        assert_eq!(key, (picked.set, picked.index));
+        f.down(at);
+        f.up(at);
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert!(f.library.query.is_empty() && !f.library.searching);
+        assert_eq!((f.session.current_brush().set, f.session.current_brush().index), (picked.set, picked.index));
+        assert_eq!(f.library.shown_set, Some(picked.set as usize));
+        assert_eq!(f.library.highlighted, Some((picked.set, picked.index)));
+        assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 == picked.set));
+        assert!(f.library.studio.is_none());
+    }
+
+    /// Discord (the library's swipes not animating): a brush slid part of the way shows its buttons
+    /// only where it has slid off them, never under its name and sample stroke (its row is clear but
+    /// for the brush in use's); let go short of a third of the way, it goes back and none show.
+    #[test]
+    fn a_brush_slid_part_way_shows_its_buttons_only_where_it_slid_off() {
+        let mut f = Finger::new();
+        let from = f.on_a_brush();
+        f.down(from);
+        let mut at = from;
+        for _ in 0..8 {
+            at += vec2(-10.0, 0.0);
+            f.to(at);
+        }
+        let shapes = f.frame_shapes(Vec::new());
+        let (key, slide) = f.library.slid.iter().find(|(_, s)| **s < -20.0).map(|(k, s)| (*k, *s)).expect("slid");
+        let cell = f.library.brush_rects.iter().find(|(k, _)| *k == key).map(|(_, r)| *r).expect("its row");
+        let buttons: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if [argb(SWIPE_FILL), argb(SWIPE_DELETE)].contains(&r.fill)
+                        && cell.expand(1.0).contains_rect(r.rect) =>
+                {
+                    Some(c.clip_rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!buttons.is_empty(), "no buttons shown, slid {slide}");
+        for clip in &buttons {
+            assert!(
+                clip.left() >= cell.right() + slide - 0.01,
+                "a button shown from {} under a row slid to {}",
+                clip.left(),
+                cell.right() + slide
+            );
+        }
+        f.up(at);
+        for _ in 0..30 {
+            f.frame(Vec::new());
+        }
+        assert!(f.library.slid.is_empty() && f.library.swiped.is_none(), "{:?} {:?}", f.library.slid, f.library.swiped);
+        let shapes = f.frame_shapes(Vec::new());
+        assert!(
+            !shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == argb(SWIPE_DELETE))),
+            "buttons shown under a brush at rest"
+        );
     }
 
     #[test]

@@ -11,6 +11,8 @@ pub enum ShapeKind {
     Line,
     Polyline,
     Arc,
+    /// A chain of cubics through the stroke's bends (a plugin fits it, on the core's curve hook).
+    Curve,
     Ellipse,
     Circle,
     Triangle,
@@ -20,11 +22,23 @@ pub enum ShapeKind {
     Square,
 }
 
+/// How a curve's anchor sits: its controls mirrored either side of it, free of each other, or
+/// turned along their own spans as a corner. Smooth and broken are the same shape, so which one an
+/// anchor is has to be remembered rather than read off it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    Smooth,
+    Broken,
+    Corner,
+}
+
 /// A recognised shape: its kind and the nodes that define and edit it.
 ///
 /// Nodes, by kind: a line's two ends; a polyline's corners; an arc's start, middle and end, then
 /// the centre of the ellipse it is a stretch of and the ends of two conjugate half-axes of that; an
-/// ellipse's or circle's centre and the four ends of its axes; a polygon's corners.
+/// ellipse's or circle's centre and the four ends of its axes; a polygon's corners; a curve's
+/// anchors, each but the last followed by the two controls of the span it starts (a closed curve's
+/// last anchor its first again, see [`Shape::closed_curve`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
@@ -36,12 +50,17 @@ pub struct Shape {
 const STRAIGHT: f32 = 0.06;
 /// A stroke whose ends are this close (a share of its length) is closed.
 const CLOSED: f32 = 0.18;
+/// An open stroke that goes at least this far round the ellipse it fits (a share of a whole turn
+/// about its centre) is that ellipse, left open where the stroke didn't reach; one that goes less
+/// far is an arc of it.
+const ROUND_COVERS: f32 = 0.5;
 /// Simplifying a stroke into corners keeps points this far off (a share of its size).
 const CORNER_TOLERANCE: f32 = 0.08;
 /// Points sampled around a curved outline.
 const OUTLINE_STEPS: usize = 128;
-/// A held finger turns an ellipse into a circle when its axes' ratio is within this of 1, and a
-/// rectangle into a square within this.
+/// A held finger turns an ellipse into a circle when its long axis is less than this much longer
+/// than its short one (a half: less than half as long again), and a rectangle into a square when
+/// its sides' ratio is within this of 1.
 const ROUND_ENOUGH: f32 = 0.5;
 const SQUARE_ENOUGH: f32 = 0.25;
 /// The steps a held finger keeps a shape's turn to: 15 degrees.
@@ -53,6 +72,7 @@ impl Shape {
         match self.kind {
             ShapeKind::Line | ShapeKind::Polyline => self.nodes.clone(),
             ShapeKind::Arc => arc_points(&self.nodes),
+            ShapeKind::Curve => curve_points(&self.nodes),
             ShapeKind::Ellipse | ShapeKind::Circle => ellipse_points(&self.nodes),
             _ => {
                 let mut pts = self.nodes.clone();
@@ -95,6 +115,7 @@ impl Shape {
         match self.kind {
             ShapeKind::Ellipse | ShapeKind::Circle => self.move_axis(index, to),
             ShapeKind::Arc => self.move_arc_node(index, to),
+            ShapeKind::Curve => self.move_curve_handle(index, to, true),
             ShapeKind::Rectangle | ShapeKind::Square => self.move_rect_handle(index, to),
             ShapeKind::Triangle | ShapeKind::EquilateralTriangle | ShapeKind::Quadrilateral => {
                 let n = self.nodes.len();
@@ -150,6 +171,126 @@ impl Shape {
         }
     }
 
+    /// Whether it is a curve that comes back round to where it began, its last anchor its first
+    /// again (a plugin fits one to a closed stroke): that anchor is one, its two places moving as
+    /// one and its controls either side a pair, as any other anchor's are.
+    pub fn closed_curve(&self) -> bool {
+        let n = self.nodes.len();
+        self.kind == ShapeKind::Curve && n >= 7 && (n - 1).is_multiple_of(3) && self.nodes.first() == self.nodes.last()
+    }
+
+    /// Moves one of the curve's nodes. An anchor takes the controls either side of it along (a
+    /// closed curve's join both its ends and both their controls); a control takes the one the
+    /// other side of its anchor with it (mirrored, so the curve stays smooth through there) unless
+    /// `mirror` is off.
+    fn move_curve_handle(&mut self, index: usize, to: Vec2, mirror: bool) {
+        let closed = self.closed_curve();
+        let last = self.nodes.len().saturating_sub(1);
+        let Some(&old) = self.nodes.get(index) else { return };
+        if index.is_multiple_of(3) {
+            let delta = to - old;
+            // a closed curve's first anchor is its last too
+            if closed && (index == 0 || index == last) {
+                for i in [0, 1, last - 1, last] {
+                    if let Some(node) = self.nodes.get_mut(i) {
+                        *node = *node + delta;
+                    }
+                }
+            } else {
+                for i in [index.checked_sub(1), Some(index), (index < last).then_some(index + 1)].into_iter().flatten()
+                {
+                    if let Some(node) = self.nodes.get_mut(i) {
+                        *node = *node + delta;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(node) = self.nodes.get_mut(index) {
+            *node = to;
+        }
+        if !mirror {
+            return;
+        }
+        // a control starts the span after its anchor at 3i+1, or ends the one before it at 3i-1;
+        // round a closed curve's join, the first span's starts its pair and the last span's ends it
+        let (anchor, pair) =
+            if index % 3 == 1 { (index - 1, index.checked_sub(2)) } else { (index + 1, Some(index + 2)) };
+        let pair = match pair {
+            None if closed => Some(last - 1),
+            Some(p) if closed && p > last => Some(1),
+            p => p,
+        };
+        let Some(about) = self.nodes.get(anchor).copied() else { return };
+        if let Some(other) = pair.and_then(|p| self.nodes.get_mut(p)) {
+            *other = about * 2.0 - to;
+        }
+    }
+
+    /// As [`Shape::move_handle`], but a curve's controls stay free of each other: for an anchor set
+    /// broken.
+    pub fn move_handle_free(&mut self, index: usize, to: Vec2) {
+        if !to.is_finite() {
+            return;
+        }
+        if self.kind == ShapeKind::Curve {
+            self.move_curve_handle(index, to, false);
+        } else {
+            self.move_handle(index, to);
+        }
+    }
+
+    /// Puts the curve's anchor at node `at` into one of its states, its controls following:
+    /// broken leaves them where they are; a corner turns each along its own span, a third of the
+    /// way to the next anchor; smooth sets them mirrored either side again, along the way through.
+    pub fn set_anchor(&mut self, at: usize, to: Anchor) {
+        if self.kind != ShapeKind::Curve || !at.is_multiple_of(3) {
+            return;
+        }
+        // a closed curve's first anchor is its last too: the span before it is the last
+        let last = self.nodes.len().saturating_sub(1);
+        let closed = self.closed_curve();
+        let at = if closed && at == last { 0 } else { at };
+        let (before_at, back_at) = if closed && at == 0 {
+            (last.checked_sub(3), last.checked_sub(1))
+        } else {
+            (at.checked_sub(3), at.checked_sub(1))
+        };
+        let Some(&here) = self.nodes.get(at) else { return };
+        let before = before_at.and_then(|i| self.nodes.get(i)).copied().unwrap_or(here);
+        let after = self.nodes.get(at + 3).copied().unwrap_or(here);
+        let (back, ahead) = match to {
+            Anchor::Broken => return,
+            Anchor::Corner => (
+                here + (before - here).normalized_or(Vec2::ZERO) * (here.distance(before) / 3.0),
+                here + (after - here).normalized_or(Vec2::ZERO) * (here.distance(after) / 3.0),
+            ),
+            Anchor::Smooth => {
+                let was_back = back_at.and_then(|i| self.nodes.get(i)).copied().unwrap_or(here);
+                let was_ahead = self.nodes.get(at + 1).copied().unwrap_or(here);
+                let mut way = ((was_ahead - here).normalized_or(Vec2::ZERO)
+                    + (here - was_back).normalized_or(Vec2::ZERO))
+                .normalized_or(Vec2::ZERO);
+                let mut reach = (here.distance(was_ahead) + here.distance(was_back)) * 0.5;
+                if way.length() <= 0.5 || reach <= 0.5 {
+                    // folded onto the anchor: along the anchors either side instead
+                    way = (after - before).normalized_or(Vec2::ZERO);
+                    reach = here.distance(after).max(here.distance(before)) / 3.0;
+                }
+                if way.length() <= 0.5 || reach <= 0.5 {
+                    return;
+                }
+                (here - way * reach, here + way * reach)
+            }
+        };
+        if let Some(slot) = back_at.and_then(|i| self.nodes.get_mut(i)) {
+            *slot = back;
+        }
+        if let Some(slot) = self.nodes.get_mut(at + 1) {
+            *slot = ahead;
+        }
+    }
+
     /// The same shape as another kind it can be shown as (an ellipse as a circle, a quadrilateral
     /// as a rectangle, ...); kinds it cannot become come back unchanged.
     pub fn as_kind(&self, kind: ShapeKind, stroke: &[Vec2]) -> Shape {
@@ -158,7 +299,10 @@ impl Shape {
         }
         match kind {
             ShapeKind::Circle => {
-                let (c, a, b) = self.ellipse_frame();
+                // an ellipse's own frame; any other kind has none (a curve's first nodes taken for
+                // one made a small flat ellipse), so the ellipse the stroke is taken onto
+                let round = if self.kind == ShapeKind::Ellipse { self.clone() } else { fit_round(stroke) };
+                let (c, a, b) = round.ellipse_frame();
                 let r = (a.length() + b.length()) * 0.5;
                 // along the ellipse's axes, so the outline still starts where the stroke began
                 axes_shape(
@@ -168,7 +312,7 @@ impl Shape {
                     b.normalized_or(Vec2::new(0.0, 1.0)) * r,
                 )
             }
-            ShapeKind::Ellipse => fit_ellipse(stroke),
+            ShapeKind::Ellipse => fit_round(stroke),
             ShapeKind::Square | ShapeKind::Rectangle => {
                 let rect = fit_rect(stroke);
                 if kind == ShapeKind::Square { squared(&rect) } else { rect }
@@ -177,7 +321,12 @@ impl Shape {
             ShapeKind::Triangle => polygon(stroke, 3).unwrap_or_else(|| self.clone()),
             ShapeKind::EquilateralTriangle => equilateral(&polygon(stroke, 3).unwrap_or_else(|| self.clone())),
             ShapeKind::Line => line_of(stroke),
-            _ => self.clone(),
+            ShapeKind::Arc => fit_arc(stroke).unwrap_or_else(|| self.clone()),
+            // fitted by a plugin, never here
+            ShapeKind::Curve => self.clone(),
+            ShapeKind::Polyline => {
+                Shape { kind: ShapeKind::Polyline, nodes: simplify(stroke, CORNER_TOLERANCE * size(stroke)) }
+            }
         }
     }
 
@@ -204,10 +353,16 @@ impl Shape {
     }
 
     /// What a shape still held turns and grows about: an open shape's start, a closed shape's
-    /// centre.
+    /// centre (a closed curve's, its anchors').
     pub fn pivot(&self) -> Vec2 {
+        if self.closed_curve() {
+            let anchors: Vec<Vec2> = self.nodes.iter().step_by(3).skip(1).copied().collect();
+            return centroid(&anchors);
+        }
         match self.kind {
-            ShapeKind::Line | ShapeKind::Polyline | ShapeKind::Arc => self.nodes.first().copied().unwrap_or(Vec2::ZERO),
+            ShapeKind::Line | ShapeKind::Polyline | ShapeKind::Arc | ShapeKind::Curve => {
+                self.nodes.first().copied().unwrap_or(Vec2::ZERO)
+            }
             ShapeKind::Ellipse | ShapeKind::Circle => self.ellipse_frame().0,
             _ => centroid(&self.nodes),
         }
@@ -242,8 +397,10 @@ impl Shape {
     pub fn snapped(&self, stroke: &[Vec2]) -> Shape {
         match self.kind {
             ShapeKind::Ellipse => {
+                // its long axis against its short, whichever its stroke began nearer
                 let (_, a, b) = self.ellipse_frame();
-                if b.length() > 0.0 && (1.0 - a.length() / b.length()).abs() < ROUND_ENOUGH {
+                let (long, short) = (a.length().max(b.length()), a.length().min(b.length()));
+                if short > 0.0 && long / short - 1.0 < ROUND_ENOUGH {
                     self.as_kind(ShapeKind::Circle, stroke)
                 } else {
                     self.clone()
@@ -264,7 +421,7 @@ impl Shape {
     /// end, an ellipse's first axis end, a polygon's first corner.
     fn reference(&self) -> Vec2 {
         match self.kind {
-            ShapeKind::Line | ShapeKind::Polyline => self.nodes.last(),
+            ShapeKind::Line | ShapeKind::Polyline | ShapeKind::Curve => self.nodes.last(),
             ShapeKind::Arc => self.nodes.get(2),
             ShapeKind::Ellipse | ShapeKind::Circle => self.nodes.get(1),
             _ => self.nodes.first(),
@@ -287,34 +444,35 @@ impl Shape {
     }
 
     /// An ellipse's centre and its two half-axes.
-    fn ellipse_frame(&self) -> (Vec2, Vec2, Vec2) {
+    pub fn ellipse_frame(&self) -> (Vec2, Vec2, Vec2) {
         let get = |i: usize| self.nodes.get(i).copied().unwrap_or(Vec2::ZERO);
         let c = get(0);
         (c, get(1) - c, get(2) - c)
     }
 
     fn move_axis(&mut self, index: usize, to: Vec2) {
-        let (c, a, b) = self.ellipse_frame();
-        let along = to - c;
-        if self.kind == ShapeKind::Circle {
-            let r = along.length();
-            *self = axes_shape(ShapeKind::Circle, c, Vec2::new(r, 0.0), Vec2::new(0.0, r));
+        if index >= 4 {
             return;
         }
-        // handles 0 and 2 are the first axis's ends, 1 and 3 the second's: the dragged one turns
-        // the ellipse and sets its length, the other keeps its length at a right angle
-        let (first, second) = if index.is_multiple_of(2) {
-            let len = along.length().max(1.0);
-            let sign = if index == 2 { -1.0 } else { 1.0 };
-            let u = along * (sign / len);
-            (u * len, Vec2::new(-u.y, u.x) * b.length())
-        } else {
-            let len = along.length().max(1.0);
-            let sign = if index == 3 { -1.0 } else { 1.0 };
-            let v = along * (sign / len);
-            (Vec2::new(v.y, -v.x) * a.length(), v * len)
-        };
-        *self = axes_shape(ShapeKind::Ellipse, c, first, second);
+        let (_, a, b) = self.ellipse_frame();
+        let Some(&fixed) = self.nodes.get(1 + (index + 2) % 4) else { return };
+        let axis = (to - fixed) * 0.5;
+        let radius = axis.length();
+        if radius < 0.5 {
+            return;
+        }
+        let centre = fixed + axis;
+        // only the dragged axis changes: a circle so dragged becomes an ellipse
+        let across = if index.is_multiple_of(2) { b.length() } else { a.length() };
+        let other = Vec2::new(-axis.y, axis.x) * (a.cross(b).signum() * across / radius);
+        let [middle, handles @ ..] = self.nodes.as_mut_slice() else { return };
+        *middle = centre;
+        for (offset, point) in [to, centre + other, fixed, centre - other].into_iter().enumerate() {
+            if let Some(handle) = handles.get_mut((index + offset) % 4) {
+                *handle = point;
+            }
+        }
+        self.kind = ShapeKind::Ellipse;
     }
 
     fn move_rect_handle(&mut self, index: usize, to: Vec2) {
@@ -356,6 +514,36 @@ impl Shape {
 
 /// The shapes a held stroke (canvas points, in drawing order) could be, best first; empty if it is
 /// too short to be anything.
+/// `stroke` as a shape is fitted to, without a hook at its end: over its last stretch, from the
+/// last point farther than `reach` from its end, the line should only come closer to that end;
+/// where it first turns away again (a flick as the pen lifts), the rest is left off.
+pub fn without_end_hook(stroke: &[Vec2], reach: f32) -> &[Vec2] {
+    let n = stroke.len();
+    let Some(&end) = stroke.last() else { return stroke };
+    if n < 4 || !reach.is_finite() {
+        return stroke;
+    }
+    let away = |i: usize| stroke.get(i).map_or(0.0, |p| p.distance(end));
+    // the last point out of reach (at least the third)
+    let from = (3..n).rev().find(|&i| away(i) > reach).unwrap_or(2);
+    let mut before = away(from);
+    for (i, p) in stroke.iter().enumerate().skip(from + 1) {
+        let now = p.distance(end);
+        if now > before {
+            return stroke.get(..i).unwrap_or(stroke);
+        }
+        before = now;
+    }
+    stroke
+}
+
+/// How near its end a stroke's hook is looked for ([`without_end_hook`]): a quarter of the
+/// stroke's box across, and no more than `most` (canvas pixels).
+pub fn end_hook_reach(stroke: &[Vec2], most: f32) -> f32 {
+    let (lo, hi) = bounds(stroke);
+    (lo.distance(hi) / 4.0).min(most)
+}
+
 pub fn recognise(stroke: &[Vec2]) -> Vec<Shape> {
     let pts: Vec<Vec2> = stroke.iter().copied().filter(|p| p.is_finite()).collect();
     let length = path_length(&pts);
@@ -369,23 +557,32 @@ pub fn recognise(stroke: &[Vec2]) -> Vec<Shape> {
         return vec![line_of(&pts)];
     }
     if chord > CLOSED * length {
-        // open: corners make a polyline; an even bend an arc
+        // open: corners make a polyline; an even bend an arc, or the ellipse it is a stretch of
+        // where it goes half way round that or more
         let polyline = Shape { kind: ShapeKind::Polyline, nodes: simplify(&pts, CORNER_TOLERANCE * size(&pts)) };
-        let arc = fit_arc(&pts);
-        let arc_error = arc.as_ref().map_or(f32::MAX, |a| outline_error(a, &pts));
+        let oval = fit_oval(&pts);
+        let arc = oval.and_then(|oval| arc_of(oval, &pts));
+        let ellipse = oval
+            .zip(arc.as_ref())
+            .and_then(|(oval, (_, covers))| (*covers >= ROUND_COVERS).then(|| oval_ellipse(oval, first)));
+        let arc_error = arc.as_ref().map_or(f32::MAX, |(a, covers)| {
+            let outline = if *covers >= 1.0 { ellipse.as_ref().unwrap_or(a) } else { a };
+            outline_error(outline, &pts)
+        });
         // a sharp corner counts only where the corners fit clearly better than an even bend: a
         // hand's wobble along an arc can turn as sharply between a few points, but is no corner
         let cornered = || sharp_corner(&pts, &polyline.nodes) && arc_error > 2.0 * outline_error(&polyline, &pts);
         if polyline.nodes.len() >= 3 && (arc_error > 0.04 || cornered()) {
             return vec![polyline, line_of(&pts)];
         }
-        return match arc {
-            Some(a) => vec![a, line_of(&pts)],
-            None => vec![polyline],
+        return match (ellipse, arc) {
+            (Some(ellipse), _) => with_circle(ellipse),
+            (_, Some((a, _))) => vec![a, line_of(&pts)],
+            _ => vec![polyline],
         };
     }
     // closed: an ellipse against the polygon the corners make
-    let ellipse = fit_ellipse(&pts);
+    let ellipse = fit_round(&pts);
     let ellipse_error = outline_error(&ellipse, &pts);
     let corners = closed_corners(&pts);
     let polygon_shape = match corners.len() {
@@ -393,8 +590,6 @@ pub fn recognise(stroke: &[Vec2]) -> Vec<Shape> {
         4 => Some(Shape { kind: ShapeKind::Quadrilateral, nodes: corners }),
         _ => None,
     };
-    let (c, a, b) = ellipse.ellipse_frame();
-    let round = a.length().min(b.length()) / a.length().max(b.length()).max(1e-3);
     let mut out = Vec::new();
     match polygon_shape {
         Some(p) if outline_error(&p, &pts) < ellipse_error * 0.8 => {
@@ -416,15 +611,58 @@ pub fn recognise(stroke: &[Vec2]) -> Vec<Shape> {
                 out.push(p);
             }
         }
-        None => {
-            out.push(ellipse);
-            if round > 0.75 {
-                let r = (a.length() + b.length()) * 0.5;
-                out.push(axes_shape(ShapeKind::Circle, c, Vec2::new(r, 0.0), Vec2::new(0.0, r)));
-            }
-        }
+        None => out = with_circle(ellipse),
     }
     out
+}
+
+/// An ellipse as a stroke's shape, and the circle it can be shown as instead where it is round
+/// enough.
+fn with_circle(ellipse: Shape) -> Vec<Shape> {
+    let (c, a, b) = ellipse.ellipse_frame();
+    let round = a.length().min(b.length()) / a.length().max(b.length()).max(1e-3);
+    let mut out = vec![ellipse];
+    if round > 0.75 {
+        let r = (a.length() + b.length()) * 0.5;
+        out.push(axes_shape(ShapeKind::Circle, c, Vec2::new(r, 0.0), Vec2::new(0.0, r)));
+    }
+    out
+}
+
+/// The ellipse a stroke is taken onto: the one nearest its points (see `fit_oval`), which holds
+/// for a stroke that left part of it out, or ran on over its start, where the stroke's spread
+/// doesn't (a gap of an eighth pulled that one's centre a tenth of the way across); the one with
+/// its centre and spread (see [`fit_ellipse`]) where no ellipse fits. Its first axis points to
+/// where the stroke began.
+pub fn fit_round(stroke: &[Vec2]) -> Shape {
+    let pts: Vec<Vec2> = stroke.iter().copied().filter(|p| p.is_finite()).collect();
+    let Some(&first) = pts.first() else { return fit_ellipse(&pts) };
+    fit_oval(&pts).map_or_else(|| fit_ellipse(&pts), |oval| oval_ellipse(oval, first))
+}
+
+/// `oval` as an ellipse shape: its centre and the ends of its two axes, the first pointing to
+/// `start`.
+fn oval_ellipse(oval: Oval, start: Vec2) -> Shape {
+    // its axes, from the spread of its two conjugate half-axes (the axes' squares, summed)
+    let (a, b) = (oval.a, oval.b);
+    let (xx, xy, yy) = (a.x * a.x + b.x * b.x, a.x * a.y + b.x * b.y, a.y * a.y + b.y * b.y);
+    let mean = (xx + yy) * 0.5;
+    let gap = (((xx - yy) * 0.5).powi(2) + xy * xy).sqrt();
+    let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+    oriented(oval.centre, Vec2::new(angle.cos(), angle.sin()), (mean + gap).sqrt(), (mean - gap).max(0.0).sqrt(), start)
+}
+
+/// The ellipse about `c` with half-axes `a` along `u` and `b` across it, its first axis turned to
+/// point to `start`.
+fn oriented(c: Vec2, u: Vec2, a: f32, b: f32, start: Vec2) -> Shape {
+    let v = Vec2::new(-u.y, u.x);
+    let start = start - c;
+    let (ua, vb) = if start.dot(u).abs() / a.max(1e-3) >= start.dot(v).abs() / b.max(1e-3) {
+        (u * a * start.dot(u).signum(), v * b)
+    } else {
+        (v * b * start.dot(v).signum(), u * a * -1.0)
+    };
+    axes_shape(ShapeKind::Ellipse, c, ua, vb)
 }
 
 fn path_length(pts: &[Vec2]) -> f32 {
@@ -558,17 +796,9 @@ pub fn fit_ellipse(pts: &[Vec2]) -> Shape {
     let gap = (((xx - yy) * 0.5).powi(2) + xy * xy).sqrt();
     let (l1, l2) = (mean + gap, (mean - gap).max(0.0));
     let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
-    let u = Vec2::new(angle.cos(), angle.sin());
-    let v = Vec2::new(-u.y, u.x);
     // the first axis points to where the stroke began, so the outline starts there
-    let start = pts.first().copied().unwrap_or(c) - c;
-    let (a, b) = ((2.0 * l1).sqrt(), (2.0 * l2).sqrt());
-    let (ua, vb) = if start.dot(u).abs() / a.max(1e-3) >= start.dot(v).abs() / b.max(1e-3) {
-        (u * a * start.dot(u).signum(), v * b)
-    } else {
-        (v * b * start.dot(v).signum(), u * a * -1.0)
-    };
-    axes_shape(ShapeKind::Ellipse, c, ua, vb)
+    let start = pts.first().copied().unwrap_or(c);
+    oriented(c, Vec2::new(angle.cos(), angle.sin()), (2.0 * l1).sqrt(), (2.0 * l2).sqrt(), start)
 }
 
 fn axes_shape(kind: ShapeKind, c: Vec2, a: Vec2, b: Vec2) -> Shape {
@@ -694,7 +924,12 @@ impl Oval {
 /// The stretch of the ellipse fitted to the stroke that the stroke swept: from the least to the
 /// most of the way round the centre it got, the way it went, its middle halfway between.
 fn fit_arc(pts: &[Vec2]) -> Option<Shape> {
-    let oval = fit_oval(pts)?;
+    arc_of(fit_oval(pts)?, pts).map(|(arc, _)| arc)
+}
+
+/// The stretch of `oval` the stroke `pts` swept (see [`fit_arc`]), and how much of a whole turn
+/// about its centre that is.
+fn arc_of(oval: Oval, pts: &[Vec2]) -> Option<(Shape, f32)> {
     let angle = |p: Vec2| (p - oval.centre).y.atan2((p - oval.centre).x);
     let first = angle(*pts.first()?);
     let (mut was, mut gone, mut least, mut most) = (first, 0.0f32, 0.0f32, 0.0f32);
@@ -717,7 +952,102 @@ fn fit_arc(pts: &[Vec2]) -> Option<Shape> {
         oval.centre + oval.a,
         oval.centre + oval.b,
     ];
-    nodes.iter().all(|p| p.is_finite()).then_some(Shape { kind: ShapeKind::Arc, nodes })
+    let covers = (most - least) / TAU;
+    nodes.iter().all(|p| p.is_finite()).then_some((Shape { kind: ShapeKind::Arc, nodes }, covers))
+}
+
+/// `shapes` with the curve through `stroke`'s bends first, where the first is a polyline (as the
+/// QuickShape curves plugin offers one).
+#[cfg(test)]
+pub fn with_curve(mut shapes: Vec<Shape>, stroke: &[Vec2]) -> Vec<Shape> {
+    if shapes.first().is_some_and(|s| s.kind == ShapeKind::Polyline) {
+        let pts: Vec<Vec2> = stroke.iter().copied().filter(|p| p.is_finite()).collect();
+        shapes.insert(0, fit_curve(&pts));
+    }
+    shapes
+}
+
+/// The curve through the stroke's bends: a chain of cubics meeting at its corners, each anchor's
+/// controls leaning the way the stroke came and went, so the joins are smooth. (A plugin fits
+/// curves; this one is for the tests of reshaping them.)
+#[cfg(test)]
+fn fit_curve(pts: &[Vec2]) -> Shape {
+    let mut anchors = simplify(pts, CORNER_TOLERANCE * size(pts));
+    if anchors.len() < 2 {
+        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+            return Shape { kind: ShapeKind::Curve, nodes: Vec::new() };
+        };
+        anchors = vec![first, last];
+    }
+    let n = anchors.len();
+    let mut nodes = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        let Some(&here) = anchors.get(i) else { continue };
+        let before = i.checked_sub(1).and_then(|k| anchors.get(k)).copied().unwrap_or(here);
+        let after = if i + 1 == n { here } else { anchors.get(i + 1).copied().unwrap_or(here) };
+        nodes.push(here);
+        if i + 1 < n {
+            let beyond = anchors.get(i + 2).copied().unwrap_or(after);
+            nodes.push(here + (after - before) * (1.0 / 6.0));
+            nodes.push(after - (beyond - here) * (1.0 / 6.0));
+        }
+    }
+    Shape { kind: ShapeKind::Curve, nodes }
+}
+
+/// The curve's chain of cubics as points: each span halved until its pieces lie within about half
+/// a pixel of it and none is longer than 24 pixels, so a curve of many spans isn't hundreds of
+/// points a span to lay the stroke along at every move of a handle.
+fn curve_points(nodes: &[Vec2]) -> Vec<Vec2> {
+    let spans = nodes.len().saturating_sub(1) / 3;
+    let mut out = Vec::with_capacity(spans.saturating_mul(12).saturating_add(1));
+    for span in 0..spans {
+        let i = span * 3;
+        let (Some(&a), Some(&b), Some(&c), Some(&d)) =
+            (nodes.get(i), nodes.get(i + 1), nodes.get(i + 2), nodes.get(i + 3))
+        else {
+            continue;
+        };
+        if out.is_empty() {
+            out.push(a);
+        }
+        append_cubic_points(a, b, c, d, 0, &mut out);
+    }
+    if out.is_empty()
+        && let Some(&end) = nodes.last()
+    {
+        out.push(end);
+    }
+    out
+}
+
+/// The points of the cubic from `a` to `d` through the controls `b` and `c`, after `a`: halved (de
+/// Casteljau) until its controls lie within half a pixel of its chord, at most ten times deep.
+fn append_cubic_points(a: Vec2, b: Vec2, c: Vec2, d: Vec2, depth: usize, out: &mut Vec<Vec2>) {
+    const MAX_CHORD: f32 = 24.0;
+    const MAX_DEVIATION: f32 = 0.55;
+    const MOST_DEPTH: usize = 10;
+    let flat = distance_to_segment(b, a, d).max(distance_to_segment(c, a, d)) <= MAX_DEVIATION;
+    if depth >= MOST_DEPTH || (flat && a.distance(d) <= MAX_CHORD) {
+        out.push(d);
+        return;
+    }
+    let ab = a.lerp(b, 0.5);
+    let bc = b.lerp(c, 0.5);
+    let cd = c.lerp(d, 0.5);
+    let abc = ab.lerp(bc, 0.5);
+    let bcd = bc.lerp(cd, 0.5);
+    let mid = abc.lerp(bcd, 0.5);
+    append_cubic_points(a, ab, abc, mid, depth + 1, out);
+    append_cubic_points(mid, bcd, cd, d, depth + 1, out);
+}
+
+/// The point `t` of the way along the cubic from `a` to `d` through the controls `b` and `c`.
+/// (The tests hold the outline to it.)
+#[cfg(test)]
+fn cubic(a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: f32) -> Vec2 {
+    let keep = 1.0 - t;
+    a * (keep * keep * keep) + b * (3.0 * keep * keep * t) + c * (3.0 * keep * t * t) + d * (t * t * t)
 }
 
 fn arc_points(nodes: &[Vec2]) -> Vec<Vec2> {
@@ -902,6 +1232,192 @@ fn outline_error(shape: &Shape, pts: &[Vec2]) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stroke_bending_twice_can_be_a_curve_through_its_bends() {
+        // across, back and across again
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(200.0, 10.0), Vec2::new(10.0, 90.0), Vec2::new(200.0, 160.0)];
+        let stroke: Vec<Vec2> =
+            corners.windows(2).flat_map(|w| (0..25).map(move |i| w[0].lerp(w[1], i as f32 / 25.0))).collect();
+        let found = recognise(&stroke);
+        assert_eq!(found[0].kind, ShapeKind::Polyline);
+        let with = with_curve(found.clone(), &stroke);
+        assert_eq!(with[0].kind, ShapeKind::Curve);
+        assert_eq!(with[1..], found[..], "the polyline and the rest still there");
+        let curve = &with[0];
+        // anchors at 0, 3, 6 ...: each span's two controls between them
+        assert_eq!(curve.nodes.len() % 3, 1, "{:?}", curve.nodes);
+        let outline = curve.outline();
+        assert_eq!(outline.first(), curve.nodes.first());
+        assert_eq!(outline.last(), curve.nodes.last());
+        // a control dragged takes its pair the other way; set broken it goes alone
+        let mut moved = curve.clone();
+        moved.move_handle(2, Vec2::new(50.0, 50.0));
+        let (anchor, pair) = (moved.nodes[3], moved.nodes[4]);
+        assert!((anchor * 2.0 - Vec2::new(50.0, 50.0)).distance(pair) < 1e-3);
+        let mut free = curve.clone();
+        free.move_handle_free(2, Vec2::new(50.0, 50.0));
+        assert_eq!(free.nodes[4], curve.nodes[4]);
+        // a corner: its controls along its own spans
+        let mut corner = curve.clone();
+        corner.set_anchor(3, Anchor::Corner);
+        let toward =
+            |a: Vec2, b: Vec2, c: Vec2| (b - a).normalized_or(Vec2::ZERO).distance((c - a).normalized_or(Vec2::ZERO));
+        assert!(toward(corner.nodes[3], corner.nodes[2], corner.nodes[0]) < 1e-3);
+        assert!(toward(corner.nodes[3], corner.nodes[4], corner.nodes[6]) < 1e-3);
+        // a stroke that is no polyline is left as it was
+        let line = vec![Vec2::ZERO, Vec2::new(100.0, 1.0)];
+        assert_eq!(with_curve(recognise(&line), &line), recognise(&line));
+    }
+
+    #[test]
+    fn simple_curve_outline_avoids_thousands_of_redundant_samples() {
+        let mut nodes = Vec::new();
+        for segment in 0..80 {
+            let x = segment as f32 * 60.0;
+            nodes.extend([Vec2::new(x, 50.0), Vec2::new(x + 20.0, 50.0), Vec2::new(x + 40.0, 50.0)]);
+        }
+        nodes.push(Vec2::new(4800.0, 50.0));
+        let outline = curve_points(&nodes);
+        assert_eq!(outline.first(), nodes.first());
+        assert_eq!(outline.last(), nodes.last());
+        assert!(outline.len() < 1100, "too many redundant outline points: {}", outline.len());
+        assert!(outline.windows(2).all(|w| w[0].distance(w[1]) <= 24.01));
+    }
+
+    #[test]
+    fn adaptive_curve_outline_follows_true_cubic_without_flattening_corners() {
+        let nodes = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(40.0, 100.0),
+            Vec2::new(140.0, -50.0),
+            Vec2::new(170.0, 70.0),
+            Vec2::new(170.0, 90.0),
+            Vec2::new(240.0, 160.0),
+            Vec2::new(310.0, 110.0),
+        ];
+        let outline = curve_points(&nodes);
+        assert_eq!(outline.first(), nodes.first());
+        assert_eq!(outline.last(), nodes.last());
+        assert!(outline.contains(&nodes[3]), "sharp join was omitted");
+        assert!(outline.len() < 180, "oversampled a short curve: {}", outline.len());
+        for span in 0..2 {
+            let i = span * 3;
+            for j in 0..=200 {
+                let t = j as f32 / 200.0;
+                let original = cubic(nodes[i], nodes[i + 1], nodes[i + 2], nodes[i + 3], t);
+                let error =
+                    outline.windows(2).map(|w| distance_to_segment(original, w[0], w[1])).fold(f32::INFINITY, f32::min);
+                assert!(error < 1.1, "flattened curve by {error:.2} px at span {span} t={t:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn moving_curve_anchors_moves_their_bezier_handles_together() {
+        let pts = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(40.0, 0.0),
+            Vec2::new(60.0, 0.0),
+            Vec2::new(80.0, 0.0),
+            Vec2::new(100.0, 20.0),
+            Vec2::new(120.0, 40.0),
+        ];
+        let delta = Vec2::new(15.0, -10.0);
+        for anchor in [0, 3, 6] {
+            for free in [false, true] {
+                let mut curve = Shape { kind: ShapeKind::Curve, nodes: pts.to_vec() };
+                let original = curve.nodes.clone();
+                if free {
+                    curve.move_handle_free(anchor, original[anchor] + delta);
+                } else {
+                    curve.move_handle(anchor, original[anchor] + delta);
+                }
+                assert_eq!(curve.nodes[anchor], original[anchor] + delta);
+                let handle_indices = [anchor.checked_sub(1), (anchor + 1 < original.len()).then_some(anchor + 1)];
+                for control in handle_indices.into_iter().flatten() {
+                    assert_eq!(
+                        curve.nodes[control],
+                        original[control] + delta,
+                        "anchor {anchor} did not bring control {control}, free={free}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moving_a_closed_curve_seam_moves_both_controls_and_both_endpoints() {
+        let nodes = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(40.0, 0.0),
+            Vec2::new(60.0, 20.0),
+            Vec2::new(80.0, 40.0),
+            Vec2::new(20.0, 60.0),
+            Vec2::new(0.0, 0.0),
+        ];
+        let delta = Vec2::new(10.0, 15.0);
+        for seam in [0, 6] {
+            let mut shape = Shape { kind: ShapeKind::Curve, nodes: nodes.clone() };
+            assert!(shape.closed_curve());
+            shape.move_handle(seam, nodes[seam] + delta);
+            for index in [0, 1, 5, 6] {
+                assert_eq!(shape.nodes[index], nodes[index] + delta, "seam {seam}: node {index}");
+            }
+            assert!(shape.closed_curve());
+        }
+    }
+
+    #[test]
+    fn a_closed_curve_s_join_is_one_anchor() {
+        // four anchors round a square-ish loop, the first again at the end
+        let a = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0), Vec2::new(0.0, 100.0)];
+        let mut nodes = Vec::new();
+        for i in 0..4 {
+            let (here, next) = (a[i], a[(i + 1) % 4]);
+            nodes.extend([
+                here,
+                here + (next - a[(i + 3) % 4]) * (1.0 / 6.0),
+                next - (a[(i + 2) % 4] - here) * (1.0 / 6.0),
+            ]);
+        }
+        nodes.push(a[0]);
+        let curve = Shape { kind: ShapeKind::Curve, nodes };
+        let last = curve.nodes.len() - 1;
+        assert!(curve.closed_curve());
+        assert_eq!(curve.outline().last(), curve.outline().first());
+        // held, it turns about its middle, not about where it began
+        assert_eq!(curve.pivot(), Vec2::new(50.0, 50.0));
+        let turned = curve.moved_with(curve.pivot(), Vec2::new(100.0, 50.0), Vec2::new(50.0, 100.0));
+        assert!(turned.closed_curve());
+        // its first anchor dragged takes its last along: still closed
+        let mut moved = curve.clone();
+        moved.move_handle(0, Vec2::new(-20.0, -10.0));
+        assert_eq!((moved.nodes[0], moved.nodes[last]), (Vec2::new(-20.0, -10.0), Vec2::new(-20.0, -10.0)));
+        moved.move_handle(last, Vec2::new(5.0, 5.0));
+        assert!(moved.closed_curve() && moved.nodes[0] == Vec2::new(5.0, 5.0));
+        // a control either side of the join takes the other the other way
+        let mut moved = curve.clone();
+        moved.move_handle(1, Vec2::new(30.0, -30.0));
+        assert!((moved.nodes[last - 1] - Vec2::new(-30.0, 30.0)).length() < 1e-3, "{:?}", moved.nodes[last - 1]);
+        moved.move_handle(last - 1, Vec2::new(-10.0, 0.0));
+        assert!((moved.nodes[1] - Vec2::new(10.0, 0.0)).length() < 1e-3, "{:?}", moved.nodes[1]);
+        // made a corner there, its controls lie along the last span and the first
+        let mut corner = curve.clone();
+        corner.set_anchor(last, Anchor::Corner);
+        let toward =
+            |a: Vec2, b: Vec2, c: Vec2| (b - a).normalized_or(Vec2::ZERO).distance((c - a).normalized_or(Vec2::ZERO));
+        assert!(toward(corner.nodes[0], corner.nodes[last - 1], corner.nodes[last - 3]) < 1e-3);
+        assert!(toward(corner.nodes[0], corner.nodes[1], corner.nodes[3]) < 1e-3);
+        assert!(corner.closed_curve());
+        // an open curve is none, nor one whose ends only come near
+        let mut open = curve.clone();
+        open.nodes[last] = Vec2::new(0.0, 1.0);
+        assert!(!open.closed_curve());
+        assert_eq!(open.pivot(), open.nodes[0]);
+    }
+
     fn wobbly_circle(r: f32, squash: f32, n: usize) -> Vec<Vec2> {
         (0..=n)
             .map(|i| {
@@ -1029,8 +1545,12 @@ mod tests {
                 })
             })
             .collect();
+        // it goes more than half way round the ellipse it lies on (0.62 of a turn about its
+        // centre): that ellipse, left open where the hook didn't go; never corners
         let shape = &recognise(&hook)[0];
-        assert_eq!(shape.kind, ShapeKind::Arc);
+        assert_eq!(shape.kind, ShapeKind::Ellipse);
+        let stray = hook.iter().map(|&p| shape.edge_distance(p)).fold(0.0f32, f32::max);
+        assert!(stray < 12.0, "strays {stray}");
     }
 
     #[test]
@@ -1054,6 +1574,50 @@ mod tests {
         let before = bent.clone();
         bent.move_handle(1, start.lerp(end, 0.5));
         assert_eq!(bent, before);
+    }
+
+    #[test]
+    fn a_line_chosen_goes_back_to_the_arc_or_polyline_it_was_offered_beside() {
+        let arc: Vec<Vec2> = (0..=40)
+            .map(|i| {
+                let t = i as f32 / 40.0 * 2.0;
+                Vec2::new(200.0 + 150.0 * t.cos(), 200.0 + 150.0 * t.sin())
+            })
+            .collect();
+        let bend: Vec<Vec2> = (0..=40)
+            .map(|i| {
+                let t = i as f32;
+                if i <= 20 { Vec2::new(10.0 * t, 0.0) } else { Vec2::new(200.0, 10.0 * (t - 20.0)) }
+            })
+            .collect();
+        for (stroke, kind) in [(&arc, ShapeKind::Arc), (&bend, ShapeKind::Polyline)] {
+            let found = recognise(stroke);
+            assert_eq!(found.iter().map(|s| s.kind).collect::<Vec<_>>(), [kind, ShapeKind::Line]);
+            let line = found[0].as_kind(ShapeKind::Line, stroke);
+            assert_eq!(line.kind, ShapeKind::Line);
+            let back = line.as_kind(kind, stroke);
+            assert_eq!(back.kind, kind);
+            assert_eq!(back.nodes, found[0].nodes);
+        }
+    }
+
+    #[test]
+    fn a_hook_at_the_end_is_left_off_and_a_clean_end_kept() {
+        // a straight line left to right that runs on past where it ends, then comes back to it
+        // as the pen lifts
+        let mut line: Vec<Vec2> = (0..=50).map(|i| Vec2::new(4.0 * i as f32, 100.0)).collect();
+        let clean = line.len();
+        line.extend([Vec2::new(204.0, 98.0), Vec2::new(200.0, 95.0), Vec2::new(194.0, 94.0)]);
+        let reach = end_hook_reach(&line, 30.0);
+        assert_eq!(reach, 30.0);
+        let kept = without_end_hook(&line, reach);
+        assert!(kept.len() <= clean + 1 && kept.len() > clean - 10, "{} of {}", kept.len(), line.len());
+        assert_eq!(recognise(kept)[0].kind, ShapeKind::Line);
+        // a line that comes straight in to its end keeps all of it
+        let straight: Vec<Vec2> = (0..=50).map(|i| Vec2::new(4.0 * i as f32, 100.0)).collect();
+        assert_eq!(without_end_hook(&straight, 30.0).len(), straight.len());
+        // a small stroke looks for a hook only near its end
+        assert_eq!(end_hook_reach(&straight[..6], 30.0), 5.0);
     }
 
     #[test]
@@ -1098,6 +1662,58 @@ mod tests {
         assert_eq!(found[0].nodes.len(), 4);
     }
 
+    /// A hand's go round an ellipse about (400, 300) with half-axes 160 and 100, turned a little:
+    /// `turns` of the way round from its upper left, a little lumpy and trembling.
+    fn hand_round(turns: f32) -> Vec<Vec2> {
+        let n = (turns * 200.0) as usize;
+        let (sin, cos) = 0.3f32.sin_cos();
+        (0..=n)
+            .map(|i| {
+                let a = -2.0 + i as f32 / 200.0 * TAU;
+                let lumps = 1.0 + 0.04 * (2.0 * a + 1.3).sin();
+                let tremor = 0.4 * (((i * 37 % 11) as f32 / 5.0) - 1.0);
+                let (x, y) = (160.0 * lumps * a.cos() + tremor, 100.0 * lumps * a.sin());
+                Vec2::new(400.0 + x * cos - y * sin, 300.0 + x * sin + y * cos)
+            })
+            .collect()
+    }
+
+    /// #411: an open stroke that goes half way round the ellipse it fits or more is that ellipse
+    /// (left open where it didn't reach, as it is redrawn), not an arc; less far, an arc. The
+    /// ellipse is the one its points lie on, though they cover only part of it.
+    #[test]
+    fn an_open_stroke_half_way_round_or_more_is_its_ellipse() {
+        for turns in [0.55, 0.7, 0.8, 0.88] {
+            let stroke = hand_round(turns);
+            let found = recognise(&stroke);
+            assert_eq!(found[0].kind, ShapeKind::Ellipse, "{turns} round: {:?}", found[0].kind);
+            let (c, a, b) = found[0].ellipse_frame();
+            let (long, short) = (a.length().max(b.length()), a.length().min(b.length()));
+            assert!(c.distance(Vec2::new(400.0, 300.0)) < 8.0, "{turns} round: centre {c:?}");
+            assert!((long - 160.0).abs() < 10.0 && (short - 100.0).abs() < 8.0, "{turns} round: {long} by {short}");
+            // its first axis points to where the stroke began (within an eighth of a turn round
+            // it), and the menu's ellipse is the same
+            let d = stroke[0] - c;
+            let way = (d.dot(b) / b.dot(b)).atan2(d.dot(a) / a.dot(a));
+            assert!(way.abs() < PI / 4.0 + 0.05, "{turns} round: the start is {way} round from the first axis");
+            assert_eq!(found[0].as_kind(ShapeKind::Arc, &stroke).as_kind(ShapeKind::Ellipse, &stroke), found[0]);
+        }
+        for turns in [0.3, 0.42] {
+            assert_eq!(recognise(&hand_round(turns))[0].kind, ShapeKind::Arc, "{turns} round");
+        }
+    }
+
+    #[test]
+    fn an_ellipse_that_runs_past_its_start_is_still_an_ellipse() {
+        for turns in [1.03, 1.25, 1.5, 1.8, 2.5] {
+            let mut stroke = hand_round(turns);
+            for _ in 0..2 {
+                assert_eq!(recognise(&stroke)[0].kind, ShapeKind::Ellipse, "{turns} turns");
+                stroke.reverse();
+            }
+        }
+    }
+
     #[test]
     fn handles_edit_their_shapes() {
         let mut rect = Shape {
@@ -1110,19 +1726,40 @@ mod tests {
         assert_eq!(rect.nodes[0], Vec2::new(0.0, 0.0));
         rect.move_handle(4, Vec2::new(60.0, -10.0));
         assert_eq!(rect.nodes[0].y, -10.0);
-        let mut circle = axes_shape(ShapeKind::Circle, Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0));
-        circle.move_handle(1, Vec2::new(0.0, 30.0));
-        assert!((circle.nodes[1].distance(circle.nodes[0]) - 30.0).abs() < 1e-3);
-        let mut ellipse = axes_shape(ShapeKind::Ellipse, Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(0.0, 20.0));
-        ellipse.move_handle(0, Vec2::new(0.0, 50.0));
-        let (_, a, b) = ellipse.ellipse_frame();
-        assert!((a.length() - 50.0).abs() < 1e-3 && (b.length() - 20.0).abs() < 1e-3 && a.dot(b).abs() < 1e-3);
         let mut line = Shape { kind: ShapeKind::Line, nodes: vec![Vec2::ZERO, Vec2::new(10.0, 0.0)] };
         line.move_handle(1, Vec2::new(5.0, 5.0));
         assert_eq!(line.nodes[1], Vec2::new(5.0, 5.0));
         line.move_handle(9, Vec2::new(5.0, 5.0));
         line.move_handle(0, Vec2::new(f32::NAN, 0.0));
         assert_eq!(line.nodes[0], Vec2::ZERO);
+    }
+
+    /// A handle of an ellipse or a circle dragged: its opposite stays, the centre is half way
+    /// between them, and the other axis keeps its length at a right angle, so a circle becomes an
+    /// ellipse. (The dragged one kept the centre, and a circle grew round it.)
+    #[test]
+    fn dragging_an_ellipse_or_circle_handle_keeps_its_opposite_fixed() {
+        for kind in [ShapeKind::Ellipse, ShapeKind::Circle] {
+            let ry = if kind == ShapeKind::Circle { -40.0 } else { -20.0 };
+            let shape = axes_shape(kind, Vec2::new(90.0, 70.0), Vec2::new(40.0, 0.0), Vec2::new(0.0, ry));
+            let before = shape.handles();
+            for index in 0..4 {
+                let mut edited = shape.clone();
+                let to = before[index] + Vec2::new(19.0, 8.0);
+                edited.move_handle(index, to);
+                assert_eq!(edited.kind, ShapeKind::Ellipse, "{kind:?} by handle {index}");
+                let after = edited.handles();
+                let opposite = (index + 2) % 4;
+                assert_eq!(after[index], to);
+                assert_eq!(after[opposite], before[opposite]);
+                let (c, a, b) = edited.ellipse_frame();
+                assert_eq!(c, (to + after[opposite]) * 0.5);
+                assert!(a.dot(b).abs() < 1e-3 && a.cross(b) < 0.0);
+                let next = (index + 1) % 4;
+                let across = before[next].distance(shape.nodes[0]);
+                assert!((after[next].distance(c) - across).abs() < 1e-3);
+            }
+        }
     }
 
     #[test]
@@ -1172,6 +1809,18 @@ mod tests {
         // too long and thin (axes 3 to 1) stays an ellipse
         let long = axes_shape(ShapeKind::Ellipse, Vec2::ZERO, Vec2::new(60.0, 0.0), Vec2::new(0.0, 20.0));
         assert_eq!(long.snapped(&[]).kind, ShapeKind::Ellipse);
+        // round enough is the long axis less than half as long again as the short, whichever the
+        // stroke began nearer (#411: one begun on its short axis was round enough up to twice as long)
+        for (along, across, kind) in [(44.0, 30.0, ShapeKind::Circle), (46.0, 30.0, ShapeKind::Ellipse)] {
+            let first_long = axes_shape(ShapeKind::Ellipse, Vec2::ZERO, Vec2::new(along, 0.0), Vec2::new(0.0, across));
+            let first_short =
+                axes_shape(ShapeKind::Ellipse, Vec2::ZERO, Vec2::new(0.0, across), Vec2::new(-along, 0.0));
+            assert_eq!(
+                (first_long.snapped(&[]).kind, first_short.snapped(&[]).kind),
+                (kind, kind),
+                "{along} by {across}"
+            );
+        }
         // a nearly square quadrilateral a square; a long one a rectangle
         let square_ish = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 5.0), Vec2::new(95.0, 95.0), Vec2::new(-5.0, 90.0)];
         let quad = Shape { kind: ShapeKind::Quadrilateral, nodes: square_ish.to_vec() };
@@ -1220,5 +1869,41 @@ mod tests {
         let s = e.as_kind(ShapeKind::Square, &pts);
         assert!((s.nodes[0].distance(s.nodes[1]) - s.nodes[0].distance(s.nodes[3])).abs() < 1e-3);
         assert!(recognise(&[Vec2::ZERO]).is_empty());
+    }
+
+    /// A curve (a closed one a plugin fitted to a round loop) chosen as a circle becomes the circle
+    /// its stroke is round, the same as chosen from its ellipse: its first nodes are no ellipse's
+    /// centre and axes, and taken for them made a small flat ellipse (#480).
+    #[test]
+    fn a_curve_chosen_as_a_circle_is_its_stroke_s_circle() {
+        let pts = wobbly_circle(100.0, 0.9, 80);
+        // a closed curve through the loop, as plugins lay them: anchor, control, control, anchor...
+        let mut nodes = Vec::new();
+        for k in 0..8 {
+            let t = k as f32 / 8.0 * TAU;
+            let at = |t: f32| Vec2::new(200.0 + 100.0 * t.cos(), 200.0 + 90.0 * t.sin());
+            nodes.push(at(t));
+            nodes.push(at(t + TAU / 24.0));
+            nodes.push(at(t + 2.0 * TAU / 24.0));
+        }
+        nodes.push(nodes[0]);
+        let curve = Shape { kind: ShapeKind::Curve, nodes };
+        let circle = curve.as_kind(ShapeKind::Circle, &pts);
+        assert_eq!(circle.kind, ShapeKind::Circle);
+        let ellipse = recognise(&pts).into_iter().find(|s| s.kind == ShapeKind::Ellipse).expect("an ellipse");
+        let from_ellipse = ellipse.as_kind(ShapeKind::Circle, &pts);
+        let (c, a, b) = circle.ellipse_frame();
+        let (c2, a2, _) = from_ellipse.ellipse_frame();
+        assert!(c.distance(Vec2::new(200.0, 200.0)) < 5.0, "centre {c:?}");
+        assert!((a.length() - b.length()).abs() < 1e-3, "round: {} vs {}", a.length(), b.length());
+        assert!((a.length() - 95.0).abs() < 6.0, "radius {}", a.length());
+        assert!(c.distance(c2) < 1e-3 && (a.length() - a2.length()).abs() < 1e-3);
+        // every other kind it can be shown as fits the stroke too, never the curve's nodes
+        for kind in [ShapeKind::Ellipse, ShapeKind::Circle] {
+            let shape = curve.as_kind(kind, &pts);
+            let outline = shape.outline();
+            let far = pts.iter().map(|&p| shape.edge_distance(p)).fold(0.0f32, f32::max);
+            assert!(far < 8.0 && outline.len() > 8, "{kind:?}: {far}");
+        }
     }
 }

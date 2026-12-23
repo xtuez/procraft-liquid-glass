@@ -5,7 +5,7 @@ use procraft_engine::document::{Document, Layer, LayerId, LayerKind};
 use procraft_engine::geom::{Affine, Homography, IRect, Vec2};
 use procraft_engine::transform::{Guides, Handle, Transform, TransformMode, convex_hull};
 use procraft_engine::warp;
-use procraft_gpu::Resample;
+use procraft_gpu::{OutsideTransform, Resample};
 
 use crate::{CanvasSession, State};
 
@@ -138,6 +138,14 @@ pub struct TransformBox {
 const GRID_SAMPLES: usize = 24;
 const MESH_STEPS: usize = 48;
 
+/// How far past its brush's width an item a transform takes on a plugin's layer reaches, canvas
+/// pixels each side: the soft edge a brush leaves goes with it.
+const TAKEN_EDGE: f32 = 2.0;
+
+/// How near (canvas pixels) a box's fourth corner is to where its other three put it for its
+/// content to count as moved flat, by one transform.
+const FLAT_WITHIN: f32 = 0.01;
+
 /// The smallest rectangle (x, y, width, height) holding every pixel with any alpha in
 /// premultiplied RGBA8 `pixels` (`width` wide), and the convex hull of those pixels' corners;
 /// none when all are clear.
@@ -146,13 +154,21 @@ pub(crate) fn content_shape(pixels: &[u8], width: u32) -> Option<([f32; 4], Vec<
     if row_len == 0 {
         return None;
     }
+    shape_of_rows(pixels.chunks_exact(row_len).map(|row| {
+        let (px, _) = row.as_chunks::<4>();
+        let first = px.iter().position(|&[.., a]| a != 0)?;
+        Some((first, px.iter().rposition(|&[.., a]| a != 0).unwrap_or(first) + 1))
+    }))
+}
+
+/// [`content_shape`] of rows given by where each has any alpha: its first such pixel and the one
+/// past its last (none for a row with none), rows top to bottom.
+fn shape_of_rows(rows: impl Iterator<Item = Option<(usize, usize)>>) -> Option<([f32; 4], Vec<Vec2>)> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     // each row's outermost pixels are all the hull can need
     let mut ends: Vec<Vec2> = Vec::new();
-    for (y, row) in pixels.chunks_exact(row_len).enumerate() {
-        let (px, _) = row.as_chunks::<4>();
-        let Some(first) = px.iter().position(|&[.., a]| a != 0) else { continue };
-        let last = px.iter().rposition(|&[.., a]| a != 0).unwrap_or(first) + 1;
+    for (y, ends_of) in rows.enumerate() {
+        let Some((first, last)) = ends_of else { continue };
         x0 = x0.min(first);
         x1 = x1.max(last);
         y0 = y0.min(y);
@@ -163,8 +179,101 @@ pub(crate) fn content_shape(pixels: &[u8], width: u32) -> Option<([f32; 4], Vec<
     (x0 < x1).then(|| ([x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32], convex_hull(&ends)))
 }
 
+/// Where `targets` hold what a transform takes: the box around what they hold (the whole canvas,
+/// `size`, where the GPU can't tell), within the box around what `selection` takes.
+pub(crate) fn transform_area(
+    canvas: &procraft_gpu::Canvas,
+    gpu: &procraft_gpu::Gpu,
+    targets: &[LayerId],
+    selection: Option<&procraft_engine::selection::Mask>,
+    (width, height): (u32, u32),
+) -> IRect {
+    // only where they are painted (and the selection takes) is read; all of them where the GPU
+    // can't tell
+    let boxes = canvas.painted_boxes(gpu, targets);
+    let full = IRect::from_size(width, height);
+    let area = boxes
+        .iter()
+        .copied()
+        .collect::<Option<Vec<_>>>()
+        .map_or(full, |b| b.into_iter().reduce(IRect::union).unwrap_or(IRect::EMPTY));
+    match selection.and_then(crate::layer_ops::mask_rect) {
+        Some(taken) => area.intersect(taken),
+        None => area,
+    }
+}
+
+/// The shape of what `targets` hold together within `area` (on the canvas, holding all of it), as
+/// far as `selection` takes it (see [`content_shape`]), measured from `area`'s corner: found on the
+/// GPU, each row's ends sent back, not the pixels, where it can; else read back.
+fn targets_shape(
+    canvas: &procraft_gpu::Canvas,
+    gpu: &procraft_gpu::Gpu,
+    targets: &[LayerId],
+    area: IRect,
+    selection: Option<&procraft_engine::selection::Mask>,
+) -> Option<([f32; 4], Vec<Vec2>)> {
+    match shape_on_gpu(canvas, gpu, targets, area, selection) {
+        Some(found) => found,
+        None => shape_read_back(canvas, gpu, targets, area, selection),
+    }
+}
+
+/// [`targets_shape`] found on the GPU (see [`procraft_gpu::Canvas::row_ends`]): none if it can't
+/// be (a layer parked, or the GPU didn't say), else the shape if there is one.
+pub(crate) fn shape_on_gpu(
+    canvas: &procraft_gpu::Canvas,
+    gpu: &procraft_gpu::Gpu,
+    targets: &[LayerId],
+    area: IRect,
+    selection: Option<&procraft_engine::selection::Mask>,
+) -> Option<Option<([f32; 4], Vec<Vec2>)>> {
+    // (the GPU's selection is the one painting keeps to: the state's own, unless they differ)
+    if selection.is_some() != canvas.has_selection() {
+        return None;
+    }
+    let ends = canvas.row_ends(gpu, targets, selection.is_some())?;
+    let (left, top) = (area.x0.max(0).cast_unsigned(), area.y0.max(0).cast_unsigned());
+    let rows = area.y1.max(0).cast_unsigned().saturating_sub(top) as usize;
+    let at = |x: u32| x.saturating_sub(left) as usize;
+    Some(shape_of_rows(ends.into_iter().skip(top as usize).take(rows).map(|r| r.map(|(a, b)| (at(a), at(b))))))
+}
+
+/// [`targets_shape`] found from the pixels, read back.
+pub(crate) fn shape_read_back(
+    canvas: &procraft_gpu::Canvas,
+    gpu: &procraft_gpu::Gpu,
+    targets: &[LayerId],
+    area: IRect,
+    selection: Option<&procraft_engine::selection::Mask>,
+) -> Option<([f32; 4], Vec<Vec2>)> {
+    let (left, top) = (area.x0.max(0).cast_unsigned(), area.y0.max(0).cast_unsigned());
+    // what all of them hold together there
+    let mut pixels: Vec<u8> = Vec::new();
+    for id in targets {
+        let layer = canvas.read_layer_part(gpu, *id, area).ok()?;
+        if pixels.is_empty() {
+            pixels = layer;
+        } else {
+            for (p, q) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(layer.as_chunks::<4>().0) {
+                p[3] = p[3].max(q[3]);
+            }
+        }
+    }
+    // with a selection, only what it takes moves
+    let across = area.width().max(1) as usize;
+    if let Some(mask) = selection {
+        for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let at = (top as usize + i / across) * mask.width as usize + left as usize + i % across;
+            let m = mask.data.get(at).copied().unwrap_or(0);
+            px[3] = ((u16::from(px[3]) * u16::from(m) + 127) / 255) as u8;
+        }
+    }
+    content_shape(&pixels, area.width())
+}
+
 /// Whether `l` shows: it and every group it is in visible.
-fn shown(doc: &Document, l: &Layer) -> bool {
+pub(crate) fn shown(doc: &Document, l: &Layer) -> bool {
     l.visible && l.parent.and_then(|p| doc.layer(p)).is_none_or(|p| shown(doc, p))
 }
 
@@ -195,20 +304,134 @@ fn snap_bounds(
         .collect()
 }
 
+/// The affine map taking corners `from` to corners `to` (top left, top right, bottom right, bottom
+/// left): exact where they are a parallelogram moved as one, else what the top left, top right and
+/// bottom left corners say.
+fn corners_affine(from: [Vec2; 4], to: [Vec2; 4]) -> Option<Affine> {
+    let ([s0, s1, _, s3], [c0, c1, _, c3]) = (from, to);
+    let (u, v, u2, v2) = (s1 - s0, s3 - s0, c1 - c0, c3 - c0);
+    let det = u.x * v.y - u.y * v.x;
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return None;
+    }
+    // the linear part takes u to u2 and v to v2
+    let (ia, ib, ic, id) = (v.y / det, -u.y / det, -v.x / det, u.x / det);
+    let a = u2.x * ia + v2.x * ib;
+    let b = u2.y * ia + v2.y * ib;
+    let c = u2.x * ic + v2.x * id;
+    let d = u2.y * ic + v2.y * id;
+    let t = Affine { a, b, c, d, e: c0.x - (a * s0.x + c * s0.y), f: c0.y - (b * s0.x + d * s0.y) };
+    t.is_finite().then_some(t)
+}
+
+/// Whether transform `t` moved its content as `affine` (its corners' map) does: no warp, and the
+/// fourth corner where the other three put it (moved, scaled, turned or sheared, not distorted).
+fn kept_flat(t: &Transform, affine: Affine) -> bool {
+    t.warp().is_none() && affine.apply(t.source()[2]).distance(t.content()[2]) < FLAT_WITHIN
+}
+
+/// A point's way through a transform that bends its content: where a canvas point goes, and
+/// where one now came from.
+type Bend = (Box<dyn Fn(Vec2) -> Option<Vec2>>, Box<dyn Fn(Vec2) -> Option<Vec2>>);
+
+/// How transform `t` carries canvas points, as its preview carries pixels: through its warp's mesh
+/// over the source box, or the map from the source box to the distorted one; none if it has
+/// folded flat.
+fn bend_of(t: &Transform) -> Option<Bend> {
+    let [s0, s1, _, s3] = t.source();
+    let (across, down) = (s1 - s0, s3 - s0);
+    let (aa, dd) = (across.dot(across), down.dot(down));
+    if !(aa > 0.0 && dd > 0.0) {
+        return None;
+    }
+    if let Some(mesh) = t.warp() {
+        let forward = move |p: Vec2| {
+            let rel = p - s0;
+            let q = warp::point(&mesh, rel.dot(across) / aa, rel.dot(down) / dd);
+            q.is_finite().then_some(q)
+        };
+        let back = move |p: Vec2| warp::locate(&mesh, p).map(|(u, v)| s0 + across * u + down * v);
+        return Some((Box::new(forward), Box::new(back)));
+    }
+    let to = Homography::quad_to_quad(t.source(), t.content())?;
+    let from = to.inverse()?;
+    Some((Box::new(move |p| to.apply(p)), Box::new(move |p| from.apply(p))))
+}
+
 impl State {
     /// Ends an open transform: `commit` keeps it as one undo step, otherwise the layer is put back.
-    pub(crate) fn end_transform(&mut self, commit: bool) {
+    /// A plugin's layer's items are moved as items, by where the box's corners went, and the layer
+    /// laid again exactly.
+    pub(crate) fn end_transform(&mut self, mut commit: bool) {
         self.snap_pending = None;
+        if let Some((layer, ids, laid)) = self.transform_items.take()
+            && let Some(t) = self.transform.take()
+        {
+            let moved = corners_affine(t.source(), t.content()).filter(|_| commit);
+            if let Some(canvas) = self.canvas.as_mut() {
+                canvas.end_transform(false);
+            }
+            // its pixels back as they were: as its items were laid, if they were then
+            self.flush();
+            // the selection as it is again, where the transform took the items' own pixels
+            self.show_selection();
+            if laid {
+                self.trust_laid(layer);
+            }
+            if let Some(moved) = moved {
+                let name = match self.transform_mode {
+                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
+                    procraft_engine::transform::TransformMode::Distort if !kept_flat(&t, moved) => "distort transform",
+                    procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
+                    _ => "non-uniform transform",
+                };
+                if kept_flat(&t, moved) {
+                    self.move_taken_items(layer, Some(&ids), moved, name);
+                } else if let Some((forward, back)) = bend_of(&t) {
+                    // distorted or warped, as no one transform holds: each point carried as the
+                    // preview carried the pixels under it (once only its corners went: #451)
+                    self.bend_taken_items(layer, &ids, &*forward, &*back, name);
+                }
+            }
+            return;
+        }
         let within = if commit && self.transform.is_some() { self.changed_since_begin() } else { None };
-        if self.transform.take().is_some()
+        if let Some(t) = self.transform.take()
             && let Some(canvas) = self.canvas.as_mut()
         {
+            let moved = t.warp().is_some() || t.placed() != t.source();
+            if commit && moved && !self.keep_off_canvas {
+                // cut off as it moves (the setting off): paint kept off the canvas before goes too
+                canvas.drop_outside();
+            } else if commit && let Some(gpu) = &self.gpu {
+                let mesh = t.warp().map(|mesh| warp::triangles(&mesh, t.source(), MESH_STEPS));
+                let mapping = if let Some(vertices) = &mesh {
+                    Some(OutsideTransform::Mesh(vertices))
+                } else if t.placed() != t.source() {
+                    Homography::quad_to_quad(t.placed(), t.source())
+                        .and_then(|back| Some(OutsideTransform::Projective { forward: back.inverse()?, back }))
+                } else {
+                    None
+                };
+                if let Some(mapping) = mapping
+                    && let Err(e) =
+                        canvas.keep_outside(gpu, &self.doc, mapping, self.interpolation.into(), self.transform_visible)
+                {
+                    log::error!("couldn't keep the transform's off-canvas paint: {e}");
+                    if let Some(hooks) = &self.hooks {
+                        hooks.say(crate::tr(
+                            "The transform was cancelled because its off-canvas paint could not be kept.",
+                        ));
+                    }
+                    commit = false;
+                }
+            }
             if commit {
                 canvas.name_next_step(match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Freeform => "non-uniform transform",
-                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                    procraft_engine::transform::TransformMode::Distort => "distort transform",
-                    procraft_engine::transform::TransformMode::Warp => "warp transform",
+                    procraft_engine::transform::TransformMode::Freeform => crate::message!("non-uniform transform"),
+                    procraft_engine::transform::TransformMode::Uniform => crate::message!("uniform transform"),
+                    procraft_engine::transform::TransformMode::Distort => crate::message!("distort transform"),
+                    procraft_engine::transform::TransformMode::Warp => crate::message!("warp transform"),
                 });
             }
             match within {
@@ -227,13 +450,14 @@ impl State {
         canvas.changed_box(gpu).map(|b| b.unwrap_or(IRect::new(0, 0, 1, 1)))
     }
 
-    /// Redraws the layer with the content where the transform has it now.
+    /// Redraws the layer with the content where the transform has it now, from the pixels it
+    /// began with (however many changes it has had, each pixel is filtered once).
     fn show_transform(&mut self) {
         let (Some(t), Some(canvas)) = (self.transform.as_ref(), self.canvas.as_mut()) else { return };
         if let Some(mesh) = t.warp() {
             canvas.set_transform_mesh(&warp::triangles(&mesh, t.source(), MESH_STEPS), self.interpolation.into());
-        } else if let Some(to_source) = Homography::quad_to_quad(t.content(), t.source()) {
-            // each layer pixel looks up where it came from
+        } else if let Some(to_source) = Homography::quad_to_quad(t.placed(), t.source()) {
+            // each layer pixel looks up where it came from: a move lands on whole pixels
             canvas.set_transform(to_source.to_f32(), self.interpolation.into());
         }
     }
@@ -338,70 +562,103 @@ impl CanvasSession {
     /// Other changes to the artwork keep an open transform first; strokes are ignored while one is
     /// open.
     pub fn transform_begin(&self) -> Option<TransformBox> {
+        let begun = self.transform_begin_now();
+        let (moves, (shown, all)) = {
+            let st = self.shared.lock();
+            let moves = if begun.is_some() { st.edited_layers().len() } else { 0 };
+            (moves, crate::log_notes::layers_shown(&st.doc))
+        };
+        crate::trail::note(crate::trail::Act::TransformBegan, [moves as i64, shown as i64, all as i64]);
+        begun
+    }
+
+    /// [`CanvasSession::transform_begin`], before the trail notes it.
+    fn transform_begin_now(&self) -> Option<TransformBox> {
+        self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
         let current = st.doc.current();
-        let movable = |l: &Layer| !st.doc.is_locked(l.id) && l.visible && l.text.is_none();
-        // with layers picked, every paint layer chosen (those in a chosen group too) moves
+        // with layers picked or a group current, every paint layer chosen (those in a chosen
+        // group too) moves
         let chosen = st.doc.chosen();
-        let targets: Vec<LayerId> = if chosen.len() > 1 {
-            st.doc
-                .layers()
-                .iter()
-                .filter(|l| l.kind == LayerKind::Paint && movable(l))
-                .filter(|l| chosen.iter().any(|c| *c == l.id || st.doc.is_inside(l.id, *c)))
-                .map(|l| l.id)
-                .collect()
-        } else {
-            st.doc.layer(current).filter(|l| movable(l)).map(|_| current).into_iter().collect()
-        };
+        // a plugin's layer alone moves its items as items: those the selection takes
+        st.transform_items = None;
+        let shown = st.doc.layer(current).is_some_and(|l| l.visible) && !st.doc.is_locked(current);
+        // what the transform takes of the layers: as selected, or on a plugin's layer the pixels of
+        // the items the selection takes, whole (those it moves when it ends), and nothing besides:
+        // the box goes round them and they move as the box does, so what moves while it is open is
+        // what moves once it ends (#451)
+        let mut taken_pixels = None;
+        if chosen.len() <= 1 && st.plugin_layer_kind(current).is_some() && shown {
+            let taken = st.taken_items(current).unwrap_or_default();
+            let ids: Vec<u32> = taken.iter().filter_map(|i| i.id).collect();
+            if ids.is_empty() {
+                return None;
+            }
+            st.transform_items = Some((current, ids, false));
+            // (with nothing selected every item is taken: the whole layer moves, as it is)
+            if st.selection.is_some() {
+                let (width, height) = (st.doc.width(), st.doc.height());
+                let Some(pixels) = crate::plugin_layers::items_mask(&taken, width, height, TAKEN_EDGE) else {
+                    st.transform_items = None;
+                    return None;
+                };
+                taken_pixels = Some(pixels);
+            }
+        }
+        let targets = st.edited_layers_but(|id| st.transform_items.as_ref().is_some_and(|(items, ..)| *items == id));
         if targets.is_empty() {
+            st.transform_items = None;
             return None;
         }
         st.flush();
+        if let Some((layer, ..)) = st.transform_items {
+            let laid = st.laid_current(layer);
+            if let Some(items) = st.transform_items.as_mut() {
+                items.2 = laid;
+            }
+        }
         let (width, height) = (st.doc.width(), st.doc.height());
         let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
-        // only where they are painted (and the selection takes) is read back; all of them where
-        // the GPU can't tell
-        let boxes = canvas.painted_boxes(gpu, &targets);
-        let full = IRect::from_size(width, height);
-        let mut area = boxes
-            .iter()
-            .copied()
-            .collect::<Option<Vec<_>>>()
-            .map_or(full, |b| b.into_iter().reduce(IRect::union).unwrap_or(IRect::EMPTY));
-        if let Some(taken) = st.selection.as_ref().and_then(crate::layer_ops::mask_rect) {
-            area = area.intersect(taken);
+        // (the canvas's selection is what the transform cuts out: the items' pixels until it ends)
+        let takes = taken_pixels.as_ref().or(st.selection.as_ref());
+        if let Some(pixels) = &taken_pixels {
+            canvas.set_selection(gpu, Some(&pixels.data));
         }
-        if area.is_empty() {
+        let area = transform_area(canvas, gpu, &targets, takes, (width, height));
+        let outside = if takes.is_none() && st.transform_items.is_none() {
+            targets
+                .iter()
+                .filter_map(|&id| st.doc.layer(id)?.outside.as_ref())
+                .map(|p| p.bounds())
+                .reduce(IRect::union)
+                .unwrap_or(IRect::EMPTY)
+        } else {
+            IRect::EMPTY
+        };
+        let shape = (!area.is_empty()).then(|| targets_shape(canvas, gpu, &targets, area, takes)).flatten();
+        if shape.is_none() && outside.is_empty() {
+            if taken_pixels.is_some() {
+                canvas.set_selection(gpu, st.selection.as_ref().filter(|m| !m.is_empty()).map(|m| m.data.as_slice()));
+            }
             return None;
         }
-        // what all of them hold together there
-        let mut pixels: Vec<u8> = Vec::new();
-        for id in &targets {
-            let layer = canvas.read_layer_part(gpu, *id, area).ok()?;
-            if pixels.is_empty() {
-                pixels = layer;
-            } else {
-                for (p, q) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(layer.as_chunks::<4>().0) {
-                    p[3] = p[3].max(q[3]);
-                }
-            }
-        }
-        // with a selection, only what it takes moves
-        let (left, top, across) = (area.x0.max(0) as usize, area.y0.max(0) as usize, area.width().max(1) as usize);
-        if let Some(mask) = st.selection.as_ref() {
-            for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let at = (top + i / across) * mask.width as usize + left + i % across;
-                let m = mask.data.get(at).copied().unwrap_or(0);
-                px[3] = ((u16::from(px[3]) * u16::from(m) + 127) / 255) as u8;
-            }
-        }
-        let ([x, y, w, h], hull) = content_shape(&pixels, area.width())?;
         let corner = Vec2::new(area.x0 as f32, area.y0 as f32);
-        let (x, y, hull) = (x + corner.x, y + corner.y, hull.into_iter().map(|p| p + corner).collect());
+        let (painted, mut hull) = shape.map_or((IRect::EMPTY, Vec::new()), |([x, y, w, h], hull)| {
+            let (x, y) = (x + corner.x, y + corner.y);
+            (
+                IRect::new(x as i32, y as i32, (x + w) as i32, (y + h) as i32),
+                hull.into_iter().map(|p| p + corner).collect(),
+            )
+        });
+        let whole = painted.union(outside);
+        if !outside.is_empty() {
+            let (x, y, right, bottom) = (outside.x0 as f32, outside.y0 as f32, outside.x1 as f32, outside.y1 as f32);
+            hull.extend([Vec2::new(x, y), Vec2::new(right, y), Vec2::new(right, bottom), Vec2::new(x, bottom)]);
+            hull = convex_hull(&hull);
+        }
         // the other layers shown are snapped onto by their bounds: found now with snapping on,
         // else when it comes on (each layer read on the GPU, most transforms needn't)
         let bounds =
@@ -410,7 +667,8 @@ impl CanvasSession {
         // each layer's mask moves with it (the box is the layers' own)
         let moved: Vec<LayerId> = targets.iter().flat_map(|&t| std::iter::once(t).chain(st.doc.mask_of(t))).collect();
         canvas.begin_transform_layers(&moved);
-        let mut t = Transform::new(x, y, w, h, hull);
+        let mut t = Transform::new(whole.x0 as f32, whole.y0 as f32, whole.width() as f32, whole.height() as f32, hull);
+        st.transform_visible = painted;
         t.set_snap_targets(&bounds);
         st.transform = Some(t);
         st.scene_flat_for_tool();
@@ -423,11 +681,15 @@ impl CanvasSession {
     /// the layer is empty.
     pub fn transform_refusal(&self) -> String {
         let st = self.shared.lock();
-        let text = st.doc.layer(st.doc.current()).is_some_and(|l| l.text.is_some());
-        if text {
+        let current = st.doc.layer(st.doc.current());
+        if current.is_some_and(|l| l.text.is_some()) {
             "Rasterize the text to transform it"
+        } else if current.is_some_and(|l| l.plugin.is_some()) {
+            "Rasterize the layer to transform it"
         } else if st.selection.is_some() {
             "Nothing is selected on this layer"
+        } else if current.is_some_and(|l| l.kind == LayerKind::Group) {
+            "This group is empty"
         } else {
             "This layer is empty"
         }
@@ -562,6 +824,12 @@ impl CanvasSession {
         st.transform_box()
     }
 
+    /// Whether paint a transform moves off the canvas is kept with its layer, to come back as it
+    /// is moved in again (saved with the artwork); off, it is cut off at the canvas's edge.
+    pub fn set_keep_off_canvas_paint(&self, on: bool) {
+        self.shared.lock().keep_off_canvas = on;
+    }
+
     /// How the transformed pixels are resampled; redrawn at once.
     pub fn transform_set_interpolation(&self, interpolation: Interpolation) {
         let mut guard = self.shared.lock();
@@ -574,23 +842,23 @@ impl CanvasSession {
     }
 
     /// Ends the transform: `commit` keeps it as one undo step, otherwise the layer is put back.
+    /// Kept, it ends the selection too, in the same step (undoing it brings the selection back).
     pub fn transform_end(&self, commit: bool) {
+        self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if let Some(t) = st.transform.as_ref() {
-            // a selection moves with what it took
-            let moved = match (commit, st.selection.as_ref()) {
-                (true, Some(mask)) => match t.warp() {
-                    Some(mesh) => Some(mask.warped(&warp::triangles(&mesh, t.source(), MESH_STEPS))),
-                    None => Homography::quad_to_quad(t.content(), t.source()).map(|h| mask.moved(|p| h.apply(p))),
-                },
-                _ => None,
-            };
+        if st.transform.is_some() {
+            let (shown, all) = crate::log_notes::layers_shown(&st.doc);
+            crate::trail::note(crate::trail::Act::TransformEnded, [i64::from(commit), shown as i64, all as i64]);
+            st.flush();
+            let steps = |st: &State| st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+            let before = steps(st);
             st.end_transform(commit);
             st.flush();
-            if let Some(moved) = moved {
-                let before = st.selection.replace(moved);
-                st.record_selection(before, "move");
+            if commit && st.selection.is_some() {
+                let made =
+                    st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step).filter(|_| steps(st) > before);
+                st.drop_selection_with_step(made);
             }
             st.revision += 1;
             st.scene_back_from_tool();
@@ -600,21 +868,26 @@ impl CanvasSession {
 
     /// The view as six numbers `[a, b, c, d, e, f]`: canvas pixel (x, y) is shown at window pixel
     /// (a·x + c·y + e, b·x + d·y + f). The identity before the canvas is shown.
+    ///
+    /// Asked each frame while the view settles, it never waits long on the canvas (see
+    /// [`crate::Shared::read_seen`]).
     pub fn view_matrix(&self) -> Vec<f32> {
-        let st = self.shared.lock();
-        let m = st.view.map_or(Affine::IDENTITY, |v| v.to_screen());
-        vec![m.a, m.b, m.c, m.d, m.e, m.f]
+        let read = |st: &crate::State| {
+            let m = st.view.map_or(Affine::IDENTITY, |v| v.to_screen());
+            vec![m.a, m.b, m.c, m.d, m.e, m.f]
+        };
+        self.shared.read_seen(read, |seen| &mut seen.view_matrix)
     }
 
-    /// The view the canvas opens with in a window of `width` × `height` pixels (as it was left,
-    /// else fitted), as [`CanvasSession::view_matrix`] gives it; once shown, the view it has.
+    /// The view the canvas opens with in a window of `width` × `height` pixels (fitted, turned as
+    /// the gallery shows it), as [`CanvasSession::view_matrix`] gives it; once shown, the view it
+    /// has.
     pub fn opening_view_matrix(&self, width: u32, height: u32) -> Vec<f32> {
         let st = self.shared.lock();
         let window = (width.max(1), height.max(1));
         let view = st.view.unwrap_or_else(|| {
-            st.saved_view.and_then(|v| v.view(window)).unwrap_or_else(|| {
-                procraft_engine::view::View::fit_inside((st.doc.width(), st.doc.height()), window, st.fit_insets)
-            })
+            let canvas = (st.doc.width(), st.doc.height());
+            procraft_engine::view::View::fit_turned(canvas, window, st.kept_clear(), i32::from(st.turns))
         });
         let m = view.to_screen();
         vec![m.a, m.b, m.c, m.d, m.e, m.f]
@@ -732,11 +1005,192 @@ mod handles {
     use super::*;
 
     #[test]
+    fn transforms_filter_bilinear_until_another_is_chosen() {
+        let s = CanvasSession::new(32, 32);
+        assert_eq!(s.shared.lock().interpolation, Interpolation::Bilinear);
+    }
+
+    #[test]
     fn a_transform_that_cannot_begin_says_why() {
         let s = CanvasSession::new(32, 32);
         assert_eq!(s.transform_refusal(), "This layer is empty");
         s.select_invert();
         assert_eq!(s.transform_refusal(), "Nothing is selected on this layer");
+    }
+
+    /// A layer's 8 × 8 pixels at 18..26 on a 64 × 64 canvas with a GPU, shown; moved across by
+    /// `mov`, read by `pixels`, and the paint its layer keeps off the canvas.
+    struct OffCanvas {
+        gpu: procraft_gpu::Gpu,
+        side: u32,
+    }
+
+    impl OffCanvas {
+        fn new() -> Option<Self> {
+            Some(Self { gpu: procraft_gpu::Gpu::headless().ok()?, side: 64 })
+        }
+
+        fn show(&self, s: &CanvasSession) {
+            let mut st = s.shared.lock();
+            st.window_size = (self.side, self.side);
+            st.view = Some(procraft_engine::view::View::fit((self.side, self.side), (self.side, self.side)));
+            st.gpu = Some(self.gpu.clone());
+            st.ensure_canvas();
+        }
+
+        fn painted(&self) -> std::sync::Arc<CanvasSession> {
+            let s = CanvasSession::new(self.side, self.side);
+            self.show(&s);
+            let mut st = s.shared.lock();
+            let id = st.doc.current();
+            st.canvas.as_mut().unwrap().put_layer_region(id, 18, 18, 8, 8, [220, 60, 10, 255].repeat(64));
+            drop(st);
+            s
+        }
+
+        fn pixels(&self, s: &CanvasSession) -> Vec<u8> {
+            let mut st = s.shared.lock();
+            st.flush();
+            st.canvas.as_ref().unwrap().read_layer(&self.gpu, st.doc.current()).unwrap()
+        }
+
+        fn mov(&self, s: &CanvasSession, from: f32, to: f32) {
+            s.transform_grab(TransformHandle::Move, from, 22.0);
+            s.transform_drag(to, 22.0).unwrap();
+            s.transform_release().unwrap();
+            s.transform_end(true);
+        }
+
+        fn kept(s: &CanvasSession) -> bool {
+            let st = s.shared.lock();
+            st.doc.layer(st.doc.current()).unwrap().outside.is_some()
+        }
+    }
+
+    fn shown(pixels: &[u8]) -> usize {
+        pixels.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count()
+    }
+
+    /// The setting off (as it starts), paint moved off the canvas is cut off as ever: moved back,
+    /// only what stayed on comes back, and the artwork's files are as they were without it.
+    #[test]
+    fn paint_moved_off_the_canvas_is_cut_off_with_the_setting_off() {
+        let Some(t) = OffCanvas::new() else { return };
+        let s = t.painted();
+        assert_eq!(shown(&t.pixels(&s)), 64);
+        s.transform_begin().unwrap();
+        t.mov(&s, 22.0, 63.0);
+        assert_eq!(shown(&t.pixels(&s)), 40);
+        assert!(!OffCanvas::kept(&s));
+        s.transform_begin().unwrap();
+        t.mov(&s, 63.0, 22.0);
+        assert_eq!(shown(&t.pixels(&s)), 40, "cut off, as without the setting");
+        let dir = std::env::temp_dir().join(format!("procraft-off-canvas-off-{}", std::process::id()));
+        s.save(dir.to_string_lossy().into_owned()).unwrap();
+        let json = std::fs::read_to_string(dir.join("artwork.json")).unwrap();
+        let outside_files = std::fs::read_dir(dir.join("layers"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "outside"))
+            .count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!json.contains("\"outside\""), "{json}");
+        assert!(json.contains("\"version\":1"), "{json}");
+        assert_eq!(outside_files, 0);
+        assert_eq!(t.gpu.errors(), 0, "GPU validation errors");
+    }
+
+    /// The setting on, paint moved off the canvas comes back whole: moved part way and back, undone
+    /// and redone, all the way off and saved, opened and brought back, warped off and back; a flip
+    /// of the canvas cuts it off (undone with it). Its artwork stays one earlier versions open, and
+    /// one whose off-canvas file is damaged or gone opens without it.
+    #[test]
+    fn paint_moved_off_the_canvas_can_be_brought_back_after_opening() {
+        let Some(t) = OffCanvas::new() else { return };
+        let s = t.painted();
+        s.set_keep_off_canvas_paint(true);
+        let original = t.pixels(&s);
+        assert_eq!(shown(&original), 64);
+        s.transform_begin().unwrap();
+        t.mov(&s, 22.0, 63.0);
+        let partial = t.pixels(&s);
+        assert_eq!(shown(&partial), 40);
+        s.transform_begin().unwrap();
+        t.mov(&s, 63.0, 22.0);
+        assert!(t.pixels(&s) == original);
+        s.undo().unwrap();
+        assert!(t.pixels(&s) == partial);
+        s.redo().unwrap();
+        assert!(t.pixels(&s) == original);
+
+        s.transform_begin().unwrap();
+        t.mov(&s, 22.0, -9978.0);
+        assert!(t.pixels(&s).iter().all(|&v| v == 0));
+        assert!(OffCanvas::kept(&s));
+        s.flip_canvas(true);
+        assert!(!OffCanvas::kept(&s), "a flip of the canvas cuts it off");
+        s.undo().unwrap();
+        assert!(OffCanvas::kept(&s), "undone with it");
+
+        let dir = std::env::temp_dir().join(format!("procraft-transform-outside-{}", std::process::id()));
+        let folder = dir.to_string_lossy().into_owned();
+        s.save(folder.clone()).unwrap();
+        let opened = CanvasSession::open(folder.clone()).unwrap();
+        t.show(&opened);
+        opened.set_keep_off_canvas_paint(true);
+        let outside = opened.transform_begin();
+        assert!(outside.is_some(), "a layer with paint entirely outside must still be transformable");
+        t.mov(&opened, -9978.0, 22.0);
+        assert!(t.pixels(&opened) == original);
+
+        opened.transform_begin().unwrap();
+        opened.transform_set_kind(TransformKind::Warp).unwrap();
+        t.mov(&opened, 10.0, 86.0);
+        assert!(t.pixels(&opened).iter().all(|&v| v == 0));
+        opened.transform_set_kind(TransformKind::Freeform);
+        opened.transform_begin().unwrap();
+        t.mov(&opened, 98.0, 22.0);
+        assert!(t.pixels(&opened) == original);
+
+        // saved part way off: still the format earlier versions open (the paint off the canvas
+        // named under a field they pass over, in a file of its own)
+        opened.transform_begin().unwrap();
+        t.mov(&opened, 22.0, 63.0);
+        assert!(t.pixels(&opened) == partial);
+        opened.save(folder.clone()).unwrap();
+        let json = std::fs::read_to_string(dir.join("artwork.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(file["version"], 1);
+        assert_eq!(file["outside"].as_array().map(Vec::len), Some(1), "{json}");
+        let kept: Vec<_> = std::fs::read_dir(dir.join("layers"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "outside"))
+            .collect();
+        assert_eq!(kept.len(), 1, "the earlier save's file goes once no longer named");
+        // read as a reader that knows nothing of it does: the art as it shows
+        std::fs::write(dir.join("artwork.json"), json.replace("\"outside\"", "\"unknown_to_it\"")).unwrap();
+        let older = CanvasSession::open(folder.clone()).unwrap();
+        t.show(&older);
+        assert!(t.pixels(&older) == partial);
+        assert!(!OffCanvas::kept(&older));
+        // its off-canvas file damaged, then gone: the art opens without that paint
+        std::fs::write(dir.join("artwork.json"), &json).unwrap();
+        let mut damaged = std::fs::read(&kept[0]).unwrap();
+        let mid = damaged.len() / 2;
+        damaged[mid] ^= 0x5a;
+        std::fs::write(&kept[0], &damaged).unwrap();
+        let reopened = CanvasSession::open(folder.clone()).unwrap();
+        t.show(&reopened);
+        assert!(t.pixels(&reopened) == partial);
+        assert!(!OffCanvas::kept(&reopened));
+        std::fs::remove_file(&kept[0]).unwrap();
+        let reopened = CanvasSession::open(folder).unwrap();
+        t.show(&reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(t.pixels(&reopened) == partial);
+        assert_eq!(t.gpu.errors(), 0, "GPU validation errors");
     }
 
     #[test]

@@ -42,36 +42,36 @@ pub enum Adjustment {
 
 /// Each adjustment: its name, whether its amount is swiped, and its amount when first painted on.
 const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 30] = [
-    (Adjustment::Hsb, "Hue, Saturation, Brightness", false, None),
-    (Adjustment::BrightnessContrast, "Brightness & Contrast", false, None),
-    (Adjustment::BlackAndWhite, "Black & White", false, None),
-    (Adjustment::ColorOffset, "Color Offset", false, None),
-    (Adjustment::Exposure, "Exposure", false, None),
-    (Adjustment::Tritone, "Tritone", false, None),
-    (Adjustment::Vibrance, "Vibrance", false, None),
-    (Adjustment::ColorBalance, "Color Balance", false, None),
-    (Adjustment::Curves, "Curves", false, None),
-    (Adjustment::GradientMap, "Gradient Map", true, None),
-    (Adjustment::GaussianBlur, "Gaussian Blur", true, Some(0.6)),
-    (Adjustment::MotionBlur, "Motion Blur", true, Some(0.6)),
-    (Adjustment::PerspectiveBlur, "Perspective Blur", true, Some(0.4)),
-    (Adjustment::UnsharpMask, "Unsharp Mask", false, None),
-    (Adjustment::FastLensBlur, "Fast Lens Blur", false, None),
-    (Adjustment::CameraLensBlur, "Camera Lens Blur", false, None),
-    (Adjustment::Noise, "Noise", true, Some(0.69)),
-    (Adjustment::Sharpen, "Sharpen", true, Some(0.4)),
-    (Adjustment::Bloom, "Bloom", true, Some(0.5)),
-    (Adjustment::Glitch, "Glitch", true, Some(0.5)),
-    (Adjustment::Halftone, "Halftone", true, Some(0.12)),
-    (Adjustment::ChromaticAberration, "Chromatic Aberration", true, Some(1.0)),
-    (Adjustment::Liquify, "Liquify", false, None),
-    (Adjustment::Clone, "Clone", false, None),
-    (Adjustment::Plugin, "Plugin", false, None),
-    (Adjustment::DeepGlow, "Deep Glow", true, Some(1.0)),
-    (Adjustment::DropShadow, "Drop Shadow", false, None),
-    (Adjustment::LongShadow, "Long Shadow", false, None),
-    (Adjustment::Repeater, "Repeater", false, None),
-    (Adjustment::Threshold, "Threshold", false, None),
+    (Adjustment::Hsb, crate::message!("Hue, Saturation, Brightness"), false, None),
+    (Adjustment::BrightnessContrast, crate::message!("Brightness & Contrast"), false, None),
+    (Adjustment::BlackAndWhite, crate::message!("Black & White"), false, None),
+    (Adjustment::ColorOffset, crate::message!("Color Offset"), false, None),
+    (Adjustment::Exposure, crate::message!("Exposure"), false, None),
+    (Adjustment::Tritone, crate::message!("Tritone"), false, None),
+    (Adjustment::Vibrance, crate::message!("Vibrance"), false, None),
+    (Adjustment::ColorBalance, crate::message!("Color Balance"), false, None),
+    (Adjustment::Curves, crate::message!("Curves"), false, None),
+    (Adjustment::GradientMap, crate::message!("Gradient Map"), true, None),
+    (Adjustment::GaussianBlur, crate::message!("Gaussian Blur"), true, Some(0.6)),
+    (Adjustment::MotionBlur, crate::message!("Motion Blur"), true, Some(0.6)),
+    (Adjustment::PerspectiveBlur, crate::message!("Perspective Blur"), true, Some(0.4)),
+    (Adjustment::UnsharpMask, crate::message!("Unsharp Mask"), false, None),
+    (Adjustment::FastLensBlur, crate::message!("Fast Lens Blur"), false, None),
+    (Adjustment::CameraLensBlur, crate::message!("Camera Lens Blur"), false, None),
+    (Adjustment::Noise, crate::message!("Noise"), true, Some(0.69)),
+    (Adjustment::Sharpen, crate::message!("Sharpen"), true, Some(0.4)),
+    (Adjustment::Bloom, crate::message!("Bloom"), true, Some(0.5)),
+    (Adjustment::Glitch, crate::message!("Glitch"), true, Some(0.5)),
+    (Adjustment::Halftone, crate::message!("Halftone"), true, Some(0.12)),
+    (Adjustment::ChromaticAberration, crate::message!("Chromatic Aberration"), true, Some(1.0)),
+    (Adjustment::Liquify, crate::message!("Liquify"), false, None),
+    (Adjustment::Clone, crate::message!("Clone"), false, None),
+    (Adjustment::Plugin, crate::message!("Plugin"), false, None),
+    (Adjustment::DeepGlow, crate::message!("Deep Glow"), true, Some(1.0)),
+    (Adjustment::DropShadow, crate::message!("Drop Shadow"), false, None),
+    (Adjustment::LongShadow, crate::message!("Long Shadow"), false, None),
+    (Adjustment::Repeater, crate::message!("Repeater"), false, None),
+    (Adjustment::Threshold, crate::message!("Threshold"), false, None),
 ];
 
 fn entry(a: Adjustment) -> (Adjustment, &'static str, bool, Option<f32>) {
@@ -81,7 +81,7 @@ fn entry(a: Adjustment) -> (Adjustment, &'static str, bool, Option<f32>) {
 /// What the menu calls it.
 #[uniffi::export]
 pub fn adjustment_label(adjustment: Adjustment) -> String {
-    entry(adjustment).1.to_owned()
+    crate::tr(entry(adjustment).1).to_owned()
 }
 
 /// Whether its amount is swiped across the canvas.

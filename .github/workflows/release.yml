@@ -3,7 +3,12 @@
 # GitHub and publish the draft) of:
 #
 #   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
-#   procraft-<version>-android-arm32.apk          32-bit ARM tablets, signed likewise
+#   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
+#   procraft-pocket-<pocket version>-android-arm64.apk                ProCraft Pocket, the phone download
+#   procraft-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (the app's pocket flavor), the same
+#                                                 two, signed likewise; at Pocket's own version
+#                                                 (pocket/android/version.properties), a nightly's
+#                                                 date and number added (0.0.1-alpha-nightly.20261211.1)
 #   procraft-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
 #   procraft-<version>-windows-x64-portable.zip   the desktop app to run from anywhere
 #   procraft-<version>-windows-arm64.msi          the same for Windows on ARM (Snapdragon PCs)
@@ -11,19 +16,41 @@
 #   procraft-<version>-linux-x86_64.AppImage      any distro (packaging/linux)
 #   procraft-<version>-linux-x86_64.deb           Debian, Ubuntu and the like
 #   procraft-<version>-linux-x86_64.tar.gz        the plain tree
+#   procraft-<version>-linux-aarch64.AppImage     the same three for 64-bit ARM (Raspberry Pi 4 and 5,
+#   procraft-<version>-linux-aarch64.deb          ARM laptops and boards)
+#   procraft-<version>-linux-aarch64.tar.gz
 #   procraft-<version>-macos-universal.dmg        Apple silicon and Intel Macs (packaging/macos):
 #                                                 signed with a Developer ID and notarized when
 #                                                 the APPLE_* secrets exist, else ad hoc
+#   procraft-<version>-ipados-unsigned.ipa        the iPad app (ios/), unsigned: sideloading tools
+#                                                 (AltStore, SideStore, Sideloadly) sign it with the
+#                                                 user's own Apple ID
 #   SHA256SUMS.txt                                each file's SHA-256
 #
-# The Mac file is built on the public repository alone (a private one pays for macOS runners'
-# minutes, ten times Linux's), and only once the repository's variable RELEASE_MAC is true. While
-# it is new, its failing leaves its file out rather than holding up the release; so does Windows
-# on ARM's.
+# The Mac and iPad files are built on the public repository alone (a private one pays for macOS
+# runners' minutes, ten times Linux's), and only once the repository's variables RELEASE_MAC and
+# RELEASE_IPAD are true. While they are new, their failing leaves their files out rather than
+# holding up the release; so do Windows on ARM's and Linux on ARM's (also built on the public
+# repository alone).
 #
-# A manual run (Actions › Release › Run workflow) is a dry run: it builds them at the version in
-# gradle.properties and keeps them as the run's artifacts, and releases nothing. It also builds
-# the iPad app's unsigned .ipa (ios/), which stays out of releases until that app is finished.
+# A nightly: push a tag v<version>-nightly.<YYYYMMDD>.<n>, the version in gradle.properties, the day
+# it is built and that day's build number, 1 for the first (`git tag v0.0.8-beta-nightly.20261205.1`
+# and push it). It is built as a release is, every platform, with the release key, and drafted the
+# same way, but as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
+# the run writes itself: one line linking to the commits since the tag before it, a nightly or a
+# release (packaging/nightly-notes.sh). Its files are procraft-<version>-nightly.<date>.<n>-...
+# gradle.properties keeps <version> and the version code: only the build carries the nightly's
+# name (the Android version name, About and the log on every platform), so it installs over the
+# release it was built from, and the next release installs over it. Nightlies are how fixes reach
+# testers between releases, in place of the hand-run test builds below. None is ever deleted.
+# packaging/release-name.sh checks the tag (packaging/release-test.sh tests it and the notes).
+#
+# A manual run (Actions › Release › Run workflow) is a dry run, a test build: it builds them at the
+# version in gradle.properties (the iPad's whatever RELEASE_IPAD says) and keeps them as the run's
+# artifacts, and releases nothing. Nightlies replace these for testers, but it still works. It also
+# signs the iPad app with the team's certificate and profile when the IOS_* secrets exist
+# (procraft-<version>-ipados.ipa), for testers whose devices the profile lists; that one is never
+# released.
 name: Release
 
 on:
@@ -46,27 +73,50 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
-  apk:
-    name: APK
+  stock-quick-looks:
+    name: Render bundled brush previews
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-stock-quick-looks
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Pack stock Quick Look PNGs
+        run: cargo run --locked -p procraft-core --example stock_quick_looks -- "$RUNNER_TEMP/quick-look.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: ${{ runner.temp }}/quick-look.zip
+          if-no-files-found: error
+
+  apk:
+    needs: stock-quick-looks
+    name: APK
+    runs-on: ubuntu-24.04
+    outputs:
+      title: ${{ steps.v.outputs.title }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
 
       - id: v
         name: Resolve version
+        # the tag must be the version gradle.properties names, or a nightly of it
         run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties)"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          if ! printf '%s' "$v" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
-            echo "::error::'$v' is not a version like 1.2.3 or 1.2.3-beta"
-            exit 1
-          fi
-          # the tag must be the version gradle.properties names
-          if [ "$v" != "$listed" ]; then
-            echo "::error::the tag is v$v but gradle.properties says procraft.version=$listed: set it (and procraft.versionCode) before tagging"
-            exit 1
-          fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
+          bash packaging/release-name.sh "$GITHUB_OUTPUT"
+          v="$(sed -n 's/^version=//p' "$GITHUB_OUTPUT")"
           echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-java@v4
@@ -85,7 +135,8 @@ jobs:
 
       - name: Install cargo-ndk and the Android NDK
         run: |
-          cargo install cargo-ndk --version "^4" --locked
+          # the version F-Droid's build of the same tag installs, so its APKs come out the same as ours
+          cargo install cargo-ndk --version 4.1.2 --locked
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >>"$GITHUB_ENV"
 
@@ -114,9 +165,18 @@ jobs:
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          for build in arm64-v8a:arm64 armeabi-v7a:arm32; do
-            ./gradlew --no-daemon :app:assembleRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION"
-            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a; do
+            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION"
+            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
+          done
+          # ProCraft Pocket, the app's pocket flavor (both interfaces, a first start on the phone's):
+          # its own app ID and version, a nightly's date and number added as the tablet app's are,
+          # and the same key
+          pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
+          case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a; do
+            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Ppocket.version=$pocket"
+            cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
           done
 
       - name: APK
@@ -146,6 +206,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.p12"
 
   desktop:
+    needs: stock-quick-looks
     name: Desktop (${{ matrix.name }})
     strategy:
       matrix:
@@ -163,6 +224,10 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
 
       - id: v
         name: Resolve version
@@ -191,6 +256,8 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: ./packaging/windows/package.ps1
 
       - name: Install nfpm
@@ -198,12 +265,16 @@ jobs:
         run: |
           curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_x86_64.tar.gz | tar -xz -C "$RUNNER_TEMP" nfpm
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
-          sudo apt-get install -y --no-install-recommends desktop-file-utils >/dev/null
+          sudo apt-get update >/dev/null
+          # WebKitGTK's headers for the web view library
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libwebkit2gtk-4.1-dev >/dev/null
 
       - name: Package for Linux
         if: runner.os == 'Linux'
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: bash packaging/linux/package.sh
 
       - name: Files
@@ -216,6 +287,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    needs: stock-quick-looks
     name: Desktop (macos-universal)
     # only once the Mac app is to ship: the repository's variable RELEASE_MAC set to true
     if: ${{ !github.event.repository.private && vars.RELEASE_MAC == 'true' }}
@@ -225,6 +297,10 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
 
       - id: v
         name: Resolve version
@@ -255,6 +331,8 @@ jobs:
       - name: Package for macOS
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: bash packaging/macos/package.sh
 
       - name: Remove the signing keychain and key
@@ -270,16 +348,22 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # the iPad app is unfinished: built on manual runs only, never released
+  # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
   ipados:
-    name: iPadOS (unsigned IPA)
-    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' }}
+    needs: stock-quick-looks
+    name: iPadOS (IPA)
+    # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
+    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
     continue-on-error: true
     runs-on: macos-15
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
 
       - id: v
         name: Resolve version
@@ -303,19 +387,50 @@ jobs:
       - name: Build the IPA
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          # the Recent artwork widget comes along once the repository's variable IPAD_WIDGET is
+          # true (its signing set up: ios/widget.yml)
+          PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
         run: bash ios/build-ipa.sh
 
+      - name: Sign the IPA for testers
+        # manual runs only, never released: it installs on the profile's devices alone. Without
+        # the secrets (forks, before they are set) nothing is signed; a failed signing leaves the
+        # unsigned .ipa as it is
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          SIGNED_DIST: ${{ github.workspace }}/signed
+          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          IOS_WIDGET_PROVISIONING_PROFILE: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE }}
+        run: bash ios/sign-ipa.sh
+
       - name: Files
-        run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
+        run: ls -l dist signed 2>/dev/null >>"$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ipados-unreleased
+          name: release-ipados
           path: dist/*
           if-no-files-found: error
 
+      # kept apart from the release files, and briefly: it carries the team's certificate and the
+      # profile's device list
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          name: ipados-signed-for-testers
+          path: signed/*
+          if-no-files-found: ignore
+          retention-days: 3
+
   # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
   windows-arm64:
+    needs: stock-quick-looks
     name: Desktop (windows-arm64)
     runs-on: windows-2025
     continue-on-error: true
@@ -326,6 +441,10 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
 
       - id: v
         name: Resolve version
@@ -353,6 +472,8 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
           ARCH: arm64
         run: ./packaging/windows/package.ps1
 
@@ -365,11 +486,68 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
+  # one has no ARM runners on its plan); an older Ubuntu, as for x86_64, for glibc 2.35 or newer
+  linux-aarch64:
+    needs: stock-quick-looks
+    name: Desktop (linux-aarch64)
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-22.04-arm
+    continue-on-error: true
+    env:
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - id: v
+        name: Resolve version
+        run: |
+          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
+          echo "version=$v" >>"$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-desktop-linux-aarch64
+
+      - name: Install nfpm
+        run: |
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_arm64.tar.gz | tar -xz -C "$RUNNER_TEMP" nfpm
+          sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
+          sudo apt-get update >/dev/null
+          # WebKitGTK's headers for the web view library
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libwebkit2gtk-4.1-dev >/dev/null
+
+      # the AppImage, .deb and .tar.gz for aarch64 (package.sh builds for the machine it runs on)
+      - name: Package for Linux on ARM
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+        run: bash packaging/linux/package.sh
+
+      - name: Files
+        run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-linux-aarch64
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: GitHub Release
-    needs: [apk, desktop, windows-arm64, macos, ipados]
-    # the Mac and Windows on ARM jobs may have been skipped (a private repository) or left out
-    # their files; the iPad's is skipped
+    needs: [apk, desktop, windows-arm64, linux-aarch64, macos, ipados]
+    # the Mac, iPad, Windows on ARM and Linux on ARM jobs may have been skipped (a private
+    # repository, their variables unset) or left out their files
     if: ${{ github.ref_type == 'tag' && !cancelled() && needs.apk.result == 'success' && needs.desktop.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -377,7 +555,16 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
+      TITLE: ${{ needs.apk.outputs.title }}
+      PRERELEASE: ${{ needs.apk.outputs.prerelease }}
     steps:
+      # a nightly's notes name the tag before it: the history and the tags, no files' history
+      - uses: actions/checkout@v4
+        if: ${{ needs.apk.outputs.prerelease == 'true' }}
+        with:
+          fetch-depth: 0
+          filter: tree:0
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -389,5 +576,13 @@ jobs:
 
       - name: Draft the release
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
-          echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          if [ "$PRERELEASE" = true ]; then
+            # a nightly: a pre-release, never the latest, its notes the one line linking to the
+            # commits since the tag before it
+            bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
+            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Draft pre-release **$GITHUB_REF_NAME** is ready, its notes written: publish it." >>"$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
+            echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          fi

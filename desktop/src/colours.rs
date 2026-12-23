@@ -4,16 +4,20 @@
 //! colour's companions; Value: number sliders and the hex code), the history, the default
 //! palette's swatches and the mode tabs.
 
+use procraft_core::tr;
+
+use crate::scroll::{ScrollArea, ScrollOffset};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use procraft_core::{
-    CanvasSession, ColourHistory, HueControl, Palettes, SLIDER_HUES, colours_in_p3, disc_picture, disc_to_square,
-    harmony_wheel, hue_at, hue_position, p3_hsv_of, p3_hsv_to_rgb, square_to_disc,
+    CanvasSession, ColourHistory, ColourModel, ColourPlace, HueControl, KeptColours, Palettes, Plugins, SLIDER_HUES,
+    colours_in_p3, harmony_wheel, hue_at, hue_position, oklab_of, oklab_slid, oklab_to_rgb, oklab_tracks, p3_hsv_of,
+    p3_hsv_to_rgb,
 };
 
 use crate::colour_drop::{ColourDrop, Touch};
-use crate::colour_models::{ColourModel, OKLAB_AB, linear_hsy_of, linear_hsy_to_rgb, oklab_of, oklab_to_rgb};
 use crate::icons;
 use crate::look::{Look, Shade, Themed, Weight, argb, pc, text};
 use crate::panel::{self, PANEL_TITLE};
@@ -220,11 +224,11 @@ impl HarmonyKind {
 
     fn label(self) -> &'static str {
         match self {
-            HarmonyKind::Complementary => "Complementary",
-            HarmonyKind::SplitComplementary => "Split Complementary",
-            HarmonyKind::Analogous => "Analogous",
-            HarmonyKind::Triadic => "Triadic",
-            HarmonyKind::Tetradic => "Tetradic",
+            HarmonyKind::Complementary => tr("Complementary"),
+            HarmonyKind::SplitComplementary => tr("Split Complementary"),
+            HarmonyKind::Analogous => tr("Analogous"),
+            HarmonyKind::Triadic => tr("Triadic"),
+            HarmonyKind::Tetradic => tr("Tetradic"),
         }
     }
 
@@ -252,6 +256,9 @@ pub struct Colours {
     pub secondary: [f32; 3],
     /// The colours painted with lately, kept by the shared core (each canvas adds to it).
     pub history: Arc<ColourHistory>,
+    /// The brush colour, the masks' and the second colour as last left, kept by the shared core in
+    /// their file as they change (see [`Colours::keep`]).
+    kept: Arc<KeptColours>,
     /// The palettes, kept by the shared core (the default one shows here).
     pub palettes: Arc<Palettes>,
     pickers: Pickers,
@@ -274,37 +281,78 @@ pub struct Colours {
     /// The short panel's "•••" (where it is) and its menu.
     short_dots: Rect,
     /// How far the picker is scrolled, in a window too short for all of it.
-    scrolled: f32,
+    scrolled: ScrollOffset,
     short_menu: crate::menu::Menu,
+    /// Plugins' menus at Classic's corner: their choices (none: no button), the button there and
+    /// its menu, and a choice picked from it, for the app to make and keep.
+    classic_choices: Vec<procraft_core::PluginChoice>,
+    classic_button: Rect,
+    classic_menu: crate::menu::Menu,
+    pub classic_chosen: Option<String>,
     /// Floating: where the window is (its top-left), where the pointer holds its grabber while
     /// it moves, and whether its Value shows red, green and blue.
     pub floating: Option<Pos2>,
     floating_grab: Option<egui::Vec2>,
     floating_rgb: bool,
+    /// How big the floating window shows next to the rest of the interface, and whether it shows
+    /// Classic's picker alone, as plugins say; and how it is drawn onto the window (for what opens
+    /// from it).
+    floating_scale: f32,
+    floating_picker_only: bool,
+    floating_transform: egui::emath::TSTransform,
+    /// The floating panels' layout, while a plugin lays them out: the window goes where it has it,
+    /// snapping, folding and kept; and whether it changed something to keep.
+    pub layout: Option<std::sync::Arc<procraft_core::PanelLayout>>,
+    pub layout_changed: bool,
     /// The colour model's button left of the swatches, its menu, and a model chosen there (for
     /// the preferences to keep).
     model_button: Rect,
     model_menu: crate::menu::Menu,
     pub model_chosen: Option<ColourModel>,
-    /// The colour in the model as last set or worked out, and the model and colour (0xRRGGBB)
-    /// that was for: kept while that is the colour, so a grey or black keeps its hue and
-    /// saturation.
-    coords: [f32; 3],
-    coords_of: Option<(ColourModel, u32)>,
+    /// Where the colour stands in the model as last set or worked out: kept while that is the
+    /// colour, so a grey or black keeps its hue and saturation.
+    place: ColourPlace,
+    /// The panel picks the background's colour (the Layers panel's Background color row tapped):
+    /// titled so, with a tick that closes it, and its colour sent to no brush (the interface takes
+    /// it to the background); and the tick tapped.
+    pub background: bool,
+    pub background_done: bool,
+    /// A plugin has the sliders step one unit at a click on either end, and the swatch show the
+    /// colour as the panel opened (`before`, while it is open) beside the colour now (interface 12).
+    pub steps: bool,
+    pub before_shown: bool,
+    before: Option<u32>,
 }
 
 impl Default for Colours {
     fn default() -> Colours {
-        let kept = crate::files::kept_colours().unwrap_or(([0.59, 1.0, 1.0], [0.0; 3]));
+        // kept from one run to the next (a test's colours leave the file be)
+        let kept = if cfg!(test) {
+            KeptColours::new()
+        } else {
+            KeptColours::open(crate::files::app_dir().join("colour").to_string_lossy().into_owned())
+        };
+        let three = |c: Vec<f32>| <[f32; 3]>::try_from(c).ok();
         Colours {
             // as last left, else the blue a first start has (as Android's)
-            hsv: kept.0,
-            other: kept.1,
+            hsv: three(kept.brush()).unwrap_or(procraft_core::FIRST_BRUSH_COLOUR),
+            other: three(kept.mask()).unwrap_or(procraft_core::FIRST_MASK_COLOUR),
+            // as last left, else white (a first start's)
+            secondary: three(kept.second()).unwrap_or(procraft_core::FIRST_SECOND_COLOUR),
+            kept,
             on_mask: false,
-            secondary: [1.0, 1.0, 1.0],
-            history: ColourHistory::new(),
+            // kept from one run to the next, as the palettes are (a test's strokes leave the
+            // file be)
+            history: if cfg!(test) {
+                ColourHistory::new()
+            } else {
+                ColourHistory::open(crate::files::app_dir().join("colour-history.json").to_string_lossy().into_owned())
+            },
             palettes: Palettes::open(crate::files::app_dir().join("palettes.json").to_string_lossy().into_owned()),
             pickers: Pickers::default(),
+            steps: false,
+            before_shown: false,
+            before: None,
             mode: Mode::default(),
             harmony: HarmonyKind::default(),
             harmony_menu: crate::menu::Menu::default(),
@@ -317,16 +365,26 @@ impl Default for Colours {
             new_palette_button: Rect::NOTHING,
             swatch_press: None,
             short_dots: Rect::NOTHING,
-            scrolled: 0.0,
+            scrolled: ScrollOffset::default(),
             short_menu: crate::menu::Menu::default(),
+            classic_choices: Vec::new(),
+            classic_button: Rect::NOTHING,
+            classic_menu: crate::menu::Menu::default(),
+            classic_chosen: None,
             floating: None,
             floating_grab: None,
             floating_rgb: false,
+            floating_scale: 1.0,
+            floating_picker_only: false,
+            floating_transform: egui::emath::TSTransform::IDENTITY,
+            layout: None,
+            layout_changed: false,
             model_button: Rect::NOTHING,
             model_menu: crate::menu::Menu::default(),
             model_chosen: None,
-            coords: [0.0; 3],
-            coords_of: None,
+            place: ColourPlace::default(),
+            background: false,
+            background_done: false,
         }
     }
 }
@@ -343,33 +401,17 @@ impl Colours {
 
     /// The colour in the colour model: as last set while it is still the colour, else worked
     /// out afresh (a grey keeping the hue it had).
-    fn model_coords(&mut self) -> [f32; 3] {
-        let model = self.model();
-        if model == ColourModel::Hsb {
-            return self.hsv;
-        }
-        let rgb = self.rgb();
-        let key = (model, to_hex(rgb));
-        if self.coords_of != Some(key) {
-            let hue = if self.coords_of.is_some_and(|(m, _)| m == model) { self.coords[0] } else { self.hsv[0] };
-            self.coords = model.of_rgb(rgb, hue);
-            self.coords_of = Some(key);
-        }
-        self.coords
+    fn model_coords(&self) -> [f32; 3] {
+        self.place.coords_of(self.model(), self.hsv, to_hex(self.rgb()))
     }
 
     /// The colour set to `coords` in the colour model.
     fn set_model_coords(&mut self, coords: [f32; 3]) {
         let model = self.model();
-        if model == ColourModel::Hsb {
-            self.hsv = coords;
-            return;
+        self.hsv = model.to_hsv(coords, self.hsv[0]);
+        if model != ColourModel::Hsb {
+            self.place.keep_coords(model, coords, to_hex(self.rgb()));
         }
-        let rgb = model.to_rgb(coords);
-        let [h, s, v] = rgb_to_hsv(rgb);
-        self.hsv = [if s > 0.0 { h } else { self.hsv[0] }, s, v];
-        self.coords = coords;
-        self.coords_of = Some((model, to_hex(self.rgb())));
     }
 
     /// The disc picker in `rect`, in the colour model; whether it changed the colour.
@@ -380,6 +422,35 @@ impl Colours {
             self.set_model_coords(coords);
         }
         changed
+    }
+
+    /// Whether Classic's picker (a picker plugin's) has the hue on a ring of its own, in place of
+    /// the hue slider.
+    pub(crate) fn hue_ringed(&self) -> bool {
+        self.pickers.ringed(self.hsv[0])
+    }
+
+    /// Whether Classic shows a plugin's triangle in place of its square.
+    pub fn set_triangle(&mut self, on: bool) {
+        self.pickers.triangle = on;
+    }
+
+    /// The picker plugin on, if any, and the session its picture is drawn with: Classic's square is
+    /// its.
+    pub fn set_picker(&mut self, picker: Option<(Arc<Plugins>, Arc<CanvasSession>)>) {
+        self.pickers.picker = picker;
+    }
+
+    /// The choices plugins' menus offer at Classic's corner (none: no button there).
+    pub fn set_classic_menu(&mut self, choices: Vec<procraft_core::PluginChoice>) {
+        self.classic_choices = choices;
+    }
+
+    /// How big the floating window shows next to the rest of the interface (1: as the rest), and
+    /// whether it shows Classic's picker alone, as the plugins on say.
+    pub fn set_floating_look(&mut self, plugins: &Plugins) {
+        self.floating_scale = plugins.interface_part_scale(procraft_core::InterfacePart::Floating);
+        self.floating_picker_only = plugins.floating_picker_only();
     }
 
     /// Classic's square in `rect`, in the colour model; whether it changed the colour.
@@ -396,14 +467,14 @@ impl Colours {
     /// it changed the colour.
     pub(crate) fn model_slider(&mut self, ui: &Ui, rect: Rect, id: &str, channel: usize) -> bool {
         let model = self.model();
-        let mut coords = self.model_coords();
+        let coords = self.model_coords();
         let tracks = classic_tracks(model, coords);
         let Some((place, colours)) = tracks.get(channel) else { return false };
         let Some(to) = slider_row(ui, rect, id, *place, colours) else { return false };
-        let value = if channel == 0 && model.rgb_hue() { hue_at(HueControl::Slider, to) } else { to };
-        let changed = coords.get_mut(channel).is_some_and(|slot| set(slot, value));
+        let slid = model.slid(coords, channel, to);
+        let changed = slid != coords;
         if changed {
-            self.set_model_coords(coords);
+            self.set_model_coords(slid);
         }
         changed
     }
@@ -445,15 +516,7 @@ impl Colours {
                 Weight::Regular,
                 ink,
             );
-            let gradient: Vec<Color32> = (0..=12)
-                .map(|k| {
-                    let mut c = coords;
-                    if let Some(slot) = c.get_mut(i) {
-                        *slot = k as f32 / 12.0;
-                    }
-                    srgb(model.to_rgb(c))
-                })
-                .collect();
+            let gradient: Vec<Color32> = model.along(coords, i, 12).into_iter().map(|c| srgb(of_hex(c))).collect();
             let track = Rect::from_min_max(pos2(row.left() + 40.0, row.top()), pos2(row.right() - 56.0, row.bottom()));
             if let Some(to) = slider_row(ui, track, ("luma slider", i), value, &gradient) {
                 changed = Some((i, to));
@@ -544,11 +607,28 @@ impl Colours {
         self.send(session);
     }
 
-    /// The last colour in the history other than the current one, back; false if there is none.
+    /// The colour and the previous one trade places (the colour button held, or the quick menu's
+    /// Previous colour), so another hold comes back; false if there is none to go to.
     pub fn previous(&mut self, session: &CanvasSession) -> bool {
-        let Some(before) = self.history.previous(to_hex(self.rgb())) else { return false };
+        let Some(before) = self.history.swap_previous(to_hex(self.rgb()), self.on_mask) else { return false };
         self.set_rgb(session, before);
         true
+    }
+
+    /// The eyedropper picked `rgb`: the colour it replaces is the previous colour.
+    pub fn picked(&mut self, session: &CanvasSession, rgb: u32) {
+        let before = to_hex(self.rgb());
+        self.set_rgb(session, rgb);
+        self.history.chose(before, to_hex(self.rgb()), self.on_mask);
+    }
+
+    /// Whether the colour panel shows (docked, `docked`, or floating), told each frame: closed on
+    /// another colour than it opened on, that one is the previous colour.
+    pub fn panel_shown(&mut self, docked: bool) {
+        let shown = docked || self.floating.is_some();
+        self.history.panel_shown(shown, to_hex(self.rgb()), self.on_mask);
+        // the colour as it opened, while it is open
+        self.before = if shown { self.before.or(Some(to_hex(self.rgb()))) } else { None };
     }
 
     /// The current and second colours trade places.
@@ -576,7 +656,20 @@ impl Colours {
         if self.on_mask { (self.other, self.hsv) } else { (self.hsv, self.other) }
     }
 
+    /// The brush colour, the masks' and the second colour kept for the next start, told every
+    /// frame: the core writes them as they change (soon, off this thread), so a run ended any way
+    /// at all keeps them.
+    pub fn keep(&self) {
+        let (brush, mask) = self.brush_and_mask();
+        self.kept.keep(brush.to_vec(), mask.to_vec());
+        self.kept.keep_second(self.secondary.to_vec());
+    }
+
     pub fn send(&self, session: &CanvasSession) {
+        // picking the background's colour, the brush keeps its own
+        if self.background {
+            return;
+        }
         let [r, g, b] = self.rgb();
         session.set_color(r, g, b);
         let [r, g, b] = self.secondary;
@@ -596,7 +689,7 @@ impl Colours {
         history_shown: &mut bool,
         backdrops: &mut Vec<f32>,
     ) -> Rect {
-        let screen = ctx.content_rect();
+        let screen = panel::screen(ctx);
         let (left, arrow_x) = panel::place(ctx, PANEL_WIDTH, button.center().x);
         let top = screen.top() + pc::BAR_HEIGHT;
         // the header (with Harmony's kind under its title), the picker, the history (44 and 36),
@@ -632,186 +725,226 @@ impl Colours {
         };
         let height = whole.min(screen.height() - pc::BAR_HEIGHT - PANEL_MARGIN);
         let overflow = whole - height;
-        self.scrolled = self.scrolled.min(overflow);
+        if overflow <= 0.0 {
+            self.scrolled = ScrollOffset::default();
+        }
         let mut hex_row = Rect::NOTHING;
         let rect = Rect::from_min_size(pos2(left, top), vec2(PANEL_WIDTH, height));
-        egui::Area::new(egui::Id::unique("colour panel")).fixed_pos(rect.min).order(egui::Order::Foreground).show(
-            ctx,
-            |ui| {
-                ui.allocate_rect(rect, Sense::click());
-                panel::frame(ui, look, "colour frame", rect, arrow_x, backdrops);
-                let body = panel::body(rect);
-                if self.mode == Mode::Palettes {
-                    panel::header(ui, look, body, "Palettes", 20.0, false, false);
-                    // the plus: a new palette, from a file or a picture, or the examples back
-                    let plus =
-                        Rect::from_min_size(pos2(body.right() - 17.0 - 40.0, body.top() + 12.0), vec2(40.0, 41.0));
-                    look.icon(ui, &icons::PLUS_MEDIUM, plus.center(), 41.0, argb(panel::PANEL_GLYPH));
-                    self.new_palette_button = plus;
-                    if ui.interact(plus, ui.scope_id().with("new palette"), Sense::click()).clicked() {
-                        self.new_palette_menu.open();
-                    }
-                } else {
-                    panel::header(ui, look, body, "Colors", 20.0, false, false);
+        let rect = panel::hung_rect(ctx, rect, whole, PANEL_MARGIN);
+        panel::area(ctx, egui::Id::unique("colour panel"), rect).show(ctx, |ui| {
+            ui.allocate_rect(rect, Sense::click());
+            panel::frame(ui, look, "colour frame", rect, arrow_x, backdrops);
+            let body = panel::body_in(ui.ctx(), rect);
+            if self.background {
+                // titled so on every page, with a tick 12 in from the right that closes it
+                panel::header(ui, look, body, "Background", 20.0, false, false);
+                let tick = Rect::from_min_size(pos2(body.right() - 12.0 - 44.0, body.top() + 19.0), vec2(44.0, 44.0));
+                ui.painter().circle_filled(tick.center(), 22.0, argb(pc::ACCENT));
+                look.icon(ui, &icons::DONE_TICK, tick.center(), 40.0, Color32::WHITE);
+                if ui.interact(tick, ui.scope_id().with("background done"), Sense::click()).clicked() {
+                    self.background_done = true;
                 }
-                // the current colour (edged) and the second, which swaps with it when tapped
-                let swatch = vec2(43.0, 25.0);
-                let second = Rect::from_min_size(pos2(body.right() - 20.0 - swatch.x, body.top() + 21.5), swatch);
-                let first = second.translate(vec2(-(swatch.x + 7.0), 0.0));
-                if self.mode != Mode::Palettes {
-                    // the colour model, for the pages that work in one
-                    if self.mode != Mode::Harmony {
-                        let model =
-                            Rect::from_min_size(pos2(first.left() - 8.0 - 70.0, first.top()), vec2(70.0, swatch.y));
-                        self.model_button(ui, model);
+            } else if self.mode == Mode::Palettes {
+                panel::header(ui, look, body, tr("Palettes"), 20.0, false, false);
+                // the plus: a new palette, from a file or a picture, or the examples back
+                let plus = Rect::from_min_size(pos2(body.right() - 17.0 - 40.0, body.top() + 12.0), vec2(40.0, 41.0));
+                look.icon(ui, &icons::PLUS_MEDIUM, plus.center(), 41.0, argb(panel::PANEL_GLYPH));
+                self.new_palette_button = plus;
+                if ui.interact(plus, ui.scope_id().with("new palette"), Sense::click()).clicked() {
+                    self.new_palette_menu.open();
+                }
+            } else {
+                panel::header(ui, look, body, tr("Colors"), 20.0, false, false);
+            }
+            // the current colour (edged) and the second, which swaps with it when tapped
+            let swatch = vec2(43.0, 25.0);
+            let second = Rect::from_min_size(pos2(body.right() - 20.0 - swatch.x, body.top() + 21.5), swatch);
+            let first = second.translate(vec2(-(swatch.x + 7.0), 0.0));
+            if self.mode != Mode::Palettes && !self.background {
+                // the colour model, for the pages that work in one
+                if self.mode != Mode::Harmony {
+                    let model = Rect::from_min_size(pos2(first.left() - 8.0 - 70.0, first.top()), vec2(70.0, swatch.y));
+                    self.model_button(ui, model);
+                }
+                match self.before.filter(|_| self.before_shown) {
+                    // a plugin's: the colour before (a click goes back to it) beside the colour now
+                    Some(before) => {
+                        let was = Rect::from_min_max(first.min, pos2(first.center().x, first.max.y));
+                        let now = Rect::from_min_max(pos2(first.center().x, first.min.y), first.max);
+                        let left = egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 };
+                        let right = egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 };
+                        ui.painter().rect_filled(was, left, srgb(of_hex(before)));
+                        ui.painter().rect_filled(now, right, srgb(self.rgb()));
+                        if ui.interact(was, ui.scope_id().with("colour before"), Sense::click()).clicked() {
+                            self.set_rgb(session, before);
+                        }
                     }
-                    ui.painter().rect_filled(first, 6, srgb(self.rgb()));
-                    ui.painter().rect_stroke(
-                        first,
-                        6,
-                        egui::Stroke::new(1.0, argb(SWATCH_EDGE)),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().rect_filled(second, 6, srgb(self.secondary));
-                    if ui.interact(second, ui.scope_id().with("swap"), Sense::click()).clicked() {
-                        self.swap(session);
+                    None => {
+                        ui.painter().rect_filled(first, 6, srgb(self.rgb()));
                     }
                 }
-                let grabber = Rect::from_center_size(pos2(body.center().x, body.top() + 6.0), vec2(40.0, 4.0));
-                ui.painter().rect_filled(grabber, 2, argb(GRABBER));
-                // dragged out by its grabber, the panel floats as a window of its own
-                let handle = Rect::from_center_size(pos2(body.center().x, body.top() + 15.0), vec2(150.0, 30.0));
-                let held = ui.interact(handle, ui.scope_id().with("undock"), Sense::drag());
-                if held.dragged()
-                    && let (Some(p), Some(from)) = (held.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin()))
-                    && p.distance(from) > UNDOCK_DRAG
-                {
-                    self.float_at(p - floating::GRAB);
+                ui.painter().rect_stroke(first, 6, egui::Stroke::new(1.0, argb(SWATCH_EDGE)), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(second, 6, srgb(self.secondary));
+                if ui.interact(second, ui.scope_id().with("swap"), Sense::click()).clicked() {
+                    self.swap(session);
                 }
+            }
+            let grabber = Rect::from_center_size(pos2(body.center().x, body.top() + 6.0), vec2(40.0, 4.0));
+            ui.painter().rect_filled(grabber, 2, argb(GRABBER));
+            // dragged out by its grabber, the panel floats as a window of its own (not while
+            // it picks the background's colour)
+            let handle = Rect::from_center_size(pos2(body.center().x, body.top() + 15.0), vec2(150.0, 30.0));
+            let held = ui.interact(handle, ui.scope_id().with("undock"), Sense::drag());
+            if !self.background
+                && held.dragged()
+                && let (Some(p), Some(from)) = (held.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin()))
+                && let p = panel::to_window(ctx) * p
+                && p.distance(from) > UNDOCK_DRAG
+            {
+                self.float_at(p - floating::GRAB * self.floating_scale);
+            }
 
-                let top = body.top() + header;
-                if self.mode == Mode::Harmony {
-                    self.harmony_kind_button(ui, body);
-                }
-                // on a window too short for it all the picker scrolls, by the wheel or a drag
-                // between its controls, the tabs staying
-                let clip = ui.clip_rect();
-                let top = if overflow > 0.0 {
-                    let view = Rect::from_min_max(pos2(body.left(), top), pos2(body.right(), body.bottom() - 70.0));
-                    let dragged = ui.interact(view, ui.scope_id().with("scroll"), Sense::drag()).drag_delta().y;
-                    let wheel = if ui.rect_contains_pointer(view) {
-                        ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
-                    } else {
-                        0.0
-                    };
-                    self.scrolled = (self.scrolled - dragged - wheel).clamp(0.0, overflow);
-                    ui.set_clip_rect(clip.intersect(view));
-                    top - self.scrolled
+            let top = body.top() + header;
+            if self.mode == Mode::Harmony {
+                self.harmony_kind_button(ui, body);
+            }
+            // on a window too short for it all the picker scrolls, by the wheel or a drag
+            // between its controls, the tabs staying
+            let clip = ui.clip_rect();
+            let top = if overflow > 0.0 {
+                let view = Rect::from_min_max(pos2(body.left(), top), pos2(body.right(), body.bottom() - 70.0));
+                let grab = ui.interact(view, ui.scope_id().with("scroll"), Sense::drag());
+                let now = ui.input(|i| i.time);
+                let extent = view.height();
+                if grab.dragged_by(egui::PointerButton::Primary) {
+                    self.scrolled.drag(-grab.drag_delta().y, overflow, extent);
+                } else if grab.drag_stopped_by(egui::PointerButton::Primary) {
+                    let speed = panel::in_panel_by(ctx, ui.input(|i| i.pointer.velocity())).y;
+                    self.scrolled.release(-speed, overflow, extent, now);
+                } else if self.scrolled.advance(now) {
+                    ui.request_repaint();
                 } else {
-                    top
+                    // at rest in a window grown since: within its new reach
+                    self.scrolled.position = self.scrolled.position.clamp(0.0, overflow);
+                }
+                let wheel = if ui.rect_contains_pointer(view) {
+                    ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+                } else {
+                    0.0
                 };
-                match self.mode {
-                    Mode::Palettes => self.palettes_view(ui, look, session, body, top, shape.palette_list),
-                    Mode::Disc => {
-                        let at = pos2(body.left() + 6.0, top + if short { 0.0 } else { 8.0 });
-                        let picker = Rect::from_min_size(at, vec2(PICKER, PICKER));
-                        if self.model_disc(ui, picker) {
-                            self.send(session);
-                        }
-                        // HSY′: its saturation and luma on sliders under the wheel
-                        if self.model() == ColourModel::Hsy && self.luma_sliders(ui, body, picker.bottom() + 4.0) {
-                            self.send(session);
-                        }
-                    }
-                    Mode::Classic => self.classic(ui, session, body, top, shape.square),
-                    Mode::Harmony => self.harmony(ui, session, body, top, shape),
-                    Mode::Value => hex_row = self.value(ui, session, body, top, shape),
+                if wheel != 0.0 {
+                    self.scrolled.wheel(-wheel, overflow);
                 }
+                ui.set_clip_rect(clip.intersect(view));
+                top - self.scrolled.position
+            } else {
+                top
+            };
+            match self.mode {
+                Mode::Palettes => self.palettes_view(ui, look, session, body, top, shape.palette_list),
+                Mode::Disc => {
+                    let at = pos2(body.left() + 6.0, top + if short { 0.0 } else { 8.0 });
+                    let picker = Rect::from_min_size(at, vec2(PICKER, PICKER));
+                    if self.model_disc(ui, picker) {
+                        self.send(session);
+                    }
+                    // HSY′: its saturation and luma on sliders under the wheel
+                    if self.model() == ColourModel::Hsy && self.luma_sliders(ui, body, picker.bottom() + 4.0) {
+                        self.send(session);
+                    }
+                }
+                Mode::Classic => self.classic(ui, session, body, top, shape.square),
+                Mode::Harmony => self.harmony(ui, session, body, top, shape),
+                Mode::Value => hex_row = self.value(ui, session, body, top, shape),
+            }
 
-                if self.mode != Mode::Palettes && short {
-                    // the history or the palette, as the "•••" beside its title says
-                    let y = top + picker_height;
-                    let band = if history { 44.0 } else { 34.0 };
-                    if history {
-                        let at = pos2(body.left() + 21.0, y + 13.0);
-                        text(ui.painter(), at, Align2::LEFT_TOP, "History", 14.0, Weight::SemiBold, argb(PANEL_TITLE));
-                        self.history_strip(ui, session, body, y + band);
-                    } else {
-                        let at = pos2(body.left() + 21.0, y + 8.0);
-                        let name = self.palette_name();
-                        text(ui.painter(), at, Align2::LEFT_TOP, &name, 14.0, Weight::SemiBold, argb(PANEL_TITLE));
-                        self.palette_rows(ui, session, drop, rect, body, y + band);
-                    }
-                    // three dots in a 44 x 34 box 9 in from the right, level with the title
-                    let dots =
-                        Rect::from_min_size(pos2(body.right() - 9.0 - 44.0, y + (band - 34.0) / 2.0), vec2(44.0, 34.0));
-                    for i in -1..=1 {
-                        ui.painter().circle_filled(dots.center() + vec2(i as f32 * 6.5, 0.0), 1.8, argb(PANEL_TITLE));
-                    }
-                    self.short_dots = dots;
-                    if ui.interact(dots, ui.scope_id().with("short menu"), Sense::click()).clicked() {
-                        self.short_menu.open();
-                    }
-                } else if self.mode != Mode::Palettes {
-                    let mut y = top + picker_height;
-                    // the history: its title, Clear, and the last ten colours
-                    let ink = argb(PANEL_TITLE);
-                    text(
-                        ui.painter(),
-                        pos2(body.left() + 21.0, y + 13.0),
-                        Align2::LEFT_TOP,
-                        "History",
-                        14.0,
-                        Weight::SemiBold,
-                        ink,
-                    );
-                    let clear = Rect::from_min_size(pos2(body.right() - 16.0 - 86.0, y + 11.0), vec2(86.0, 22.5));
-                    ui.painter().rect_filled(clear, 7, argb(SET_CELL));
-                    text(
-                        ui.painter(),
-                        clear.center(),
-                        Align2::CENTER_CENTER,
-                        "Clear",
-                        13.0,
-                        Weight::Regular,
-                        argb(CLEAR_TEXT),
-                    );
-                    if ui.interact(clear, ui.scope_id().with("clear history"), Sense::click()).clicked() {
-                        self.history.clear();
-                    }
-                    y += 44.0;
-                    self.history_strip(ui, session, body, y);
-                    y += 36.0;
+            if self.mode != Mode::Palettes && short {
+                // the history or the palette, as the "•••" beside its title says
+                let y = top + picker_height;
+                let band = if history { 44.0 } else { 34.0 };
+                if history {
+                    let at = pos2(body.left() + 21.0, y + 13.0);
+                    text(ui.painter(), at, Align2::LEFT_TOP, tr("History"), 14.0, Weight::SemiBold, argb(PANEL_TITLE));
+                    self.history_strip(ui, session, body, y + band);
+                } else {
+                    let at = pos2(body.left() + 21.0, y + 8.0);
                     let name = self.palette_name();
-                    text(
-                        ui.painter(),
-                        pos2(body.left() + 21.0, y + 13.0),
-                        Align2::LEFT_TOP,
-                        &name,
-                        14.0,
-                        Weight::SemiBold,
-                        ink,
-                    );
-                    y += 44.0;
-                    self.palette_rows(ui, session, drop, rect, body, y);
+                    text(ui.painter(), at, Align2::LEFT_TOP, &name, 14.0, Weight::SemiBold, argb(PANEL_TITLE));
+                    self.palette_rows(ui, session, drop, rect, body, y + band);
                 }
-                ui.set_clip_rect(clip);
-                let tabs = Rect::from_min_max(pos2(body.left(), body.bottom() - 70.0), body.max);
-                if let Some(mode) = mode_tabs(ui, look, tabs, self.mode) {
-                    self.mode = mode;
-                    self.hex = None;
-                    self.scrolled = 0.0;
+                // three dots in a 44 x 34 box 9 in from the right, level with the title
+                let dots =
+                    Rect::from_min_size(pos2(body.right() - 9.0 - 44.0, y + (band - 34.0) / 2.0), vec2(44.0, 34.0));
+                for i in -1..=1 {
+                    ui.painter().circle_filled(dots.center() + vec2(i as f32 * 6.5, 0.0), 1.8, argb(PANEL_TITLE));
                 }
-            },
-        );
+                self.short_dots = dots;
+                if ui.interact(dots, ui.scope_id().with("short menu"), Sense::click()).clicked() {
+                    self.short_menu.open();
+                }
+            } else if self.mode != Mode::Palettes {
+                let mut y = top + picker_height;
+                // the history: its title, Clear, and the last ten colours
+                let ink = argb(PANEL_TITLE);
+                text(
+                    ui.painter(),
+                    pos2(body.left() + 21.0, y + 13.0),
+                    Align2::LEFT_TOP,
+                    tr("History"),
+                    14.0,
+                    Weight::SemiBold,
+                    ink,
+                );
+                let clear = Rect::from_min_size(pos2(body.right() - 16.0 - 86.0, y + 11.0), vec2(86.0, 22.5));
+                ui.painter().rect_filled(clear, 7, argb(SET_CELL));
+                text(
+                    ui.painter(),
+                    clear.center(),
+                    Align2::CENTER_CENTER,
+                    tr("Clear"),
+                    13.0,
+                    Weight::Regular,
+                    argb(CLEAR_TEXT),
+                );
+                if ui.interact(clear, ui.scope_id().with("clear history"), Sense::click()).clicked() {
+                    self.history.clear();
+                }
+                y += 44.0;
+                self.history_strip(ui, session, body, y);
+                y += 36.0;
+                let name = self.palette_name();
+                text(
+                    ui.painter(),
+                    pos2(body.left() + 21.0, y + 13.0),
+                    Align2::LEFT_TOP,
+                    &name,
+                    14.0,
+                    Weight::SemiBold,
+                    ink,
+                );
+                y += 44.0;
+                self.palette_rows(ui, session, drop, rect, body, y);
+            }
+            ui.set_clip_rect(clip);
+            let tabs = Rect::from_min_max(pos2(body.left(), body.bottom() - 70.0), body.max);
+            if let Some(mode) = mode_tabs(ui, look, tabs, self.mode) {
+                self.mode = mode;
+                self.hex = None;
+                self.scrolled = ScrollOffset::default();
+            }
+        });
         if self.mode == Mode::Harmony {
             self.harmony_menu(ctx, look, rect, backdrops);
         }
         if self.mode != Mode::Palettes {
             self.model_menu(ctx, look, backdrops);
         }
+        if self.mode == Mode::Classic {
+            self.classic_menu(ctx, look, backdrops);
+        }
+        // the keypad by its row as it shows
         if self.mode == Mode::Value
-            && let Some(rgb) = hex_pad(ctx, look, &mut self.hex, hex_row)
+            && let Some(rgb) = hex_pad(ctx, look, &mut self.hex, panel::to_window(ctx).mul_rect(hex_row))
         {
             self.set_rgb(session, rgb);
         }
@@ -866,7 +999,7 @@ impl Colours {
                 let slot = (row * 10 + i) as u32;
                 let id = ui.scope_id().with(("palette swatch", slot));
                 match rgb {
-                    Some(c) => match drop.source(ui, session, id, cell, c, true, true, Some(panel)) {
+                    Some(c) => match drop.source(ui, session, id, cell, c, true, Some(panel)) {
                         Some(Touch::Tap) => self.set_rgb(session, c),
                         Some(Touch::Hold) => self.palettes.set_swatch(index, slot, None),
                         Some(Touch::Dragged) | None => {}
@@ -908,7 +1041,8 @@ impl Colours {
         };
         let mut chosen = None;
         self.short_menu.show(ctx, "short colour menu", rect, rect.right_top(), glass, backdrops, |ui| {
-            for (i, (label, on)) in [("Color history", true), ("Active palette", false)].into_iter().enumerate() {
+            for (i, (label, on)) in [(tr("Color history"), true), (tr("Active palette"), false)].into_iter().enumerate()
+            {
                 let row = Rect::from_min_size(
                     pos2(rect.left(), rect.top() + 6.0 + 40.0 * i as f32),
                     vec2(rect.width(), 40.0),
@@ -931,7 +1065,7 @@ impl Colours {
                 // a 41 frame centred 29.5 in
                 look.icon(ui, &icons::SWEEP, pos2(row.left() + 29.5, row.center().y), 41.0, danger);
                 let at = pos2(row.left() + 9.0 + 41.0 + 2.0, row.center().y);
-                text(ui.painter(), at, Align2::LEFT_CENTER, "Clear history", 18.0, Weight::Regular, danger);
+                text(ui.painter(), at, Align2::LEFT_CENTER, tr("Clear history"), 18.0, Weight::Regular, danger);
                 if ui.interact(row, ui.scope_id().with("short clear"), Sense::click()).clicked() {
                     chosen = Some(None);
                 }
@@ -956,22 +1090,151 @@ pub struct Pickers {
     /// it shows).
     disc: Option<(u32, usize, ColourModel, TextureHandle)>,
     ring: Option<(usize, ColourModel, TextureHandle)>,
-    /// What a drag that started on the disc picker moves: the ring (true) or the disc.
+    /// What a drag that started on the disc picker, or on a picker plugin's Classic, moves: the hue
+    /// on a ring (true), or the rest.
     on_ring: Option<bool>,
+    /// The disc pinched open or springing back (none: at its own size, at rest).
+    disc_pinch: Option<DiscPinch>,
+    /// The colour as a press on the disc found it (put back if a second finger makes it a pinch),
+    /// and whether the press became a pinch (it picks nothing more then).
+    disc_press: Option<([f32; 3], bool)>,
     /// Classic's square for its hue (with the model it shows), and Harmony's wheel for its
     /// brightness.
     square: Option<(u32, usize, ColourModel, TextureHandle)>,
     wheel: Option<(u32, usize, TextureHandle)>,
+    /// A plugin has Classic show a triangle in place of its square (HSB), or a picker plugin draws
+    /// it (its picture and where touches land); the picture for its hue and size, and whether a
+    /// picker plugin's.
+    pub triangle: bool,
+    pub picker: Option<(Arc<Plugins>, Arc<CanvasSession>)>,
+    triangle_picture: Option<(u32, usize, Option<u64>, TextureHandle)>,
     /// Harmony's hue, saturation and brightness (Display P3) as dragged to, with the colour they
     /// made: kept while that is the colour, not worked out again from it (a dark or greyish
     /// colour's would wander, and black's be lost).
     harmony_held: Option<(u32, [f32; 3])>,
 }
 
+/// The disc picker pinched: how large its disc shows (1 its own size; the core's rule says how far
+/// a pinch takes it), the fingers' spread so far while they are down, and the spring it settles on
+/// once they lift.
+#[derive(Clone, Copy, Debug)]
+struct DiscPinch {
+    shown: f32,
+    fingers: Option<f32>,
+    target: f32,
+    speed: f32,
+    /// A touch screen's pinch (else a trackpad's, which ends once it has been still a moment).
+    touch: bool,
+    last: Instant,
+}
+
+/// How long a trackpad's pinch must be still to have ended.
+const PINCH_QUIET: Duration = Duration::from_millis(200);
+
+/// The disc's spring as a pinch lets go: about 0.3 s, half damped.
+const DISC_STIFFNESS: f32 = 438.6;
+const DISC_DAMPING: f32 = 0.5;
+
+impl DiscPinch {
+    /// A step of `dt` seconds along the spring toward its target; whether it has come to rest.
+    fn settle(&mut self, dt: f32) -> bool {
+        let damping = 2.0 * DISC_DAMPING * DISC_STIFFNESS.sqrt();
+        // a few small steps a frame keep the spring steady at any frame rate
+        let steps = (dt / 0.004).ceil().clamp(1.0, 32.0);
+        let h = dt / steps;
+        for _ in 0..steps as usize {
+            let pull = -DISC_STIFFNESS * (self.shown - self.target) - damping * self.speed;
+            self.speed += pull * h;
+            self.shown += self.speed * h;
+        }
+        let rest = (self.shown - self.target).abs() < 1e-3 && self.speed.abs() < 1e-2;
+        if rest {
+            self.shown = self.target;
+            self.speed = 0.0;
+        }
+        rest
+    }
+}
+
 impl Pickers {
+    /// The disc's scale now: pinched open it grows over the ring (1 at its own size).
+    fn disc_zoom(&self) -> f32 {
+        self.disc_pinch.map_or(1.0, |p| p.shown)
+    }
+
+    /// Two fingers pinching on the disc picker at `rect` (a touch screen's, or a trackpad's under
+    /// the pointer): the disc follows them, and once they lift springs to its own size or grown
+    /// over the ring, whichever it passed half of. A press that becomes a pinch has its colour put
+    /// back. Whether a pinch is under way.
+    fn follow_disc_pinch(&mut self, ctx: &egui::Context, rect: Rect, hsv: &mut [f32; 3]) -> bool {
+        let (touch, trackpad, pointer, dt) = ctx.input(|i| {
+            let zooms: Vec<f32> =
+                i.events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
+            let trackpad = (!zooms.is_empty()).then(|| zooms.iter().product::<f32>());
+            (i.multi_touch(), trackpad, i.pointer.hover_pos(), i.stable_dt.min(0.1))
+        });
+        let now = Instant::now();
+        let zoom = self.disc_zoom();
+        let started = |p: Option<Pos2>| p.is_some_and(|p| rect.contains(panel::in_panel(ctx, p)));
+        let (delta, by_touch) = match (touch, trackpad) {
+            (Some(t), _) if self.disc_pinch.is_some_and(|p| p.fingers.is_some()) || started(Some(t.start_pos)) => {
+                (Some(t.zoom_delta), true)
+            }
+            (None, Some(z)) if self.disc_pinch.is_some_and(|p| p.fingers.is_some()) || started(pointer) => {
+                (Some(z), false)
+            }
+            _ => (None, false),
+        };
+        if let Some(delta) = delta {
+            // a press that began picking is put back, and picks nothing more
+            if let Some((was, pinched)) = self.disc_press.as_mut()
+                && !*pinched
+            {
+                *hsv = *was;
+                *pinched = true;
+            }
+            let p = self.disc_pinch.get_or_insert(DiscPinch {
+                shown: zoom,
+                fingers: None,
+                target: zoom,
+                speed: 0.0,
+                touch: by_touch,
+                last: now,
+            });
+            let fingers = p.fingers.unwrap_or(p.shown) * delta;
+            p.fingers = Some(fingers);
+            p.shown = procraft_core::disc_pinch_scale(fingers);
+            p.speed = 0.0;
+            p.touch = by_touch;
+            p.last = now;
+            if !by_touch {
+                ctx.request_repaint_after(PINCH_QUIET);
+            }
+            return true;
+        }
+        let Some(p) = self.disc_pinch.as_mut() else { return false };
+        if let Some(fingers) = p.fingers {
+            // the fingers lifted (a trackpad's pinch still for a while): it settles
+            if !p.touch && p.last.elapsed() < PINCH_QUIET {
+                ctx.request_repaint_after(PINCH_QUIET.saturating_sub(p.last.elapsed()));
+                return true;
+            }
+            p.fingers = None;
+            p.target = procraft_core::disc_pinch_settle(fingers);
+        }
+        if p.settle(dt) {
+            if p.target <= 1.0 {
+                self.disc_pinch = None;
+            }
+        } else {
+            ctx.request_repaint();
+        }
+        false
+    }
+
     /// The disc picker in `rect` (364 square, or smaller and scaled alike): a hue ring (radii 124
     /// to 182, its hues running anticlockwise from the right) round the saturation/brightness disc
-    /// (radius 105). Returns whether it changed `hsv`.
+    /// (radius 105). Pinched open, the disc grows over the ring. Returns whether it changed `hsv`.
     pub fn disc(&mut self, ui: &Ui, hsv: &mut [f32; 3], rect: Rect) -> bool {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -980,29 +1243,39 @@ impl Pickers {
         let centre = rect.center();
         let before = *hsv;
         let response = ui.interact(rect, ui.scope_id().with("disc"), Sense::click_and_drag());
-        if let Some(p) = response.interact_pointer_pos() {
+        if response.is_pointer_button_down_on() {
+            self.disc_press.get_or_insert((before, false));
+        } else {
+            self.disc_press = None;
+        }
+        let pinching = self.follow_disc_pinch(&ctx, rect, hsv);
+        let zoom = self.disc_zoom();
+        // grown, the disc covers as much of the ring as it reaches; the ring keeps its size
+        // (both shrink a little together when pinched past the disc's own size)
+        let whole = zoom.min(1.0);
+        let (disc_radius, ring_inner, ring_outer) = (disc_radius * zoom, ring_inner * whole, ring_outer * whole);
+        let picks = !pinching && !self.disc_press.is_some_and(|(_, pinched)| pinched);
+        if let Some(p) = response.interact_pointer_pos().filter(|_| picks) {
             let d = p - centre;
-            let ring = *self.on_ring.get_or_insert(d.length() > (disc_radius + ring_inner) / 2.0);
+            let ring = *self.on_ring.get_or_insert(d.length() > ((disc_radius + ring_inner) / 2.0).max(disc_radius));
             if ring {
                 let turn = ((-d.y).atan2(d.x) / std::f32::consts::TAU + 1.0) % 1.0;
-                hsv[0] = ring_hue(self.model, turn);
-            } else if self.model == ColourModel::Hsy {
-                // HSY′'s disc is Krita's wheel: hue round it and saturation out, worked out on
-                // linear light at the colour's luma (the ring and sliders on the encoded values)
-                let turn = ((-d.y).atan2(d.x) / std::f32::consts::TAU + 1.0) % 1.0;
-                let luma = linear_hsy_of(ColourModel::Hsy.to_rgb(*hsv), hsv[0])[2];
-                let hue = ring_hue(self.model, turn);
-                let rgb = linear_hsy_to_rgb([hue, (d.length() / disc_radius).min(1.0), luma]);
-                *hsv = ColourModel::Hsy.of_rgb(rgb, hue);
+                hsv[0] = self.model.ring_hue(turn);
             } else {
-                let mut uv = d / disc_radius;
-                if uv.length() > 1.0 {
-                    uv /= uv.length();
-                }
-                let [x, y] = disc_to_square(uv.x, uv.y);
-                hsv[1] = (x + 1.0) / 2.0;
-                hsv[2] = (1.0 - y) / 2.0;
+                // (HSY′'s disc is Krita's wheel: hue round it and saturation out, worked out on
+                // linear light at the colour's luma; the ring and sliders on the encoded values)
+                *hsv = self.model.disc_pick(*hsv, [d.x / disc_radius, d.y / disc_radius]);
             }
+        }
+        // a double-click (or double-tap) on the disc snaps the colour to the nearest of nine
+        // places: the middle and eight round the edge, 45° apart
+        if response.double_clicked()
+            && picks
+            && let Some(p) = response.interact_pointer_pos()
+            && (p - centre).length() <= ((disc_radius + ring_inner) / 2.0).max(disc_radius)
+        {
+            let d = p - centre;
+            *hsv = self.model.disc_snap(*hsv, [d.x / disc_radius, d.y / disc_radius]);
         }
         if !response.is_pointer_button_down_on() {
             self.on_ring = None;
@@ -1014,30 +1287,21 @@ impl Pickers {
             let image = ring_image(side, ppp * k, model);
             self.ring = Some((side, model, ctx.load_texture("hue ring", image, TextureOptions::LINEAR)));
         }
-        // the disc is drawn for its hue (HSY′'s, all hues, for its linear luma)
-        let wheel = linear_hsy_of(model.to_rgb(*hsv), hsv[0]);
-        let hue_key = if model == ColourModel::Hsy {
-            (wheel[2] * 4000.0).round() as u32
-        } else {
-            (hsv[0] * 10_000.0).round() as u32
-        };
-        let disc_side = (disc_radius * 2.0 * ppp).round() as usize;
+        // the disc is drawn for its hue (HSY′'s, all hues, for its linear luma), and as large as it
+        // is grown to once it settles there (scaled meanwhile)
+        let hue_key = model.disc_key(*hsv);
+        let grown = self.disc_pinch.is_some_and(|p| p.fingers.is_none() && p.target > 1.0);
+        let drawn = if grown { DISC_RADIUS * k * procraft_core::disc_zoom() } else { DISC_RADIUS * k };
+        let disc_side = (drawn * 2.0 * ppp).round() as usize;
         if self.disc.as_ref().is_none_or(|(h, at, m, _)| *h != hue_key || *at != disc_side || *m != model) {
-            let image = match model {
-                ColourModel::Hsb => egui::ColorImage::from_rgba_premultiplied(
-                    [disc_side, disc_side],
-                    &disc_picture(hsv[0], disc_side as u32),
-                ),
-                ColourModel::Hsy => luma_wheel_image(wheel[2], disc_side),
-                _ => model_disc_image(model, hsv[0], disc_side),
-            };
+            let image = picture_image(&model.disc_picture(*hsv, disc_side as u32));
             self.disc =
                 Some((hue_key, disc_side, model, ctx.load_texture("colour disc", image, TextureOptions::LINEAR)));
         }
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let painter = ui.painter();
         if let Some((_, _, t)) = &self.ring {
-            painter.image(t.id(), rect, uv, Color32::WHITE);
+            painter.image(t.id(), Rect::from_center_size(centre, rect.size() * whole), uv, Color32::WHITE);
         }
         if let Some((_, _, _, t)) = &self.disc {
             painter.image(
@@ -1047,19 +1311,17 @@ impl Pickers {
                 Color32::WHITE,
             );
         }
-        // the ring's knob sits on the middle of the ring, where the hue is
-        let turn = ring_turn(model, hsv[0]) * std::f32::consts::TAU;
+        // the ring's knob sits on the middle of the ring, where the hue is, fading and shrinking as
+        // the disc covers the ring
+        let turn = model.ring_turn(hsv[0]) * std::f32::consts::TAU;
         let mid = (ring_inner + ring_outer) / 2.0;
-        let pure = model.to_rgb([hsv[0], 1.0, model.ring_third(hsv[0])]);
-        knob(ui, centre + vec2(turn.cos() * mid, -turn.sin() * mid), 26.2 * k, srgb(pure));
-        let at = if model == ColourModel::Hsy {
-            let wheel_turn = ring_turn(model, wheel[0]) * std::f32::consts::TAU;
-            centre + vec2(wheel_turn.cos(), -wheel_turn.sin()) * wheel[1] * disc_radius
-        } else {
-            let [x, y] = square_to_disc(hsv[1] * 2.0 - 1.0, 1.0 - hsv[2] * 2.0);
-            centre + vec2(x, y) * disc_radius
-        };
-        knob(ui, at, 10.75, srgb(model.to_rgb(*hsv)));
+        let ring_knob = procraft_core::disc_ring_knob(zoom);
+        if ring_knob > 0.0 {
+            let at = centre + vec2(turn.cos() * mid, -turn.sin() * mid);
+            knob_faded(ui, at, 26.2 * k * whole * ring_knob, srgb(model.pure(hsv[0])), ring_knob);
+        }
+        let [x, y] = model.disc_point(*hsv);
+        knob(ui, centre + vec2(x, y) * disc_radius, 10.75 * whole, srgb(model.to_rgb(*hsv)));
         *hsv != before
     }
 
@@ -1067,6 +1329,10 @@ impl Pickers {
     /// brightness up; returns whether it changed `hsv`.
     pub fn square(&mut self, ui: &Ui, hsv: &mut [f32; 3], square: Rect) -> bool {
         let model = self.model;
+        // a plugin's: its picker, or a triangle, in its place
+        if (self.triangle || self.picker.is_some()) && model == ColourModel::Hsb {
+            return self.triangle(ui, hsv, square);
+        }
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
         let before = *hsv;
@@ -1094,6 +1360,78 @@ impl Pickers {
         // the knob may hang over the square's edge
         let at = pos2(square.left() + hsv[1] * square.width(), square.top() + (1.0 - hsv[2]) * square.height());
         knob(ui, at, 10.75, srgb(model.to_rgb(*hsv)));
+        *hsv != before
+    }
+
+    /// Whether a picker plugin's Classic has the hue at `hue` on a ring of its own (HSB).
+    fn ringed(&self, hue: f32) -> bool {
+        self.model == ColourModel::Hsb
+            && self.picker.as_ref().is_some_and(|(plugins, _)| plugins.picker_hue_point(hue).is_some())
+    }
+
+    /// A plugin's picker in Classic's square `area`, as big as fits: a picker plugin's picture,
+    /// touches and knob, or else a triangle (saturation and brightness between the pure hue at the
+    /// right, white at the top left and black at the bottom left); returns whether it changed `hsv`.
+    /// A picker plugin's may pick the hue too, on a ring of its own: a drag that starts where it says
+    /// a hue moves the hue, and the hue's knob sits where it says.
+    fn triangle(&mut self, ui: &Ui, hsv: &mut [f32; 3], area: Rect) -> bool {
+        let side = area.width().min(area.height());
+        let rect = Rect::from_center_size(area.center(), vec2(side, side));
+        let ctx = ui.ctx().clone();
+        let before = *hsv;
+        let picker = self.picker.clone();
+        let pick = |x: f32, y: f32| match &picker {
+            Some((plugins, _)) => plugins.picker_pick(x, y),
+            None => Some(procraft_core::triangle_sv(x, y)),
+        };
+        let hue_at = |x: f32, y: f32| picker.as_ref().and_then(|(plugins, _)| plugins.picker_hue(x, y));
+        let response = ui.interact(rect, ui.scope_id().with("classic triangle"), Sense::click_and_drag());
+        if let Some(p) = response.interact_pointer_pos() {
+            let (x, y) = ((p.x - rect.left()) / side, (p.y - rect.top()) / side);
+            // on the picker's ring, the hue for the whole drag; else saturation and brightness
+            if *self.on_ring.get_or_insert_with(|| hue_at(x, y).is_some()) {
+                if let Some(h) = hue_at(x, y) {
+                    hsv[0] = h;
+                }
+            } else if let Some([s, v]) = pick(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)).as_deref() {
+                hsv[1] = *s;
+                hsv[2] = *v;
+            }
+        }
+        if !response.is_pointer_button_down_on() {
+            self.on_ring = None;
+        }
+        let hue_key = (hsv[0] * 10_000.0).round() as u32;
+        let px = (side * ctx.pixels_per_point()).round() as usize;
+        // a picker plugin's drawn again whenever the plugins changed (its controls among them)
+        let plugin = picker.as_ref().map(|(plugins, _)| plugins.generation());
+        let stale =
+            |(h, at, by, _): &(u32, usize, Option<u64>, TextureHandle)| *h != hue_key || *at != px || *by != plugin;
+        if self.triangle_picture.as_ref().is_none_or(stale) {
+            let rgba = match &picker {
+                Some((_, session)) => session.picker_picture(hsv[0], px as u32),
+                None => Some(procraft_core::triangle_picture(hsv[0], px as u32)),
+            };
+            // (a picture that couldn't be drawn shows none; its plugin goes off)
+            self.triangle_picture = rgba.filter(|rgba| rgba.len() == px * px * 4).map(|rgba| {
+                let image = egui::ColorImage::from_rgba_premultiplied([px, px], &rgba);
+                (hue_key, px, plugin, ctx.load_texture("classic triangle", image, TextureOptions::LINEAR))
+            });
+        }
+        if let Some((_, _, _, t)) = &self.triangle_picture {
+            ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        if let Some([x, y]) = picker.as_ref().and_then(|(plugins, _)| plugins.picker_hue_point(hsv[0])).as_deref() {
+            let pure = ColourModel::Hsb.to_rgb([hsv[0], 1.0, 1.0]);
+            knob(ui, pos2(rect.left() + x * side, rect.top() + y * side), 10.75, srgb(pure));
+        }
+        let at = match &picker {
+            Some((plugins, _)) => plugins.picker_point(hsv[1], hsv[2]),
+            None => Some(procraft_core::triangle_point(hsv[1], hsv[2])),
+        };
+        if let Some([x, y]) = at.as_deref() {
+            knob(ui, pos2(rect.left() + x * side, rect.top() + y * side), 10.75, srgb(ColourModel::Hsb.to_rgb(*hsv)));
+        }
         *hsv != before
     }
 
@@ -1172,17 +1510,81 @@ impl Colours {
     fn classic(&mut self, ui: &Ui, session: &CanvasSession, body: Rect, top: f32, side: f32) {
         let square = Rect::from_min_size(pos2(body.left() + 16.0, top), vec2(SQUARE, side));
         let mut changed = self.model_square(ui, square);
+        // plugins' menus, from a button in the square's lower left corner
+        if self.model() == ColourModel::Hsb && !self.classic_choices.is_empty() {
+            self.classic_menu_button(ui, square);
+        } else {
+            self.classic_button = Rect::NOTHING;
+        }
         let row = |i: f32| {
             Rect::from_min_size(
                 pos2(body.left() + 20.0, square.bottom() + SLIDER_ROW * i),
                 vec2(body.width() - 40.0, SLIDER_ROW),
             )
         };
-        changed |= self.model_slider(ui, row(0.0), "classic hue", 0);
-        changed |= self.model_slider(ui, row(1.0), "classic saturation", 1);
-        changed |= self.model_slider(ui, row(2.0), "classic brightness", 2);
+        // a picker plugin's with the hue on a ring of its own takes the hue slider's place
+        let from = usize::from(self.hue_ringed());
+        let sliders = [(0, "classic hue"), (1, "classic saturation"), (2, "classic brightness")];
+        for (i, (channel, id)) in sliders.into_iter().skip(from).enumerate() {
+            changed |= self.model_slider(ui, row(i as f32), id, channel);
+        }
         if changed {
             self.send(session);
+        }
+    }
+
+    /// The button for plugins' menus at Classic's corner, in the lower left corner of `square`: three
+    /// dots on a dark disc, its touch 36 across; a tap opens them.
+    fn classic_menu_button(&mut self, ui: &Ui, square: Rect) {
+        let button = Rect::from_min_size(pos2(square.left(), square.bottom() - 36.0), vec2(36.0, 36.0));
+        ui.painter().circle_filled(button.center(), 13.0, Color32::from_black_alpha(115));
+        for i in -1..=1 {
+            ui.painter().circle_filled(button.center() + vec2(i as f32 * 5.5, 0.0), 1.6, Color32::WHITE);
+        }
+        self.classic_button = button;
+        if ui.interact(button, ui.scope_id().with("classic plugin menu"), Sense::click()).clicked() {
+            self.classic_menu.open();
+        }
+    }
+
+    /// Plugins' menus at Classic's corner: their choices' icons in a row above the button, those
+    /// that stand now lit; one picked closes it.
+    fn classic_menu(&mut self, ctx: &egui::Context, look: &mut Look, backdrops: &mut Vec<f32>) {
+        let button = self.classic_button;
+        if button == Rect::NOTHING {
+            self.classic_menu.close();
+            return;
+        }
+        let size = vec2(12.0 + 48.0 * self.classic_choices.len() as f32, 56.0);
+        let rect = Rect::from_min_size(pos2(button.left(), button.top() - 6.0 - size.y), size);
+        let glass = crate::menu::Glass {
+            fill: crate::menu::OVER_PANEL,
+            edge: Some(SHORT_MENU_EDGE),
+            frost: false,
+            corner: SHORT_MENU_CORNER,
+            shadow: false,
+        };
+        let choices = &self.classic_choices;
+        let mut chosen = None;
+        self.classic_menu.show(ctx, "classic plugin menu", rect, button.center_top(), glass, backdrops, |ui| {
+            for (i, choice) in choices.iter().enumerate() {
+                let cell =
+                    Rect::from_min_size(pos2(rect.left() + 6.0 + 48.0 * i as f32, rect.top() + 6.0), vec2(48.0, 44.0));
+                let accent = argb(pc::ACCENT);
+                if choice.chosen {
+                    ui.painter().rect_filled(cell, 11, accent.gamma_multiply(0.18));
+                }
+                let ink = if choice.chosen { accent } else { argb(crate::menu::INK) };
+                look.path_icon(ui, &choice.icon, Rect::from_center_size(cell.center(), vec2(26.0, 26.0)), ink);
+                let tapped = ui.interact(cell, ui.scope_id().with(("classic choice", i)), Sense::click());
+                if tapped.on_hover_text(&choice.label).clicked() {
+                    chosen = Some(choice.key.clone());
+                }
+            }
+        });
+        if let Some(key) = chosen {
+            self.classic_chosen = Some(key);
+            self.classic_menu.close();
         }
     }
 
@@ -1200,7 +1602,7 @@ impl Colours {
     /// Harmony's kinds: a menu left of the panel, its top level with the wheel; the kind shown
     /// ticked.
     fn harmony_menu(&mut self, ctx: &egui::Context, look: &mut Look, panel: Rect, backdrops: &mut Vec<f32>) {
-        let body = panel::body(panel);
+        let body = panel::body_in(ctx, panel);
         let rect = Rect::from_min_size(
             pos2(body.left() + 20.0 - 204.0, body.top() + 50.0 + 36.0),
             vec2(195.0, 9.0 * 2.0 + 38.0 * HarmonyKind::ALL.len() as f32),
@@ -1276,22 +1678,12 @@ impl Colours {
         let model = self.model();
         let coords = self.model_coords();
         let letters = model.letters();
-        let along = |at: &dyn Fn(f32) -> [f32; 3], n: usize| -> Vec<Color32> {
-            (0..=n).map(|k| srgb(model.to_rgb(at(k as f32 / n as f32)))).collect()
-        };
+        let tracks = classic_tracks(model, coords);
         // OKLab's sliders are its own lightness, a and b (a and b ±OKLAB_AB across them)
         let lab = oklab_of(self.rgb());
-        let lab_along = |i: usize| -> Vec<Color32> {
-            (0..=12)
-                .map(|k| {
-                    let t = k as f32 / 12.0;
-                    let mut c = lab;
-                    if let Some(slot) = c.get_mut(i) {
-                        *slot = if i == 0 { t } else { (t * 2.0 - 1.0) * OKLAB_AB };
-                    }
-                    srgb(oklab_to_rgb(c))
-                })
-                .collect()
+        let lab_tracks = oklab_tracks(lab);
+        let lab_track = |i: usize| -> Option<(f32, Vec<Color32>)> {
+            lab_tracks.get(i).map(|t| (t.place, t.colours.iter().map(|&c| srgb(of_hex(c))).collect()))
         };
         for (k, group_top) in [top, top + group_height + 6.0].into_iter().enumerate() {
             let group = Rect::from_min_size(pos2(left, group_top), vec2(width, group_height));
@@ -1301,52 +1693,23 @@ impl Colours {
                 let row = Rect::from_min_size(pos2(left, y), vec2(width, 44.0));
                 let (letter, value, colours, shown): (&str, f32, Vec<Color32>, String) = match (k, i) {
                     (0, 0) if model == ColourModel::Oklab => {
-                        ("L", lab[0], lab_along(0), format!("{}", (lab[0] * 100.0).round() as i32))
+                        let (place, colours) = lab_track(0).unwrap_or_default();
+                        ("L", place, colours, format!("{}", (lab[0] * 100.0).round() as i32))
                     }
                     (0, j) if model == ColourModel::Oklab => {
                         let v = lab.get(j).copied().unwrap_or(0.0);
                         let letter = if j == 1 { "a" } else { "b" };
-                        (letter, (v / OKLAB_AB + 1.0) / 2.0, lab_along(j), format!("{v:+.2}"))
+                        let (place, colours) = lab_track(j).unwrap_or_default();
+                        (letter, place, colours, format!("{v:+.2}"))
                     }
-                    (0, 0) if model.rgb_hue() => (
-                        letters[0],
-                        hue_position(HueControl::Slider, coords[0]),
-                        SLIDER_HUES
-                            .iter()
-                            .map(|h| srgb(model.to_rgb([h / 360.0, 1.0, model.ring_third(h / 360.0)])))
-                            .collect(),
-                        format!("{}\u{b0}", (coords[0] * 360.0).round() as i32),
-                    ),
-                    (0, 0) => (
-                        letters[0],
-                        coords[0],
-                        along(&|t| [t, 1.0, model.ring_third(t)], 24),
-                        format!("{}\u{b0}", (coords[0] * 360.0).round() as i32),
-                    ),
-                    (0, 1) if model == ColourModel::Hsb => (
-                        letters[1],
-                        coords[1],
-                        vec![argb(SATURATION_GREY), srgb(hsv_to_rgb([coords[0], 1.0, 1.0]))],
-                        format!("{}%", (coords[1] * 100.0).round() as i32),
-                    ),
-                    (0, 1) => (
-                        letters[1],
-                        coords[1],
-                        along(&|t| [coords[0], t, coords[2]], 8),
-                        format!("{}%", (coords[1] * 100.0).round() as i32),
-                    ),
-                    (0, _) if model == ColourModel::Hsb => (
-                        letters[2],
-                        coords[2],
-                        vec![Color32::BLACK, Color32::WHITE],
-                        format!("{}%", (coords[2] * 100.0).round() as i32),
-                    ),
-                    (0, _) => (
-                        letters[2],
-                        coords[2],
-                        along(&|t| [coords[0], coords[1], t], 12),
-                        format!("{}%", (coords[2] * 100.0).round() as i32),
-                    ),
+                    (0, j) => {
+                        let (place, colours) = tracks.get(j).cloned().unwrap_or_default();
+                        let shown = match j {
+                            0 => format!("{}\u{b0}", (coords[0] * 360.0).round() as i32),
+                            _ => format!("{}%", (coords.get(j).copied().unwrap_or(0.0) * 100.0).round() as i32),
+                        };
+                        (letters.get(j).copied().unwrap_or(""), place, colours, shown)
+                    }
                     (_, 0) => ("R", r as f32 / 255.0, vec![rgb_of(0, g, b), rgb_of(255, g, b)], r.to_string()),
                     (_, 1) => ("G", g as f32 / 255.0, vec![rgb_of(r, 0, b), rgb_of(r, 255, b)], g.to_string()),
                     _ => ("B", b as f32 / 255.0, vec![rgb_of(r, g, 0), rgb_of(r, g, 255)], b.to_string()),
@@ -1372,24 +1735,24 @@ impl Colours {
                 );
                 let track =
                     Rect::from_center_size(pos2(row.left() + 32.0 + 132.0, row.center().y), vec2(264.0, SLIDER_ROW));
-                let Some(to) = slider_row(ui, track, ("value", k, i), value, &colours) else { continue };
+                // a plugin's steps: a degree of hue, a percent, a level of red, green or blue
+                let unit = match (k, i) {
+                    (0, 0) if model != ColourModel::Oklab => 1.0 / 360.0,
+                    (0, _) => 0.01,
+                    _ => 1.0 / 255.0,
+                };
+                let Some(to) =
+                    slider_row_stepped(ui, track, ("value", k, i), value, &colours, self.steps.then_some(unit))
+                else {
+                    continue;
+                };
                 let byte = (to * 255.0).round() as u32;
                 match (k, i) {
                     (0, _) if model == ColourModel::Oklab => {
-                        let mut c = lab;
-                        if let Some(slot) = c.get_mut(i) {
-                            *slot = if i == 0 { to } else { (to * 2.0 - 1.0) * OKLAB_AB };
-                        }
-                        let [h, s, v] = rgb_to_hsv(oklab_to_rgb(c));
+                        let [h, s, v] = rgb_to_hsv(oklab_to_rgb(oklab_slid(lab, i, to)));
                         self.hsv = [if s > 0.0 { h } else { self.hsv[0] }, s, v];
                     }
-                    (0, _) => {
-                        let mut c = coords;
-                        if let Some(slot) = c.get_mut(i) {
-                            *slot = if i == 0 && model.rgb_hue() { hue_at(HueControl::Slider, to) } else { to };
-                        }
-                        self.set_model_coords(c);
-                    }
+                    (0, _) => self.set_model_coords(model.slid(coords, i, to)),
                     (_, 0) => self.set_rgb(session, byte << 16 | g << 8 | b),
                     (_, 1) => self.set_rgb(session, r << 16 | byte << 8 | b),
                     _ => self.set_rgb(session, r << 16 | g << 8 | byte),
@@ -1422,7 +1785,7 @@ pub(crate) fn hex_row(
         ui.painter(),
         pos2(row.left() + 13.0, row.center().y),
         Align2::LEFT_CENTER,
-        "Hexadecimal",
+        tr("Hexadecimal"),
         16.0,
         Weight::Regular,
         ink,
@@ -1524,6 +1887,7 @@ impl Colours {
             || self.short_menu.is_open()
             || self.harmony_menu.is_open()
             || self.model_menu.is_open()
+            || self.classic_menu.is_open()
             || self.takes_keys()
     }
 
@@ -1554,7 +1918,7 @@ impl Colours {
             }
             let ink = if on { Color32::WHITE } else { argb(PANEL_TITLE) };
             let weight = if on { Weight::SemiBold } else { Weight::Regular };
-            let words = ui.painter().layout_no_wrap(label.into(), weight.font(15.0), ink).size().x;
+            let words = crate::look::layout_no_wrap(ui.painter(), label.into(), weight.font(15.0), ink).size().x;
             let left = cell.center().x - (21.0 + 6.0 + words) / 2.0;
             look.icon(ui, icon, pos2(left + 10.5, cell.center().y), 21.0, ink);
             text(ui.painter(), pos2(left + 27.0, cell.center().y), Align2::LEFT_CENTER, label, 15.0, weight, ink);
@@ -1567,7 +1931,7 @@ impl Colours {
         let default = self.palettes.default_palette();
         let pad = if self.palette_cards { 8.0 } else { 8.5 };
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
-            egui::ScrollArea::vertical()
+            ScrollArea::vertical()
                 .id_salt("palettes")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
@@ -1679,9 +2043,14 @@ impl Colours {
                     },
                 );
                 job.wrap.max_width = PALETTE_TILE - 16.0;
-                let galley = painter.layout_job(job);
+                let galley = crate::look::layout_job(&painter, job);
                 // its baseline 11.5 above the bottom, as measured
-                painter.galley(pos2(tile.left() + 8.0, tile.bottom() - 8.0 - galley.size().y), galley, lettering);
+                crate::look::draw_layout(
+                    &painter,
+                    pos2(tile.left() + 8.0, tile.bottom() - 8.0 - galley.size().y),
+                    galley,
+                    lettering,
+                );
                 self.swatch_touch(ui, session, tile, i, slot, Some(rgb));
             }
         } else {
@@ -1748,13 +2117,21 @@ impl Colours {
         let ink = crate::menu::INK;
         let mut entries = Vec::new();
         if self.palettes.default_palette() != i {
-            entries.push(crate::menu::Entry::Item(&icons::MENU_CHECK_CIRCLE, "Set as active", ink));
+            entries.push(crate::menu::Entry::Item(
+                &icons::MENU_CHECK_CIRCLE,
+                procraft_core::message!("Set as active"),
+                ink,
+            ));
         }
-        entries.push(crate::menu::Entry::Item(&icons::MENU_DUPLICATE, "Duplicate", ink));
-        entries.push(crate::menu::Entry::Item(&icons::MENU_SHARE, "Share", ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
         if self.palettes.list().len() > 1 {
             entries.push(crate::menu::DIVIDER);
-            entries.push(crate::menu::Entry::Item(&icons::MENU_TRASH, "Delete", crate::menu::DANGER));
+            entries.push(crate::menu::Entry::Item(
+                &icons::MENU_TRASH,
+                procraft_core::message!("Delete"),
+                crate::menu::DANGER,
+            ));
         }
         let size = vec2(crate::menu::LIBRARY_WIDTH, crate::menu::entries_height(&entries));
         let rect = Rect::from_min_size(pos2(button.left() - 5.0 - size.x, button.top() + 25.0), size);
@@ -1778,7 +2155,7 @@ impl Colours {
             "Share" => {
                 let name = self.palettes.list().get(i as usize).map(|p| p.name.clone()).unwrap_or_default();
                 if let Some(bytes) = self.palettes.swatches_file(i) {
-                    crate::files::save_file(&bytes, &name, "swatches", "Palette");
+                    crate::files::save_file(&bytes, &name, "swatches", tr("Palette"));
                 }
             }
             _ => self.palettes.delete(i),
@@ -1791,11 +2168,11 @@ impl Colours {
     fn new_palette_menu(&mut self, ctx: &egui::Context, look: &mut Look, backdrops: &mut Vec<f32>) {
         let ink = crate::menu::INK;
         let entries = [
-            crate::menu::Entry::Item(&MENU_GRID, "Create new palette", ink),
-            crate::menu::Entry::Item(&icons::MENU_FOLDER, "New from file", ink),
-            crate::menu::Entry::Item(&icons::MENU_PHOTO, "New from photos", ink),
+            crate::menu::Entry::Item(&MENU_GRID, procraft_core::message!("Create new palette"), ink),
+            crate::menu::Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("New from file"), ink),
+            crate::menu::Entry::Item(&icons::MENU_PHOTO, procraft_core::message!("New from photos"), ink),
             crate::menu::DIVIDER,
-            crate::menu::Entry::Item(&icons::MENU_RESTORE, "Restore example palettes", ink),
+            crate::menu::Entry::Item(&icons::MENU_RESTORE, procraft_core::message!("Restore example palettes"), ink),
         ];
         let plus = self.new_palette_button;
         let size = vec2(crate::menu::LIBRARY_WIDTH, crate::menu::entries_height(&entries));
@@ -1817,13 +2194,13 @@ impl Colours {
         match i {
             0 => self.palettes.add(),
             1 => {
-                let Some((bytes, name)) = crate::files::pick_file("New palette from a file") else { return };
+                let Some((bytes, name)) = crate::files::pick_file(tr("New palette from a file")) else { return };
                 if !self.palettes.import_file(bytes.clone(), Some(name)) {
                     self.palette_from_picture(&bytes);
                 }
             }
             2 => {
-                let Some((bytes, _)) = crate::files::pick_file("New palette from a picture") else { return };
+                let Some((bytes, _)) = crate::files::pick_file(tr("New palette from a picture")) else { return };
                 self.palette_from_picture(&bytes);
             }
             _ => self.palettes.restore_examples(),
@@ -1833,11 +2210,11 @@ impl Colours {
     /// A palette of a picture's main colours (a PNG's), light to dark, added at the end.
     fn palette_from_picture(&mut self, bytes: &[u8]) {
         let Some(pixels) = crate::files::picture_pixels(bytes) else {
-            crate::files::say("This picture can't be read.");
+            crate::files::say(tr("This picture can't be read."));
             return;
         };
         if !self.palettes.add_from_pixels(pixels) {
-            crate::files::say("This picture can't be read.");
+            crate::files::say(tr("This picture can't be read."));
         }
     }
 }
@@ -1859,6 +2236,23 @@ pub(crate) fn slider_row(
     value: f32,
     colours: &[Color32],
 ) -> Option<f32> {
+    slider_row_stepped(ui, rect, id, value, colours, None)
+}
+
+/// How far in from either end of a slider a click steps it, while a plugin has them step.
+const STEP_END: f32 = 18.0;
+
+/// [`slider_row`], stepping `step` (a share of the track) at a click within [`STEP_END`] of either
+/// end, while a plugin has the sliders step: a drag from anywhere, or a click between, goes where it
+/// is.
+pub(crate) fn slider_row_stepped(
+    ui: &Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: f32,
+    colours: &[Color32],
+    step: Option<f32>,
+) -> Option<f32> {
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
     let y = rect.center().y;
     let track = Rect::from_min_max(pos2(rect.left(), y - 2.0), pos2(rect.right(), y + 2.0));
@@ -1867,6 +2261,20 @@ pub(crate) fn slider_row(
     let x = (rect.left() + value * rect.width()).clamp(rect.left() + pill.x / 2.0, rect.right() - pill.x / 2.0);
     ui.painter().rect_filled(Rect::from_center_size(pos2(x, y), pill), pill.y / 2.0, colour_along(colours, value));
     let p = response.interact_pointer_pos()?;
+    if let Some(unit) = step {
+        let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+        let side = if from.x < rect.left() + STEP_END {
+            -1.0
+        } else if from.x > rect.right() - STEP_END {
+            1.0
+        } else {
+            0.0
+        };
+        if side != 0.0 && !response.dragged() {
+            // pressed at an end: a step as it is let go, nothing until then
+            return response.clicked().then(|| (value + side * unit).clamp(0.0, 1.0));
+        }
+    }
     Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0))
 }
 
@@ -1929,47 +2337,22 @@ fn square_image(hue: f32, side: usize) -> egui::ColorImage {
     egui::ColorImage::new([side, side], pixels)
 }
 
-/// The most pixels across Classic's square has in a model other than HSB.
-const MODEL_SQUARE: usize = 256;
-
-/// Classic's square for a model other than HSB, at most [`MODEL_SQUARE`] pixels: saturation across
-/// and the model's third channel up. Worked out in bands on threads of their own, and small, as a
-/// hue drag redraws it every frame (it is a soft gradient: drawn up, it looks the same).
-fn model_square_image(model: ColourModel, hue: f32, side: usize) -> egui::ColorImage {
-    let side = side.clamp(1, MODEL_SQUARE);
-    let mut pixels = vec![Color32::BLACK; side * side];
-    let step = (side.max(2) - 1) as f32;
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
-    let rows = side.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, chunk) in pixels.chunks_mut(rows * side).enumerate() {
-            scope.spawn(move || {
-                for (k, px) in chunk.iter_mut().enumerate() {
-                    let (x, y) = ((k % side) as f32 / step, (band * rows + k / side) as f32 / step);
-                    *px = srgb(model.to_rgb([hue, x, 1.0 - y]));
-                }
-            });
-        }
-    });
-    egui::ColorImage::new([side, side], pixels)
+/// A picker's picture from the core (premultiplied RGBA, square) as an image.
+fn picture_image(rgba: &[u8]) -> egui::ColorImage {
+    let side = ((rgba.len() / 4) as f64).sqrt() as usize;
+    egui::ColorImage::from_rgba_premultiplied([side, side], rgba.get(..side * side * 4).unwrap_or_default())
 }
 
-/// Classic's three sliders in `model` at `coords`: where each stands, and the colours along it.
-fn classic_tracks(model: ColourModel, [h, s, t]: [f32; 3]) -> [(f32, Vec<Color32>); 3] {
-    let along = |at: &dyn Fn(f32) -> [f32; 3], n: usize| -> Vec<Color32> {
-        (0..=n).map(|k| srgb(model.to_rgb(at(k as f32 / n as f32)))).collect()
-    };
-    let hue = if model.rgb_hue() {
-        let hues = SLIDER_HUES.iter().map(|d| srgb(model.to_rgb([d / 360.0, 1.0, model.ring_third(d / 360.0)])));
-        (hue_position(HueControl::Slider, h), hues.collect())
-    } else {
-        (h, along(&|v| [v, 1.0, model.ring_third(v)], 24))
-    };
-    if model == ColourModel::Hsb {
-        let pure = srgb(hsv_to_rgb([h, 1.0, 1.0]));
-        return [hue, (s, vec![argb(SATURATION_GREY), pure]), (t, vec![Color32::BLACK, Color32::WHITE])];
-    }
-    [hue, (s, along(&|v| [h, v, t], 8)), (t, along(&|v| [h, s, v], 12))]
+/// Classic's square for a model other than HSB (the core's: small, as a hue drag redraws it every
+/// frame), saturation across and the model's third channel up.
+fn model_square_image(model: ColourModel, hue: f32, side: usize) -> egui::ColorImage {
+    picture_image(&model.square_picture(hue, side as u32))
+}
+
+/// Classic's three sliders in `model` at `coords` (the core's): where each stands, and the colours
+/// along it.
+fn classic_tracks(model: ColourModel, coords: [f32; 3]) -> [(f32, Vec<Color32>); 3] {
+    model.tracks(coords).map(|t| (t.place, t.colours.into_iter().map(|c| srgb(of_hex(c))).collect()))
 }
 
 /// A row of equal swatches in `rect` (its corners rounded as given); returns the one tapped, with
@@ -2077,79 +2460,16 @@ pub(crate) fn hue_slider(ui: &Ui, rect: Rect, id: &str, hsv: &mut [f32; 3]) -> b
 
 /// A colour knob: `fill` inside a thin white ring, over a soft shadow.
 fn knob(ui: &Ui, at: Pos2, r: f32, fill: Color32) {
-    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(0x59) };
+    knob_faded(ui, at, r, fill, 1.0);
+}
+
+/// [`knob`] at `alpha` (0..1).
+fn knob_faded(ui: &Ui, at: Pos2, r: f32, fill: Color32, alpha: f32) {
+    let shade = (0x59 as f32 * alpha).round() as u8;
+    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(shade) };
     ui.painter().add(shadow.as_shape(Rect::from_center_size(at, vec2(r * 2.0, r * 2.0)), r));
-    ui.painter().circle_filled(at, r, fill);
-    ui.painter().circle_stroke(at, r - 0.6, egui::Stroke::new(1.2, Color32::WHITE));
-}
-
-/// The ring's hue at `turn` (0..1 anticlockwise from the right): the ring's own spacing (HSB's, as
-/// measured) for a model with the RGB hue, else even.
-fn ring_hue(model: ColourModel, turn: f32) -> f32 {
-    if model.rgb_hue() { hue_at(HueControl::Ring, turn) } else { turn }
-}
-
-/// Where on the ring `hue` sits (0..1 anticlockwise from the right).
-fn ring_turn(model: ColourModel, hue: f32) -> f32 {
-    if model.rgb_hue() { hue_position(HueControl::Ring, hue) } else { hue.rem_euclid(1.0) }
-}
-
-/// The disc's picture for a model other than HSB, `side` pixels square: saturation across and the
-/// model's third channel up (the square fitted onto the disc), with a soft edge. Worked out in
-/// bands on threads of their own, as a hue drag redraws it every frame.
-fn model_disc_image(model: ColourModel, hue: f32, side: usize) -> egui::ColorImage {
-    let side = side.clamp(1, 4096);
-    let mut pixels = vec![Color32::TRANSPARENT; side * side];
-    let half = side as f32 / 2.0;
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
-    let rows = side.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, chunk) in pixels.chunks_mut(rows * side).enumerate() {
-            scope.spawn(move || {
-                for (k, px) in chunk.iter_mut().enumerate() {
-                    let (i, j) = ((k % side) as f32 + 0.5, (band * rows + k / side) as f32 + 0.5);
-                    let (u, v) = ((i - half) / half, (j - half) / half);
-                    let edge = ((1.0 - u.hypot(v)) * half + 0.5).clamp(0.0, 1.0);
-                    if edge <= 0.0 {
-                        continue;
-                    }
-                    let [x, y] = disc_to_square(u.clamp(-1.0, 1.0), v.clamp(-1.0, 1.0));
-                    let rgb = model.to_rgb([hue, (x + 1.0) / 2.0, (1.0 - y) / 2.0]);
-                    *px = srgb(rgb).gamma_multiply(edge);
-                }
-            });
-        }
-    });
-    egui::ColorImage::new([side, side], pixels)
-}
-
-/// HSY′'s wheel at linear luma `y`, as Krita's: `side` pixels square, hue round it (as the ring
-/// runs) and saturation out from the grey of that luma in the middle, worked out on linear light,
-/// with a soft edge.
-fn luma_wheel_image(y: f32, side: usize) -> egui::ColorImage {
-    let side = side.clamp(1, 4096);
-    let mut pixels = vec![Color32::TRANSPARENT; side * side];
-    let half = side as f32 / 2.0;
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
-    let rows = side.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, chunk) in pixels.chunks_mut(rows * side).enumerate() {
-            scope.spawn(move || {
-                for (k, px) in chunk.iter_mut().enumerate() {
-                    let (i, j) = ((k % side) as f32 + 0.5 - half, (band * rows + k / side) as f32 + 0.5 - half);
-                    let r = i.hypot(j) / half;
-                    let edge = ((1.0 - r) * half + 0.5).clamp(0.0, 1.0);
-                    if edge <= 0.0 {
-                        continue;
-                    }
-                    let turn = ((-j).atan2(i) / std::f32::consts::TAU + 1.0) % 1.0;
-                    let rgb = linear_hsy_to_rgb([ring_hue(ColourModel::Hsy, turn), r.min(1.0), y]);
-                    *px = srgb(rgb).gamma_multiply(edge);
-                }
-            });
-        }
-    });
-    egui::ColorImage::new([side, side], pixels)
+    ui.painter().circle_filled(at, r, fill.gamma_multiply(alpha));
+    ui.painter().circle_stroke(at, r - 0.6, egui::Stroke::new(1.2, Color32::WHITE.gamma_multiply(alpha)));
 }
 
 /// The hue ring, `side` pixels square (at `ppp` pixels a point), with soft edges, its hues as
@@ -2166,8 +2486,7 @@ fn ring_image(side: usize, ppp: f32, model: ColourModel) -> egui::ColorImage {
             continue;
         }
         let turn = ((-j).atan2(i) / std::f32::consts::TAU + 1.0) % 1.0;
-        let h = ring_hue(model, turn);
-        *px = srgb(model.to_rgb([h, 1.0, model.ring_third(h)])).gamma_multiply(cover);
+        *px = srgb(model.pure(model.ring_hue(turn))).gamma_multiply(cover);
     }
     egui::ColorImage::new([side, side], pixels)
 }
@@ -2225,6 +2544,27 @@ pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
 
+    /// Let go, the pinched disc springs to where it settles in about a third of a second, at any
+    /// frame rate, overshooting a little (half damped) and coming to rest exactly there.
+    #[test]
+    fn the_pinched_disc_springs_to_where_it_settles() {
+        let zoom = procraft_core::disc_zoom();
+        for dt in [1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.1] {
+            let mut p =
+                DiscPinch { shown: 1.4, fingers: None, target: zoom, speed: 0.0, touch: true, last: Instant::now() };
+            let (mut t, mut most) = (0.0f32, p.shown);
+            while !p.settle(dt) {
+                t += dt;
+                most = most.max(p.shown);
+                assert!(t < 1.5, "still moving after {t} s at {dt}");
+            }
+            assert_eq!(p.shown, zoom);
+            // at rest within 1.2 s, its swing past it under 30% of the way (a sixth for half damping)
+            assert!(t > 0.15 && t < 1.2, "settled after {t} s at {dt}");
+            assert!(most > zoom && most < zoom + (zoom - 1.4) * 0.3, "most {most} at {dt}");
+        }
+    }
+
     #[test]
     fn harmony_keeps_its_hue_and_saturation_through_black() {
         let mut pickers = Pickers::default();
@@ -2268,7 +2608,8 @@ mod tests {
             assert_eq!(at(15, 15), Some(Color32::BLACK), "{model:?}");
         }
         // its picture stays small however big the square is drawn
-        assert_eq!(model_square_image(ColourModel::Oklab, 0.2, 4000).size, [MODEL_SQUARE, MODEL_SQUARE]);
+        let most = procraft_core::MODEL_SQUARE as usize;
+        assert_eq!(model_square_image(ColourModel::Oklab, 0.2, 4000).size, [most, most]);
         // HLS's middle row is the pure hue at the right, where HSB's top row has it
         let hls = image(ColourModel::Hls);
         let pure = hls.pixels.get(7 * 16 + 15).copied().unwrap_or_default();
@@ -2283,5 +2624,97 @@ mod tests {
             let back = hue_at(HueControl::Slider, hue_position(HueControl::Slider, hue));
             assert!((back - hue).abs() < 1e-3, "{hue} came back {back}");
         }
+    }
+
+    #[test]
+    fn the_second_colour_swapped_in_is_kept_for_the_next_start() {
+        let session = CanvasSession::new(64, 64);
+        let mut colours = Colours::default();
+        assert_eq!(colours.secondary, [1.0, 1.0, 1.0], "white at first");
+        colours.set_rgb(&session, 0xFF0000);
+        colours.swap(&session);
+        assert_eq!(colours.secondary, [1.0, 0.0, 0.0]);
+        // told with the others each frame
+        colours.keep();
+        assert_eq!(colours.kept.second(), vec![1.0, 0.0, 0.0]);
+        colours.swap(&session);
+        colours.keep();
+        assert_eq!(colours.kept.second(), vec![1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_colour_button_s_hold_trades_the_colour_with_the_one_before_the_last_chosen() {
+        let session = CanvasSession::new(64, 64);
+        let mut colours = Colours::default();
+        colours.set_rgb(&session, 0xFF0000);
+        // nothing chosen or painted yet: nothing to go back to
+        assert!(!colours.previous(&session));
+        // the eyedropper picks green over red: held, red; held again, green
+        colours.picked(&session, 0x00FF00);
+        assert!(colours.previous(&session));
+        assert_eq!(to_hex(colours.rgb()), 0xFF0000);
+        assert!(colours.previous(&session));
+        assert_eq!(to_hex(colours.rgb()), 0x00FF00);
+        // the panel opened on green, closed on blue: held, green, not what it passed
+        colours.panel_shown(true);
+        colours.set_rgb(&session, 0x123456);
+        colours.set_rgb(&session, 0x0000FF);
+        colours.panel_shown(true);
+        colours.panel_shown(false);
+        assert!(colours.previous(&session));
+        assert_eq!(to_hex(colours.rgb()), 0x00FF00);
+        assert_eq!(procraft_core::COLOUR_HOLD_MS, 300);
+    }
+
+    #[test]
+    fn picking_the_background_the_panel_says_so_and_leaves_the_brush_s_colour() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let (ctx, mut look, mut drop) = (egui::Context::default(), Look::default(), ColourDrop::default());
+        crate::look::install_fonts(&ctx);
+        let session = CanvasSession::new(64, 64);
+        let mut colours = Colours { mode: Mode::Disc, ..Colours::default() };
+        colours.send(&session);
+        let brush = session.color();
+        colours.background = true;
+        // a colour taken while it picks the background goes to no brush
+        colours.set_rgb(&session, 0x3366CC);
+        assert_eq!(session.color(), brush);
+        assert_eq!(to_hex(colours.rgb()), 0x3366CC);
+        // its tick, 12 in from the right, level with the title, closes it
+        let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
+        let (mut tick, mut history) = (Pos2::ZERO, true);
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for step in 0..6 {
+            let events = match step {
+                2 => vec![Event::PointerMoved(tick)],
+                3 => vec![press(tick, true)],
+                4 => vec![press(tick, false)],
+                _ => Vec::new(),
+            };
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1100.0))),
+                time: Some(f64::from(step) / 60.0),
+                events,
+                ..RawInput::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                let shown =
+                    colours.show(ui.ctx(), &mut look, &session, &mut drop, button, &mut history, &mut Vec::new());
+                let body = panel::body(shown);
+                tick = pos2(body.right() - 12.0 - 22.0, body.top() + 19.0 + 22.0);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(colours.background_done);
+        assert_eq!(session.color(), brush);
+        // picking done, the brush's colour goes to the brush again
+        colours.background = false;
+        colours.set_rgb(&session, 0xCC3366);
+        assert_ne!(session.color(), brush);
     }
 }

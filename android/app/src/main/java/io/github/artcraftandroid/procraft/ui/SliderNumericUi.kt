@@ -18,6 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,7 +44,16 @@ private const val NUMERIC_WIDTH = 248
 
 @Composable
 fun SliderNumericUi(vm: CanvasViewModel) {
-    val isSize = vm.sliderNumeric ?: return
+    val open = vm.sliderNumeric != null
+    var lastIsSize by remember { mutableStateOf(true) }
+    vm.sliderNumeric?.let { lastIsSize = it }
+    val morph = rememberLiquidMorph(
+        expanded = open,
+        triggerKey = vm.sliderNumeric,
+        preset = LiquidMorphPreset.CONTEXT_MENU,
+    )
+    if (!morph.visible) return
+    val isSize = vm.sliderNumeric ?: lastIsSize
     val density = LocalDensity.current
     var typed by remember(isSize) { mutableStateOf("") }
     
@@ -82,42 +94,54 @@ fun SliderNumericUi(vm: CanvasViewModel) {
 
     var tall by remember(isSize) { mutableStateOf<Dp?>(null) }
 
-    BoxWithConstraints(Modifier.fillMaxSize().pointerInput(isSize) { detectTapGestures { vm.closeSliderNumeric() } }) {
+    BoxWithConstraints(
+        Modifier.fillMaxSize().then(
+            if (open) Modifier.pointerInput(isSize) { detectTapGestures { vm.closeSliderNumeric() } } else Modifier,
+        ),
+    ) {
         val width = NUMERIC_WIDTH.dp
-        val sideBar = Pc.sideBarFit(maxHeight)
-        
+        val sideBarTop = io.github.artcraftandroid.procraft.core.sideBarFit(maxHeight.value, Pc.barShown.value, vm.sideBarCentre).top.dp
+
         val rightHanded = vm.rightHanded
         val sideBarWidth = Pc.SideBarWidth
-        
-        val floatPadding = 12.dp
+
+        val floatPadding = 16.dp
         val percentageExtension = 30.dp
-        val gap = 12.dp // Offset sedikit ke kanan
-        
-        // Posisinya disamakan persis dengan SideBar agar tidak perlu menebak-nebak
+        val gap = 12.dp
+
         val left = if (rightHanded) {
             maxWidth - sideBarWidth - floatPadding - gap - width
         } else {
             sideBarWidth + floatPadding + gap
         }
-        
-        // Posisi Y dari target tap (teks persentase) ditambah dengan offset Y SideBar
-        // Kita tambahkan percentageExtension * 2 karena:
-        // 1. Box SideBar memiliki top padding sebesar percentageExtension
-        // 2. Teks persentase di Chrome.kt memiliki offset Y yang juga ditambahkan percentageExtension,
-        //    tapi nilai percentageExtension tersebut tidak ikut dikirim di dalam vm.sliderNumericPos.y
-        val tapCenterY = with(density) { vm.sliderNumericPos.y.toDp() } + 9.dp // 9.dp adalah setengah dari tinggi teks persentase (18.dp / 2)
-        val at = sideBar.top + (percentageExtension * 6) + tapCenterY
-        
-        val height = tall ?: 0.dp
+
+        val tapCenterY = with(density) { vm.sliderNumericPos.y.toDp() } + 9.dp
+        val at = sideBarTop + (percentageExtension * 6) + tapCenterY
+
+        val height = tall ?: 384.dp
         val top = (at - height / 2).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
 
-        Popover(
-            width,
-            Modifier.offset(left, top).alpha(if (tall == null) 0f else 1f)
-                .onSizeChanged { tall = with(density) { it.height.toDp() } }
-                .pointerInput(Unit) { detectTapGestures { } },
-            corner = 20.dp,
-        ) {
+        val origin = if (rightHanded) TransformOrigin(1f, 0.5f) else TransformOrigin(0f, 0.5f)
+        val anchored = morph.withContext(anchorId = null, anchor = null, origin = origin, clampToTarget = false)
+        val panelLook = PanelLook(
+            alpha = anchored.glassAlpha,
+            scale = 1f,
+            pivot = Offset.Zero,
+            contentAlpha = anchored.contentAlpha,
+            morph = anchored,
+        )
+
+        CompositionLocalProvider(LocalLiquidMorph provides anchored) {
+            ProvidePanelLook(panelLook) {
+                Popover(
+                    width,
+                    Modifier.offset(left, top)
+                        .liquidGlassMorph(morph = anchored, corner = 20.dp)
+                        .then(if (!open) Modifier.takingNoTouches() else Modifier)
+                        .onSizeChanged { tall = with(density) { it.height.toDp() } }
+                        .pointerInput(Unit) { detectTapGestures { } },
+                    corner = 20.dp,
+                ) {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                 Text(if (isSize) "Brush Size" else "Brush Opacity", color = numericTitleInk, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp))
                 Row(Modifier.fillMaxWidth().height(41.dp).clip(RoundedCornerShape(10.dp)).background(fieldIdle), verticalAlignment = Alignment.CenterVertically) {
@@ -151,6 +175,8 @@ fun SliderNumericUi(vm: CanvasViewModel) {
                             Text(".", color = numericInk, fontSize = 22.sp)
                         }
                     }
+                }
+            }
                 }
             }
         }

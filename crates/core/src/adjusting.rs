@@ -21,6 +21,12 @@ use crate::gradients::Gradients;
 /// Painted on, bloom starts smaller and burns more.
 const PENCIL_BLOOM_SIZE: f32 = 0.335;
 const PENCIL_BLOOM_BURN: f32 = 0.57;
+/// Painted on (Pencil), the colour adjustments start where their first strokes show: the hue a
+/// fifth of the way round back (30%), the midtones' balance a quarter towards cyan and magenta and
+/// a quarter towards blue, the curve lifted through two points (as the tester's pictures show).
+const PENCIL_HSB: [f32; 3] = [0.3, 0.5, 0.5];
+const PENCIL_MIDTONES: [f32; 3] = [0.25, 0.25, 0.75];
+const PENCIL_CURVE: [(f32, f32); 4] = [(0.0, 0.0), (0.28, 0.45), (0.75, 0.9), (1.0, 1.0)];
 /// How close (0..1) a curve's point may come to its neighbours.
 const CURVE_GAP: f32 = 0.01;
 /// The clone source's ring (points from its centre), and how far off it a touch still takes it.
@@ -44,8 +50,95 @@ fn glitch_defaults() -> [Vec<f32>; 4] {
     [vec![1.0, 0.09, 1.0], vec![0.2, 0.3, 1.0], vec![0.8, 0.19, 1.0], vec![0.98, -0.5, 0.85, 0.5]]
 }
 
-fn straight() -> Vec<(f32, f32)> {
+pub(crate) fn straight() -> Vec<(f32, f32)> {
     vec![(0.0, 0.0), (1.0, 1.0)]
+}
+
+/// How many curves are kept: all, red, green, blue, and alpha (a filter layer's alone).
+pub(crate) const CURVES: usize = 5;
+
+/// How long after a control's last change another of it still goes on the same step: a slider's
+/// drag sends its values as it goes, and nothing as it ends.
+pub(crate) const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a change to an open adjustment was made with. The changes of one control dragged one
+/// after another, each within [`STEP_GAP`] of the last, are one step: a slider's drag, a curve's
+/// point put down and dragged, a drag across the canvas. A choice is a step each time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Amount,
+    Hsb(usize),
+    Balance(usize),
+    /// A curve's point (its channel and place), put down or dragged; or one taken off.
+    Curve(usize, usize),
+    CurvePointOff,
+    Gradient,
+    NoiseKind,
+    Noise(usize),
+    NoiseWays,
+    Bloom(usize),
+    HalftoneKind,
+    ChromaKind,
+    Chroma(usize),
+    ChromaDrag,
+    GlitchKind,
+    Glitch(usize),
+    Pencil,
+    /// Perspective blur's puck or arrow: its steps are its own (`perspective_before`).
+    Perspective,
+}
+
+impl Control {
+    /// Whether it is dragged (its changes one after another one step), not chosen.
+    fn dragged(self) -> bool {
+        matches!(
+            self,
+            Control::Amount
+                | Control::Hsb(_)
+                | Control::Balance(_)
+                | Control::Curve(..)
+                | Control::Noise(_)
+                | Control::Bloom(_)
+                | Control::Chroma(_)
+                | Control::ChromaDrag
+                | Control::Glitch(_)
+        )
+    }
+}
+
+/// An adjustment's values as they were on one side of one of its steps.
+#[derive(Clone, Debug, PartialEq)]
+struct Values {
+    amount: f32,
+    hsb: [f32; 3],
+    balance: [f32; 9],
+    curves: [Vec<(f32, f32)>; CURVES],
+    gradient: usize,
+    noise_kind: NoiseKind,
+    noise: [f32; 3],
+    noise_multi: bool,
+    noise_added: bool,
+    bloom: [f32; 3],
+    halftone_kind: HalftoneKind,
+    chroma_kind: ChromaticKind,
+    chroma: [[f32; 2]; 2],
+    chroma_offset: (f32, f32),
+    glitch_kind: GlitchKind,
+    glitch: [Vec<f32>; 4],
+    motion: (f32, f32),
+}
+
+/// The adjustments that show as they open (their values drawn before anything changes).
+fn shows_as_it_opens(adjustment: Adjustment) -> bool {
+    matches!(
+        adjustment,
+        Adjustment::GradientMap
+            | Adjustment::Glitch
+            | Adjustment::DropShadow
+            | Adjustment::LongShadow
+            | Adjustment::Repeater
+            | Adjustment::Threshold
+    )
 }
 
 /// What an open adjustment shows: its values as its bar and panels show them.
@@ -77,6 +170,10 @@ pub struct AdjustShown {
     /// x, y pairs (0..1).
     pub curve_channel: u32,
     pub curves: Vec<Vec<f32>>,
+    /// How many of the curves its panel offers: 4 (all, red, green, blue), or 5 with alpha last,
+    /// for a filter layer's curves (interface 18).
+    #[uniffi(default = 4)]
+    pub curve_channels: u32,
     /// The gradient mapped by (its place in the library).
     pub gradient: u32,
     pub noise_kind: NoiseKind,
@@ -105,6 +202,8 @@ pub struct AdjustShown {
     pub repeater: Vec<f32>,
     /// Cloning: where the source is in the window (x, y; none when not cloning or off the view).
     pub clone_puck: Option<Vec<f32>>,
+    /// Cloning: the source is locked (held on): each stroke copies from where it was locked.
+    pub clone_locked: bool,
     /// Perspective blur: all round or towards its arrow, and (on the layer, not painted on) its
     /// puck in the window and a point along its arrow there (x, y, then x, y; window pixels).
     pub perspective_kind: PerspectiveKind,
@@ -133,7 +232,8 @@ pub(crate) struct Adjusting {
     balance_tone: usize,
     balance: [f32; 9],
     curve_channel: usize,
-    curves: [Vec<(f32, f32)>; 4],
+    curves: [Vec<(f32, f32)>; CURVES],
+    curve_channels: usize,
     gradient: usize,
     gradients: Option<Arc<Gradients>>,
     noise_kind: NoiseKind,
@@ -149,6 +249,8 @@ pub(crate) struct Adjusting {
     chroma_from: (f32, f32),
     glitch_kind: GlitchKind,
     glitch: [Vec<f32>; 4],
+    /// A motion blur's drag (window pixels), its way and length.
+    motion: (f32, f32),
     liquify_kind: LiquifyKind,
     /// Size, pressure, distortion and momentum; each way keeps its own distortion.
     liquify: [f32; 4],
@@ -161,10 +263,18 @@ pub(crate) struct Adjusting {
     repeater: [f32; 6],
     /// Changed since it opened (a slider, a choice, a liquify stroke): undo takes that back.
     touched: bool,
+    /// Its own steps since it opened (or was last kept): the values before each, and after each
+    /// undone (for redo); and the control the last change was made with, and when.
+    steps: Vec<Values>,
+    undone: Vec<Values>,
+    last: Option<(Control, std::time::Instant)>,
     /// Cloning: the source (canvas pixels), how far it is from the brush once a stroke fixed that,
     /// and where it was before each stroke kept and each undone (for undo and redo).
     puck: Option<Vec2>,
     puck_offset: Option<Vec2>,
+    /// Where the source is locked (held on), if it is: each stroke starts copying from there, and
+    /// the source stays put through it.
+    puck_lock: Option<Vec2>,
     puck_before: Vec<Vec2>,
     puck_after: Vec<Vec2>,
     /// Perspective blur: its way, its puck and arrow, and where they were before each drag on the
@@ -209,7 +319,8 @@ impl Default for Adjusting {
             balance_tone: 1,
             balance: [0.5; 9],
             curve_channel: 0,
-            curves: [straight(), straight(), straight(), straight()],
+            curves: std::array::from_fn(|_| straight()),
+            curve_channels: 4,
             gradient: 0,
             gradients: None,
             noise_kind: NoiseKind::Clouds,
@@ -224,6 +335,7 @@ impl Default for Adjusting {
             chroma_from: (0.0, 0.0),
             glitch_kind: GlitchKind::Artifact,
             glitch: glitch_defaults(),
+            motion: (0.0, 0.0),
             liquify_kind: LiquifyKind::Push,
             liquify: [0.5, 1.0, 0.0, 0.0],
             liquify_distortions: [0.0; LIQUIFY_KINDS],
@@ -234,8 +346,12 @@ impl Default for Adjusting {
             threshold: [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             repeater: [3.0, 40.0, 0.0, 0.0, 0.0, 0.0],
             touched: false,
+            steps: Vec::new(),
+            undone: Vec::new(),
+            last: None,
             puck: None,
             puck_offset: None,
+            puck_lock: None,
             puck_before: Vec::new(),
             puck_after: Vec::new(),
             perspective_kind: PerspectiveKind::Positional,
@@ -247,15 +363,43 @@ impl Default for Adjusting {
 }
 
 impl Adjusting {
+    /// None open and every value as a new artwork has them, but with the gradients the app gave
+    /// (theirs, not the artwork's): for an artwork opened again in place (see `lost.rs`).
+    pub(crate) fn keeping_library(&self) -> Adjusting {
+        Adjusting { gradients: self.gradients.clone(), ..Adjusting::default() }
+    }
+
     /// The adjustment open, and whether it is painted on (Pencil).
     pub(crate) fn open(&self) -> Option<(Adjustment, bool)> {
         self.open.map(|a| (a, self.pencil))
+    }
+
+    /// Whether Preview is held on the adjustment open: the layer shows as it was.
+    pub(crate) fn previewing(&self) -> bool {
+        self.open.is_some() && self.preview
     }
 
     /// One open as if begun (for the touches' tests, which have no canvas to begin it on).
     #[cfg(test)]
     pub(crate) fn opened(adjustment: Adjustment) -> Adjusting {
         Adjusting { open: Some(adjustment), ..Adjusting::default() }
+    }
+
+    /// Liquify's Adjust amount as an undo or redo left it, and whether it holds anything liquified.
+    pub(crate) fn liquify_follows(&mut self, amount: f32, liquified: bool) {
+        self.liquify_amount = amount;
+        self.liquified = liquified;
+    }
+
+    /// Liquify opened again by an undo or a redo, as it was: its brush as it is set.
+    pub(crate) fn liquify_open_again(&mut self) {
+        self.open = Some(Adjustment::Liquify);
+        self.pencil = false;
+        self.preview = false;
+        self.touched = true;
+        self.puck = None;
+        self.puck_offset = None;
+        self.puck_lock = None;
     }
 
     /// The liquify brush as it is set.
@@ -266,6 +410,17 @@ impl Adjusting {
 
     pub(crate) fn liquify_momentum(&self) -> f32 {
         self.liquify[3]
+    }
+
+    /// Cloning, where the source is locked, if it is.
+    pub(crate) fn puck_lock(&self) -> Option<Vec2> {
+        self.puck_lock
+    }
+
+    /// Cloning with the source locked at `lock`: after a stroke it is there (as it was through it).
+    pub(crate) fn lock_back(&mut self, lock: Vec2) {
+        self.puck = Some(lock);
+        self.puck_offset = None;
     }
 
     /// Cloning, undo puts the source back where it was before the last stroke, and redo where
@@ -305,12 +460,42 @@ impl Adjusting {
         self.open == Some(Adjustment::ChromaticAberration) && self.chroma_kind == ChromaticKind::Displace
     }
 
+    /// Curves open on a filter layer (interface 18): its five curves as it keeps them, alpha too.
+    pub(crate) fn open_layer_curves(&mut self, curves: [Vec<(f32, f32)>; CURVES]) {
+        self.open = Some(Adjustment::Curves);
+        self.curves = curves;
+        self.curve_channel = 0;
+        self.curve_channels = CURVES;
+        self.amount = 0.0;
+        self.pencil = false;
+        self.preview = false;
+        self.touched = false;
+        self.forget_steps();
+    }
+
+    /// Gradient Map open on a filter layer (interface 18), library gradient `gradient` chosen.
+    pub(crate) fn open_layer_gradient(&mut self, gradient: usize) {
+        self.open = Some(Adjustment::GradientMap);
+        self.gradient = gradient;
+        self.amount = 1.0;
+        self.pencil = false;
+        self.preview = false;
+        self.touched = false;
+        self.forget_steps();
+    }
+
+    /// The gradients of the library, if it is given.
+    pub(crate) fn gradient_list(&self) -> Vec<crate::gradients::GradientInfo> {
+        self.gradients.as_ref().map(|g| g.list()).unwrap_or_default()
+    }
+
     /// A plugin's filter is open, as if just begun.
     pub(crate) fn open_plugin(&mut self) {
         self.open = Some(Adjustment::Plugin);
         self.pencil = false;
         self.preview = false;
         self.touched = false;
+        self.forget_steps();
     }
 
     /// The plugin's filter open has stopped.
@@ -327,6 +512,83 @@ impl Adjusting {
     /// Open, and changed since it opened: undo takes that back.
     pub(crate) fn touched(&self) -> bool {
         self.open.is_some() && self.touched
+    }
+
+    /// Open on the layer with a step of its own undone: redo makes it again.
+    pub(crate) fn can_redo(&self) -> bool {
+        self.open.is_some() && !self.pencil && !self.undone.is_empty()
+    }
+
+    /// The step under way ends: the next change is a step of its own (a new drag across the
+    /// canvas).
+    pub(crate) fn step_ends(&mut self) {
+        self.last = None;
+    }
+
+    /// Its steps gone: opened afresh, or what it did kept.
+    fn forget_steps(&mut self) {
+        self.steps.clear();
+        self.undone.clear();
+        self.last = None;
+    }
+
+    fn values(&self) -> Values {
+        Values {
+            amount: self.amount,
+            hsb: self.hsb,
+            balance: self.balance,
+            curves: self.curves.clone(),
+            gradient: self.gradient,
+            noise_kind: self.noise_kind,
+            noise: self.noise,
+            noise_multi: self.noise_multi,
+            noise_added: self.noise_added,
+            bloom: self.bloom,
+            halftone_kind: self.halftone_kind,
+            chroma_kind: self.chroma_kind,
+            chroma: self.chroma,
+            chroma_offset: self.chroma_offset,
+            glitch_kind: self.glitch_kind,
+            glitch: self.glitch.clone(),
+            motion: self.motion,
+        }
+    }
+
+    fn set_values(&mut self, v: Values) {
+        self.amount = v.amount;
+        self.hsb = v.hsb;
+        self.balance = v.balance;
+        self.curves = v.curves;
+        self.gradient = v.gradient;
+        self.noise_kind = v.noise_kind;
+        self.noise = v.noise;
+        self.noise_multi = v.noise_multi;
+        self.noise_added = v.noise_added;
+        self.bloom = v.bloom;
+        self.halftone_kind = v.halftone_kind;
+        self.chroma_kind = v.chroma_kind;
+        self.chroma = v.chroma;
+        self.chroma_offset = v.chroma_offset;
+        self.glitch_kind = v.glitch_kind;
+        self.glitch = v.glitch;
+        self.motion = v.motion;
+    }
+
+    /// A change made with `control`, the values `before` it: a step of its own, or the step under
+    /// way gone on (the same control again within [`STEP_GAP`]); nothing changed, no step. What
+    /// was undone can't be redone after it.
+    fn stepped(&mut self, before: Values, control: Control) {
+        if self.values() == before {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let going_on =
+            control.dragged() && self.last.is_some_and(|(c, at)| c == control && now.duration_since(at) < STEP_GAP);
+        if !going_on || self.steps.is_empty() {
+            self.steps.push(before);
+        }
+        self.last = Some((control, now));
+        self.undone.clear();
     }
 
     fn changed(&self) -> bool {
@@ -376,6 +638,7 @@ impl Adjusting {
             balance: self.balance.to_vec(),
             curve_channel: self.curve_channel as u32,
             curves: self.curves.iter().map(|c| c.iter().flat_map(|&(x, y)| [x, y]).collect()).collect(),
+            curve_channels: self.curve_channels as u32,
             gradient: self.gradient as u32,
             noise_kind: self.noise_kind,
             noise: self.noise.to_vec(),
@@ -399,6 +662,7 @@ impl Adjusting {
                 let at = v.to_screen().apply(p);
                 vec![at.x, at.y]
             }),
+            clone_locked: self.puck_lock.is_some(),
             perspective_kind: self.perspective_kind,
             perspective_puck: self.perspective_puck(view, middle),
             changed: self.changed(),
@@ -433,7 +697,7 @@ enum Redraw {
     Tritone([f32; 9]),
     Vibrance(f32),
     Balance([f32; 9]),
-    Curves([Vec<f32>; 4]),
+    Curves([Vec<f32>; CURVES]),
     Gradient(Vec<f32>, f32),
     Noise(NoiseKind, f32, [f32; 3], bool, bool),
     Bloom(f32, [f32; 3]),
@@ -445,6 +709,8 @@ enum Redraw {
     LongShadow([f32; 7]),
     Repeater([f32; 6]),
     Threshold([f32; 8]),
+    /// A motion blur's drag (window pixels).
+    Motion(f32, f32),
 }
 
 impl Adjusting {
@@ -455,6 +721,7 @@ impl Adjusting {
             Some(Adjustment::GaussianBlur) => Redraw::Swipe(SwipeAdjustment::GaussianBlur, a),
 
             Some(Adjustment::Sharpen) => Redraw::Swipe(SwipeAdjustment::Sharpen, a),
+            Some(Adjustment::MotionBlur) => Redraw::Motion(self.motion.0, self.motion.1),
             Some(Adjustment::PerspectiveBlur) => Redraw::Perspective(
                 self.perspective_kind,
                 a,
@@ -509,15 +776,16 @@ impl Adjusting {
 
 impl CanvasSession {
     /// Undo (`undo`) or redo with an adjustment open on the layer (not painted on): undo takes
-    /// back what it changed since it opened and it stays open (named for the notice); with nothing
-    /// changed, `step` is made and it opens again on what that leaves. Redo leaves changes made
-    /// alone (they would be lost). None when no such adjustment is open.
+    /// back its last step (a slider's drag, a curve's point, a choice) and it stays open (named for
+    /// the notice), back past its first as it opened; redo makes the last undone again. With
+    /// nothing changed, `step` is made and it opens again on what that leaves. Redo leaves changes
+    /// made since alone (they would be lost). None when no such adjustment is open.
     pub(crate) fn step_adjusting(
         &self,
         step: impl FnOnce(&Self) -> Option<String>,
         undo: bool,
     ) -> Option<Option<String>> {
-        let (open, touched) = self.adjusting(|a, _| (a.open, a.touched));
+        let (open, touched, redo) = self.adjusting(|a, _| (a.open, a.touched, !a.undone.is_empty()));
         let open = open?;
         if self.shared.lock().pencil {
             return None;
@@ -526,10 +794,16 @@ impl CanvasSession {
         if self.perspective_step(undo) {
             return Some(Some(crate::adjust_menu::adjustment_label(open)));
         }
+        // its own steps, one at a time
+        let own = if undo { touched } else { redo };
+        if own && self.step_values(open, undo) {
+            return Some(Some(crate::adjust_menu::adjustment_label(open)));
+        }
         if touched {
             if !undo {
                 return Some(None);
             }
+            // changed with no steps of its own (a plugin's filter): all of it taken back
             self.adjustment_again(open, false);
             return Some(Some(crate::adjust_menu::adjustment_label(open)));
         }
@@ -539,6 +813,43 @@ impl CanvasSession {
         self.adjustment_start(open);
         self.adjusting(|a, _| (a.perspective_kind, a.perspective) = kept);
         Some(name)
+    }
+
+    /// The open adjustment's own last step taken back (`undo`), or the last undone made again: its
+    /// values as they were on the step's other side, and redrawn. Taken back past its first, it is
+    /// as it opened (the layer as it was, exactly), with its steps still there to redo. Returns
+    /// whether there was one to step.
+    fn step_values(&self, open: Adjustment, undo: bool) -> bool {
+        let stepped = self.adjusting(|a, _| {
+            let values = if undo { a.steps.pop() } else { a.undone.pop() }?;
+            let now = a.values();
+            if undo {
+                a.undone.push(now);
+            } else {
+                a.steps.push(now);
+            }
+            a.last = None;
+            Some((values, a.steps.is_empty()))
+        });
+        let Some((values, first)) = stepped else { return false };
+        if undo && first {
+            let undone = self.adjusting(|a, _| std::mem::take(&mut a.undone));
+            self.adjustment_again(open, false);
+            let redraw = self.adjusting(|a, _| {
+                a.set_values(values);
+                a.undone = undone;
+                if shows_as_it_opens(open) { a.redraw() } else { Redraw::None }
+            });
+            self.redraw_adjustment(redraw);
+        } else {
+            let redraw = self.adjusting(|a, _| {
+                a.set_values(values);
+                a.touched = true;
+                a.redraw()
+            });
+            self.redraw_adjustment(redraw);
+        }
+        true
     }
 
     /// Perspective blur's puck and arrow stepped back (`undo`) or on a drag, and the blur redrawn.
@@ -569,6 +880,15 @@ impl CanvasSession {
     }
 
     fn redraw_adjustment(&self, redraw: Redraw) {
+        // a filter layer's editor sets the layer, not pixels
+        let set = match &redraw {
+            Redraw::Curves(curves) => self.set_layer_curves(curves),
+            Redraw::Gradient(stops, _) => self.set_layer_gradient(stops),
+            _ => false,
+        };
+        if set {
+            return;
+        }
         match redraw {
             Redraw::None => {}
             Redraw::Swipe(kind, amount) => self.adjust_swipe(kind, amount),
@@ -589,7 +909,7 @@ impl CanvasSession {
                 let tone = |k: usize| v.get(k * 3..k * 3 + 3).map(<[f32]>::to_vec).unwrap_or_default();
                 self.adjust_color_balance(tone(0), tone(1), tone(2));
             }
-            Redraw::Curves([all, red, green, blue]) => self.adjust_curves(all, red, green, blue),
+            Redraw::Curves([all, red, green, blue, _]) => self.adjust_curves(all, red, green, blue),
             Redraw::Gradient(stops, amount) => self.adjust_gradient_map(stops, amount),
             Redraw::Noise(kind, amount, [scale, octaves, turbulence], multi, added) => {
                 self.adjust_noise(kind, amount, scale, octaves, turbulence, multi, added);
@@ -606,17 +926,23 @@ impl CanvasSession {
             Redraw::LongShadow(v) => self.adjust_long_shadow(v[0], v[1], v[2], v[3], v[4], v[5], v[6] > 0.5),
             Redraw::Repeater(v) => self.adjust_repeater(v[0].round().clamp(1.0, 64.0) as u32, v[1], v[2], v[3], v[4], v[5]),
             Redraw::Threshold(v) => self.adjust_threshold(v[0], v[1], vec![v[2], v[3], v[4]], vec![v[5], v[6], v[7]]),
+            Redraw::Motion(dx, dy) => {
+                self.adjust_motion(dx, dy);
+            }
         }
     }
 
-    /// Changes the open adjustment's values with `f` and redraws it.
-    fn change_adjustment(&self, f: impl FnOnce(&mut Adjusting, (u32, u32))) {
+    /// Changes the open adjustment's values with `f`, which says the control it changed them
+    /// with (a step of its own, or the one under way gone on), and redraws it.
+    fn change_adjustment(&self, f: impl FnOnce(&mut Adjusting, (u32, u32)) -> Control) {
         let redraw = self.adjusting(|a, window| {
             if a.open.is_none() {
                 return Redraw::None;
             }
             a.touched = true;
-            f(a, window);
+            let before = a.values();
+            let control = f(a, window);
+            a.stepped(before, control);
             a.redraw()
         });
         self.redraw_adjustment(redraw);
@@ -634,7 +960,43 @@ impl CanvasSession {
     /// can't be adjusted. The amount starts at none (a gradient map's at all of it), HSB, colour
     /// balance and curves as they were; the other adjustments keep their settings.
     pub fn adjustment_start(&self, adjustment: Adjustment) -> bool {
+        let opened = self.adjustment_start_now(adjustment);
+        let mut name = crate::trail::Name::NONE;
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{adjustment:?}"));
+        crate::trail::note_named(crate::trail::Act::AdjustmentBegan, name, [i64::from(opened), 0, 0]);
+        opened
+    }
+
+    /// [`CanvasSession::adjustment_start`], before the trail notes it.
+    fn adjustment_start_now(&self, adjustment: Adjustment) -> bool {
+        self.frames_laid_first();
+        // Liquify leaves an alpha locked layer alone; the others take one layer
+        use crate::layers::Blocked;
+        if matches!(self.why_not_adjusted(adjustment), Some(Blocked::AlphaLocked | Blocked::Group | Blocked::Several)) {
+            return false;
+        }
         self.adjustment_end(true);
+        // a filter layer's editor, again as it began (Reset, Undo, Apply)
+        if matches!(adjustment, Adjustment::Curves | Adjustment::GradientMap) && self.filter_layer_editor_again() {
+            return true;
+        }
+        let is_live_adj = {
+            let st = self.shared.lock();
+            st.doc.layer(st.doc.current()).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Adjustment)
+        };
+        if is_live_adj && matches!(adjustment, Adjustment::Liquify | Adjustment::Clone | Adjustment::Plugin) {
+            return false;
+        }
+        let saved_ui = if is_live_adj {
+            let st = self.shared.lock();
+            st.doc
+                .layer(st.doc.current())
+                .and_then(|l| l.live_adjustment())
+                .filter(|la| adjustment_from_name(&la.kind) == Some(adjustment))
+                .and_then(|la| la.ui_state)
+        } else {
+            None
+        };
         let begun = match adjustment {
             Adjustment::Liquify => self.liquify_begin(),
             Adjustment::Clone => self.clone_begin(),
@@ -656,6 +1018,9 @@ impl CanvasSession {
             a.amount = if adjustment == Adjustment::GradientMap { 1.0 } else { 0.0 };
             a.pencil = adjustment == Adjustment::Clone;
             a.preview = false;
+            if let Some(ref ui) = saved_ui {
+                let _ = a.restore_live_ui_json(ui);
+            }
             a.hsb = [0.5; 3];
             a.brightness_contrast = [0.5; 2];
             a.black_and_white = [0.5; 6];
@@ -667,13 +1032,17 @@ impl CanvasSession {
             a.tritone = [0.5; 9];
             a.vibrance = 0.5;
             a.balance = [0.5; 9];
-            a.curves = [straight(), straight(), straight(), straight()];
+            a.curves = std::array::from_fn(|_| straight());
+            a.curve_channels = 4;
             a.chroma_offset = (0.0, 0.0);
+            a.motion = (0.0, 0.0);
             a.liquified = false;
             a.touched = false;
+            a.forget_steps();
             a.liquify_amount = 1.0;
             a.puck = None;
             a.puck_offset = None;
+            a.puck_lock = None;
             a.puck_before.clear();
             a.puck_after.clear();
             a.perspective_kind = PerspectiveKind::Positional;
@@ -683,19 +1052,7 @@ impl CanvasSession {
             a.threshold = [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
             a.repeater = [3.0, 40.0, 0.0, 0.0, 0.0, 0.0];
             // a gradient map and a glitch show at once
-            if matches!(
-                adjustment,
-                Adjustment::GradientMap
-                    | Adjustment::Glitch
-                    | Adjustment::DropShadow
-                    | Adjustment::LongShadow
-                    | Adjustment::Repeater
-                    | Adjustment::Threshold
-            ) {
-                a.redraw()
-            } else {
-                Redraw::None
-            }
+            if shows_as_it_opens(adjustment) { a.redraw() } else { Redraw::None }
         });
         self.redraw_adjustment(redraw);
         if adjustment == Adjustment::Clone {
@@ -709,13 +1066,19 @@ impl CanvasSession {
     /// Ends the open adjustment: `commit` keeps it as one undo step, otherwise the layer goes back.
     /// Returns whether one was open.
     pub fn adjustment_end(&self, commit: bool) -> bool {
+        self.frames_laid_first();
+        if commit {
+            self.adjustment_preview(false);
+        }
         let open = self.adjusting(|a, _| {
             a.preview = false;
             a.pencil = false;
             a.puck = None;
+            a.puck_lock = None;
             a.open.take().is_some()
         });
         if open {
+            crate::trail::note(crate::trail::Act::AdjustmentEnded, [i64::from(commit), 0, 0]);
             self.adjust_end(commit);
             let mut st = self.shared.lock();
             st.scene_selection_back();
@@ -733,7 +1096,10 @@ impl CanvasSession {
 
     /// The amount moved by `step` (a swipe's), within 0..1.
     pub fn adjustment_amount_by(&self, step: f32) {
-        self.change_adjustment(|a, _| a.amount = (a.amount + step).clamp(0.0, 1.0));
+        self.change_adjustment(|a, _| {
+            a.amount = (a.amount + step).clamp(0.0, 1.0);
+            Control::Amount
+        });
     }
 
     /// A motion blur's drag reached (`dx`, `dy`) window pixels from where it began: along it,
@@ -741,12 +1107,23 @@ impl CanvasSession {
     pub fn adjustment_motion(&self, dx: f32, dy: f32) {
         if self.adjusting(|a, _| a.open == Some(Adjustment::MotionBlur)) {
             let amount = self.adjust_motion(dx, dy);
-            self.adjusting(|a, _| a.amount = amount);
+            self.adjusting(|a, _| {
+                a.touched = true;
+                let before = a.values();
+                a.amount = amount;
+                a.motion = (dx, dy);
+                a.stepped(before, Control::Amount);
+            });
         }
     }
 
     pub fn adjustment_hsb(&self, hue: f32, saturation: f32, brightness: f32) {
-        self.change_adjustment(|a, _| a.hsb = [hue, saturation, brightness].map(|v| v.clamp(0.0, 1.0)));
+        self.change_adjustment(|a, _| {
+            let hsb = [hue, saturation, brightness].map(|v| v.clamp(0.0, 1.0));
+            let moved = a.hsb.iter().zip(&hsb).position(|(was, now)| was != now).unwrap_or(0);
+            a.hsb = hsb;
+            Control::Hsb(moved)
+        });
     }
 
     pub fn adjustment_black_and_white(
@@ -759,16 +1136,17 @@ impl CanvasSession {
         magentas: f32,
     ) {
         self.change_adjustment(|a, _| {
-            a.black_and_white = [reds, yellows, greens, cyans, blues, magentas].map(|v| v.clamp(0.0, 1.0))
+            a.black_and_white = [reds, yellows, greens, cyans, blues, magentas].map(|v| v.clamp(0.0, 1.0));
+            Control::Amount
         });
     }
 
     pub fn adjustment_color_offset(&self, r: f32, g: f32, b: f32) {
-        self.change_adjustment(|a, _| a.color_offset = [r, g, b].map(|v| v.clamp(0.0, 1.0)));
+        self.change_adjustment(|a, _| { a.color_offset = [r, g, b].map(|v| v.clamp(0.0, 1.0)); Control::Amount });
     }
 
     pub fn adjustment_unsharp_mask(&self, radius: f32, amount: f32, threshold: f32) {
-        self.change_adjustment(|a, _| a.unsharp_mask = [radius, amount, threshold].map(|v| v.clamp(0.0, 1.0)));
+        self.change_adjustment(|a, _| { a.unsharp_mask = [radius, amount, threshold].map(|v| v.clamp(0.0, 1.0)); Control::Amount });
     }
 
     pub fn adjustment_fast_lens_blur(
@@ -782,12 +1160,14 @@ impl CanvasSession {
         ring: f32,
     ) {
         self.change_adjustment(|a, _| {
-            a.fast_lens_blur = [radius, blades, roundness, rotation, threshold, gain, ring].map(|v| v.clamp(0.0, 1.0))
+            a.fast_lens_blur = [radius, blades, roundness, rotation, threshold, gain, ring].map(|v| v.clamp(0.0, 1.0));
+            Control::Amount
         });
     }
     pub fn adjustment_camera_lens_blur(&self, radius: f32, blades: f32, roundness: f32, gain: f32) {
         self.change_adjustment(|a, _| {
-            a.camera_lens_blur = [radius, blades, roundness, gain].map(|v| v.clamp(0.0, 1.0))
+            a.camera_lens_blur = [radius, blades, roundness, gain].map(|v| v.clamp(0.0, 1.0));
+            Control::Amount
         });
     }
     pub fn adjustment_tritone(&self, shadows: Vec<f32>, midtones: Vec<f32>, highlights: Vec<f32>) {
@@ -802,14 +1182,15 @@ impl CanvasSession {
                 *x = x.clamp(0.0, 1.0);
             }
             a.tritone = arr;
+            Control::Amount
         });
     }
     pub fn adjustment_vibrance(&self, amount: f32) {
-        self.change_adjustment(|a, _| a.vibrance = amount.clamp(0.0, 1.0));
+        self.change_adjustment(|a, _| { a.vibrance = amount.clamp(0.0, 1.0); Control::Amount });
     }
 
     pub fn adjustment_exposure(&self, exposure: f32, offset: f32, gamma: f32) {
-        self.change_adjustment(|a, _| a.exposure = [exposure, offset, gamma].map(|v| v.clamp(0.0, 1.0)));
+        self.change_adjustment(|a, _| { a.exposure = [exposure, offset, gamma].map(|v| v.clamp(0.0, 1.0)); Control::Amount });
     }
 
     pub fn adjustment_drop_shadow(
@@ -833,7 +1214,8 @@ impl CanvasSession {
                 g.clamp(0.0, 1.0),
                 b.clamp(0.0, 1.0),
                 if shadow_only { 1.0 } else { 0.0 },
-            ]
+            ];
+            Control::Amount
         });
     }
 
@@ -856,13 +1238,15 @@ impl CanvasSession {
                 g.clamp(0.0, 1.0),
                 b.clamp(0.0, 1.0),
                 if shadow_only { 1.0 } else { 0.0 },
-            ]
+            ];
+            Control::Amount
         });
     }
 
     pub fn adjustment_repeater(&self, copies: f32, pos_x: f32, pos_y: f32, rot_x: f32, rot_y: f32, rot_z: f32) {
         self.change_adjustment(|a, _| {
             a.repeater = [copies.clamp(1.0, 64.0), pos_x, pos_y, rot_x, rot_y, rot_z];
+            Control::Amount
         });
     }
 
@@ -880,11 +1264,12 @@ impl CanvasSession {
         self.change_adjustment(|a, _| {
             a.threshold =
                 [threshold, blend_with_original, c1_r, c1_g, c1_b, c2_r, c2_g, c2_b].map(|v| v.clamp(0.0, 1.0));
+            Control::Amount
         });
     }
 
     pub fn adjustment_brightness_contrast(&self, brightness: f32, contrast: f32) {
-        self.change_adjustment(|a, _| a.brightness_contrast = [brightness, contrast].map(|v| v.clamp(0.0, 1.0)));
+        self.change_adjustment(|a, _| { a.brightness_contrast = [brightness, contrast].map(|v| v.clamp(0.0, 1.0)); Control::Amount });
     }
 
     /// Colour balance's tone shown: 0 shadows, 1 midtones, 2 highlights.
@@ -899,22 +1284,27 @@ impl CanvasSession {
             if let Some(v) = a.balance.get_mut(i) {
                 *v = value.clamp(0.0, 1.0);
             }
+            Control::Balance(i)
         });
     }
 
-    /// Curves' channel shown: 0 all, 1 red, 2 green, 3 blue.
+    /// Curves' channel shown: 0 all, 1 red, 2 green, 3 blue (4 alpha, on a filter layer).
     pub fn adjustment_curve_channel(&self, channel: u32) {
-        self.adjusting(|a, _| a.curve_channel = (channel as usize).min(3));
+        self.adjusting(|a, _| a.curve_channel = (channel as usize).min(a.curve_channels.max(1) - 1));
     }
 
     /// Adds a point to the channel shown; returns its index.
     pub fn adjustment_curve_add(&self, x: f32, y: f32) -> u32 {
         let mut at = 0;
         self.change_adjustment(|a, _| {
-            let Some(points) = a.curves.get_mut(a.curve_channel) else { return };
+            let channel = a.curve_channel;
+            let Some(points) = a.curves.get_mut(channel) else { return Control::CurvePointOff };
             let p = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
             at = points.partition_point(|q| q.0 <= p.0);
             points.insert(at, p);
+            // a point put down begins a step, which dragging it goes on
+            a.last = None;
+            Control::Curve(channel, at)
         });
         at as u32
     }
@@ -922,16 +1312,19 @@ impl CanvasSession {
     /// Moves point `index` of the channel shown to (`x`, `y`), kept between its neighbours.
     pub fn adjustment_curve_move(&self, index: u32, x: f32, y: f32) {
         self.change_adjustment(|a, _| {
-            let Some(points) = a.curves.get_mut(a.curve_channel) else { return };
+            let channel = a.curve_channel;
             let i = index as usize;
+            let control = Control::Curve(channel, i);
+            let Some(points) = a.curves.get_mut(channel) else { return control };
             if i >= points.len() {
-                return;
+                return control;
             }
             let lo = if i == 0 { 0.0 } else { points.get(i - 1).map_or(0.0, |p| p.0 + CURVE_GAP) };
             let hi = points.get(i + 1).map_or(1.0, |p| p.0 - CURVE_GAP);
             if let Some(p) = points.get_mut(i) {
                 *p = (x.clamp(lo, lo.max(hi)), y.clamp(0.0, 1.0));
             }
+            control
         });
     }
 
@@ -944,6 +1337,7 @@ impl CanvasSession {
             {
                 points.remove(index as usize);
             }
+            Control::CurvePointOff
         });
     }
 
@@ -953,11 +1347,15 @@ impl CanvasSession {
         self.change_adjustment(|a, _| {
             let count = a.gradients.as_ref().map_or(1, |g| g.list().len()).max(1);
             a.gradient = (index as usize).min(count - 1);
+            Control::Gradient
         });
     }
 
     pub fn adjustment_noise_kind(&self, kind: NoiseKind) {
-        self.change_adjustment(|a, _| a.noise_kind = kind);
+        self.change_adjustment(|a, _| {
+            a.noise_kind = kind;
+            Control::NoiseKind
+        });
     }
 
     /// Noise's slider `index` (0 scale, 1 octaves, 2 turbulence) moved to `value` (0..1).
@@ -966,6 +1364,7 @@ impl CanvasSession {
             if let Some(v) = a.noise.get_mut(index as usize) {
                 *v = value.clamp(0.0, 1.0);
             }
+            Control::Noise(index as usize)
         });
     }
 
@@ -974,6 +1373,7 @@ impl CanvasSession {
         self.change_adjustment(|a, _| {
             a.noise_multi = multi;
             a.noise_added = added;
+            Control::NoiseWays
         });
     }
 
@@ -983,15 +1383,22 @@ impl CanvasSession {
             if let Some(v) = a.bloom.get_mut(index as usize) {
                 *v = value.clamp(0.0, 1.0);
             }
+            Control::Bloom(index as usize)
         });
     }
 
     pub fn adjustment_halftone_kind(&self, kind: HalftoneKind) {
-        self.change_adjustment(|a, _| a.halftone_kind = kind);
+        self.change_adjustment(|a, _| {
+            a.halftone_kind = kind;
+            Control::HalftoneKind
+        });
     }
 
     pub fn adjustment_chroma_kind(&self, kind: ChromaticKind) {
-        self.change_adjustment(|a, _| a.chroma_kind = kind);
+        self.change_adjustment(|a, _| {
+            a.chroma_kind = kind;
+            Control::ChromaKind
+        });
     }
 
     /// Chromatic aberration's slider `index` of the kind shown moved to `value` (0..1).
@@ -1000,6 +1407,7 @@ impl CanvasSession {
             if let Some(v) = a.chroma.get_mut(a.chroma_kind as usize).and_then(|c| c.get_mut(index as usize)) {
                 *v = value.clamp(0.0, 1.0);
             }
+            Control::Chroma(a.chroma_kind as usize * 2 + index as usize)
         });
     }
 
@@ -1015,11 +1423,15 @@ impl CanvasSession {
             let whole = w.min(h) as f32 / 4.0;
             let far = a.chroma_offset.0.hypot(a.chroma_offset.1);
             a.amount = if whole > 0.0 { (far / whole).clamp(0.0, 1.0) } else { 0.0 };
+            Control::ChromaDrag
         });
     }
 
     pub fn adjustment_glitch_kind(&self, kind: GlitchKind) {
-        self.change_adjustment(|a, _| a.glitch_kind = kind);
+        self.change_adjustment(|a, _| {
+            a.glitch_kind = kind;
+            Control::GlitchKind
+        });
     }
 
     /// Slider `index` of the glitch kind shown moved to `value` (0..1, or −1..1 for diverge's
@@ -1029,14 +1441,20 @@ impl CanvasSession {
             if let Some(v) = a.glitch.get_mut(a.glitch_kind as usize).and_then(|g| g.get_mut(index as usize)) {
                 *v = value.clamp(-1.0, 1.0);
             }
+            Control::Glitch(a.glitch_kind as usize * 8 + index as usize)
         });
     }
 
     /// The layer shown as it was before the adjustment, or as adjusted.
     pub fn adjustment_preview(&self, original: bool) {
-        if self.adjusting(|a, _| a.open.map(|_| a.preview = original)).is_some() {
-            self.adjust_preview(original);
+        {
+            let mut st = self.shared.lock();
+            if st.filters.layer.is_some() || st.adjust.open.is_none() || st.adjust.preview == original {
+                return;
+            }
+            st.adjust.preview = original;
         }
+        self.adjust_preview(original);
     }
 
     /// Every value back to where the adjustment started.
@@ -1049,6 +1467,10 @@ impl CanvasSession {
 
     /// Keeps what the adjustment did as one undo step and starts it again from there.
     pub fn adjustment_apply(&self) {
+        if self.shared.lock().live_adj.is_some() {
+            self.adjustment_end(true);
+            return;
+        }
         match self.adjusting(|a, _| a.open) {
             // it draws as it opens: opened again, it would go over what it did
             Some(Adjustment::Plugin) => {
@@ -1059,11 +1481,18 @@ impl CanvasSession {
         }
     }
 
-    /// Takes back the adjustment's changes (perspective blur's puck a drag at a time), or with
-    /// none, the last one kept.
+    /// Takes back the adjustment's changes a step at a time (perspective blur's puck a drag at a
+    /// time; Liquify's a step at a time), or with none, the last one kept.
     pub fn adjustment_undo(&self) {
+        if self.step_liquify(true).is_some() {
+            return;
+        }
         let Some((open, changed)) = self.adjusting(|a, _| a.open.map(|o| (o, a.changed()))) else { return };
         if self.perspective_step(true) {
+            return;
+        }
+        let own = self.adjusting(|a, _| a.touched && !a.pencil);
+        if own && self.step_values(open, true) {
             return;
         }
         if changed {
@@ -1090,6 +1519,31 @@ impl CanvasSession {
         }
         self.adjust_pencil();
         self.adjusting(|a, _| a.pencil = true);
+        // the colour adjustments start where their first strokes show, as the others start at an
+        // amount of their own
+        match open {
+            Adjustment::Hsb => self.change_adjustment(|a, _| {
+                a.hsb = PENCIL_HSB;
+                Control::Pencil
+            }),
+            Adjustment::ColorBalance => self.change_adjustment(|a, _| {
+                a.balance = [0.5; 9];
+                if let Some(midtones) = a.balance.get_mut(3..6) {
+                    midtones.copy_from_slice(&PENCIL_MIDTONES);
+                }
+                a.balance_tone = 1;
+                Control::Pencil
+            }),
+            Adjustment::Curves => self.change_adjustment(|a, _| {
+                a.curves = std::array::from_fn(|_| straight());
+                if let Some(all) = a.curves.first_mut() {
+                    *all = PENCIL_CURVE.to_vec();
+                }
+                a.curve_channel = 0;
+                Control::Pencil
+            }),
+            _ => {}
+        }
         let Some(amount) = adjustment_pencil_amount(open) else { return };
         if open == Adjustment::Bloom {
             self.adjusting(|a, _| {
@@ -1102,7 +1556,10 @@ impl CanvasSession {
             let scale = self.shared.lock().display_scale;
             self.adjustment_motion(amount * MOTION_DRAG_PT * scale, 0.0);
         } else {
-            self.change_adjustment(|a, _| a.amount = amount);
+            self.change_adjustment(|a, _| {
+                a.amount = amount;
+                Control::Pencil
+            });
         }
     }
 
@@ -1147,6 +1604,11 @@ impl CanvasSession {
         self.liquify_amount(amount);
     }
 
+    /// The finger let go of Adjust's slider: that drag is an undo step of its own.
+    pub fn adjustment_liquify_amount_end(&self) {
+        self.shared.lock().liquify_adjust_ends();
+    }
+
     /// Everything liquify did undone.
     pub fn adjustment_liquify_reset(&self) {
         self.liquify_reset();
@@ -1174,6 +1636,18 @@ impl CanvasSession {
         self.liquify_held(x, y, from, to, brush)
     }
 
+    /// The pen's barrel rolled `turn` radians with the liquify brush at window point (`x`, `y`):
+    /// a twirl turns with it.
+    pub fn adjustment_liquify_rolled(&self, x: f32, y: f32, turn: f32) {
+        let brush = self.adjusting(|a, _| a.liquify_brush());
+        if self.liquify_rolled(x, y, turn, brush) {
+            self.adjusting(|a, _| {
+                a.liquified = true;
+                a.touched = true;
+            });
+        }
+    }
+
     /// The liquify brush lifts: true if it, or what it threw off, goes on.
     pub fn adjustment_liquify_lift(&self) -> bool {
         let (brush, momentum) = self.adjusting(|a, _| (a.liquify_brush(), a.liquify_momentum()));
@@ -1194,6 +1668,10 @@ impl CanvasSession {
             let Some(at) = st.window_to_canvas(x, y) else { return };
             st.adjust.puck = Some(at);
             st.adjust.puck_offset = None;
+            // a locked source dragged stays locked where it is put
+            if st.adjust.puck_lock.is_some() {
+                st.adjust.puck_lock = Some(at);
+            }
         }
         self.clone_source(x, y);
     }
@@ -1203,22 +1681,44 @@ impl CanvasSession {
         let points = self.adjusting(|a, _| a.curves.get(channel as usize).cloned().unwrap_or_else(straight));
         self.curve_shape(points.iter().flat_map(|&(x, y)| [x, y]).collect())
     }
+
+    /// Whether Clone's source held on, still, locks it (or lets it go): the phone's, which shows
+    /// the lock. Off (the default: the tablet's, which shows none), a hold on the source does
+    /// nothing.
+    pub fn set_clone_hold_lock(&self, on: bool) {
+        self.shared.lock().clone_hold_lock = on;
+    }
 }
 
 impl CanvasSession {
     /// Cloning, a stroke reached window point `at` (`start`: it begins there): the source follows
     /// the brush, as far from it as the first stroke after it moved put it.
     pub(crate) fn clone_stroke_at(&self, at: (f32, f32), start: bool) {
-        let mut st = self.shared.lock();
-        let Some(puck) = st.adjust.puck else { return };
-        let Some(at) = st.window_to_canvas(at.0, at.1) else { return };
-        let a = &mut st.adjust;
-        if start {
-            a.puck_before.push(puck);
-            a.puck_after.clear();
+        self.shared.lock().clone_stroke_held(at, start);
+    }
+
+    /// Cloning, locks the source where it is (`on`) or lets it go: locked, each stroke copies
+    /// from there, the source staying put; free, it follows the brush, keeping its distance from
+    /// it. Returns whether it is locked.
+    pub fn adjustment_clone_lock(&self, on: bool) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if st.adjust.open != Some(crate::adjust_menu::Adjustment::Clone) {
+            return false;
         }
-        let offset = *a.puck_offset.get_or_insert(puck - at);
-        a.puck = Some(at + offset);
+        let Some(puck) = st.adjust.puck else { return false };
+        st.adjust.puck_lock = on.then_some(puck);
+        // either way, the next stroke copies from where the source is now
+        st.adjust.puck_offset = None;
+        st.clone_source = Some(puck);
+        st.clone_offset = None;
+        on
+    }
+
+    /// Cloning, the source held on: locked if it was free, free if it was locked.
+    pub(crate) fn clone_lock_held(&self) -> bool {
+        let locked = self.shared.lock().adjust.puck_lock.is_some();
+        self.adjustment_clone_lock(!locked) != locked
     }
 
     /// Cloning, where the source is in the window.
@@ -1249,7 +1749,10 @@ impl CanvasSession {
     /// Perspective blur's puck dragged to window point (`x`, `y`).
     pub(crate) fn perspective_move(&self, x: f32, y: f32) {
         let Some(at) = self.shared.lock().window_to_canvas(x, y) else { return };
-        self.change_adjustment(|a, _| a.perspective.origin = Some(at));
+        self.change_adjustment(|a, _| {
+            a.perspective.origin = Some(at);
+            Control::Perspective
+        });
     }
 
     /// Perspective blur's arrow turned to point from its puck at window point (`x`, `y`).
@@ -1260,12 +1763,40 @@ impl CanvasSession {
             st.window_to_canvas(x, y).map(|at| at - st.adjust.perspective.origin.unwrap_or(middle))
         };
         if let Some(away) = away.filter(|d| d.length() > 0.0) {
-            self.change_adjustment(|a, _| a.perspective.arrow = away.y.atan2(away.x));
+            self.change_adjustment(|a, _| {
+                a.perspective.arrow = away.y.atan2(away.x);
+                Control::Perspective
+            });
         }
     }
 }
 
 impl crate::State {
+    /// [`CanvasSession::clone_stroke_at`], the canvas held.
+    pub(crate) fn clone_stroke_held(&mut self, at: (f32, f32), start: bool) {
+        let Some(puck) = self.adjust.puck else { return };
+        let Some(at) = self.window_to_canvas(at.0, at.1) else { return };
+        let a = &mut self.adjust;
+        if start {
+            a.puck_before.push(puck);
+            a.puck_after.clear();
+            // locked, the stroke copies from the lock again, wherever it starts
+            if let Some(lock) = a.puck_lock {
+                a.puck = Some(lock);
+                a.puck_offset = None;
+                self.clone_source = Some(lock);
+                self.clone_offset = None;
+            }
+        }
+        // locked, the source stays put through the stroke
+        if self.adjust.puck_lock.is_some() {
+            return;
+        }
+        let a = &mut self.adjust;
+        let offset = *a.puck_offset.get_or_insert(puck - at);
+        a.puck = Some(at + offset);
+    }
+
     /// The canvas angle (radians) of the way that points at `angle` in the window.
     fn canvas_angle(&self, angle: f32) -> f32 {
         let way = Vec2::new(angle.cos(), angle.sin());
@@ -1309,3 +1840,180 @@ mod tests {
     }
 }
 
+
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveAdjUiState {
+    kind: String,
+    amount: f32,
+    hsb: [f32; 3],
+    brightness_contrast: [f32; 2],
+    black_and_white: [f32; 6],
+    color_offset: [f32; 3],
+    exposure: [f32; 3],
+    unsharp_mask: [f32; 3],
+    fast_lens_blur: [f32; 7],
+    camera_lens_blur: [f32; 4],
+    tritone: [f32; 9],
+    vibrance: f32,
+    balance: [f32; 9],
+    curves: Vec<Vec<(f32, f32)>>,
+    gradient: usize,
+    noise_kind: u32,
+    noise: [f32; 3],
+    noise_multi: bool,
+    noise_added: bool,
+    bloom: [f32; 3],
+    halftone_kind: u32,
+    chroma_kind: u32,
+    chroma: [[f32; 2]; 2],
+    chroma_offset: (f32, f32),
+    glitch_kind: u32,
+    glitch: Vec<Vec<f32>>,
+    motion: (f32, f32),
+    drop_shadow: Vec<f32>,
+    long_shadow: Vec<f32>,
+    threshold: Vec<f32>,
+    repeater: Vec<f32>,
+}
+
+pub(crate) fn adjustment_from_name(name: &str) -> Option<Adjustment> {
+    Some(match name {
+        "Hsb" => Adjustment::Hsb,
+        "BrightnessContrast" => Adjustment::BrightnessContrast,
+        "BlackAndWhite" => Adjustment::BlackAndWhite,
+        "ColorOffset" => Adjustment::ColorOffset,
+        "Exposure" => Adjustment::Exposure,
+        "Tritone" => Adjustment::Tritone,
+        "Vibrance" => Adjustment::Vibrance,
+        "ColorBalance" => Adjustment::ColorBalance,
+        "Curves" => Adjustment::Curves,
+        "GradientMap" => Adjustment::GradientMap,
+        "GaussianBlur" => Adjustment::GaussianBlur,
+        "MotionBlur" => Adjustment::MotionBlur,
+        "PerspectiveBlur" => Adjustment::PerspectiveBlur,
+        "UnsharpMask" => Adjustment::UnsharpMask,
+        "FastLensBlur" => Adjustment::FastLensBlur,
+        "CameraLensBlur" => Adjustment::CameraLensBlur,
+        "Noise" => Adjustment::Noise,
+        "Sharpen" => Adjustment::Sharpen,
+        "Bloom" => Adjustment::Bloom,
+        "Glitch" => Adjustment::Glitch,
+        "Halftone" => Adjustment::Halftone,
+        "ChromaticAberration" => Adjustment::ChromaticAberration,
+        "DeepGlow" => Adjustment::DeepGlow,
+        "DropShadow" => Adjustment::DropShadow,
+        "LongShadow" => Adjustment::LongShadow,
+        "Repeater" => Adjustment::Repeater,
+        "Threshold" => Adjustment::Threshold,
+        _ => return None,
+    })
+}
+
+impl Adjusting {
+    pub(crate) fn open_kind(&self) -> Option<Adjustment> {
+        self.open
+    }
+
+    pub(crate) fn to_live_ui_json(&self) -> Option<String> {
+        let open = self.open?;
+        let state = LiveAdjUiState {
+            kind: format!("{open:?}"),
+            amount: self.amount,
+            hsb: self.hsb,
+            brightness_contrast: self.brightness_contrast,
+            black_and_white: self.black_and_white,
+            color_offset: self.color_offset,
+            exposure: self.exposure,
+            unsharp_mask: self.unsharp_mask,
+            fast_lens_blur: self.fast_lens_blur,
+            camera_lens_blur: self.camera_lens_blur,
+            tritone: self.tritone,
+            vibrance: self.vibrance,
+            balance: self.balance,
+            curves: self.curves.to_vec(),
+            gradient: self.gradient,
+            noise_kind: self.noise_kind as u32,
+            noise: self.noise,
+            noise_multi: self.noise_multi,
+            noise_added: self.noise_added,
+            bloom: self.bloom,
+            halftone_kind: self.halftone_kind as u32,
+            chroma_kind: self.chroma_kind as u32,
+            chroma: self.chroma,
+            chroma_offset: self.chroma_offset,
+            glitch_kind: self.glitch_kind as u32,
+            glitch: self.glitch.to_vec(),
+            motion: self.motion,
+            drop_shadow: self.drop_shadow.to_vec(),
+            long_shadow: self.long_shadow.to_vec(),
+            threshold: self.threshold.to_vec(),
+            repeater: self.repeater.to_vec(),
+        };
+        serde_json::to_string(&state).ok()
+    }
+
+    pub(crate) fn restore_live_ui_json(&mut self, json: &str) -> Option<Adjustment> {
+        let s: LiveAdjUiState = serde_json::from_str(json).ok()?;
+        let adj = adjustment_from_name(&s.kind)?;
+        self.amount = s.amount;
+        self.hsb = s.hsb;
+        self.brightness_contrast = s.brightness_contrast;
+        self.black_and_white = s.black_and_white;
+        self.color_offset = s.color_offset;
+        self.exposure = s.exposure;
+        self.unsharp_mask = s.unsharp_mask;
+        self.fast_lens_blur = s.fast_lens_blur;
+        self.camera_lens_blur = s.camera_lens_blur;
+        self.tritone = s.tritone;
+        self.vibrance = s.vibrance;
+        self.balance = s.balance;
+        for (dst, src) in self.curves.iter_mut().zip(s.curves) {
+            *dst = src;
+        }
+        self.gradient = s.gradient;
+        self.noise_kind = match s.noise_kind {
+            1 => NoiseKind::Billows,
+            2 => NoiseKind::Ridges,
+            _ => NoiseKind::Clouds,
+        };
+        self.noise = s.noise;
+        self.noise_multi = s.noise_multi;
+        self.noise_added = s.noise_added;
+        self.bloom = s.bloom;
+        self.halftone_kind = match s.halftone_kind {
+            1 => HalftoneKind::ScreenPrint,
+            2 => HalftoneKind::Newspaper,
+            _ => HalftoneKind::FullColor,
+        };
+        self.chroma_kind = match s.chroma_kind {
+            1 => ChromaticKind::Displace,
+            _ => ChromaticKind::Perspective,
+        };
+        self.chroma = s.chroma;
+        self.chroma_offset = s.chroma_offset;
+        self.glitch_kind = match s.glitch_kind {
+            1 => GlitchKind::Wave,
+            2 => GlitchKind::Signal,
+            3 => GlitchKind::Diverge,
+            _ => GlitchKind::Artifact,
+        };
+        for (dst, src) in self.glitch.iter_mut().zip(s.glitch) {
+            *dst = src;
+        }
+        self.motion = s.motion;
+        if s.drop_shadow.len() == self.drop_shadow.len() {
+            self.drop_shadow.copy_from_slice(&s.drop_shadow);
+        }
+        if s.long_shadow.len() == self.long_shadow.len() {
+            self.long_shadow.copy_from_slice(&s.long_shadow);
+        }
+        if s.threshold.len() == self.threshold.len() {
+            self.threshold.copy_from_slice(&s.threshold);
+        }
+        if s.repeater.len() == self.repeater.len() {
+            self.repeater.copy_from_slice(&s.repeater);
+        }
+        Some(adj)
+    }
+}

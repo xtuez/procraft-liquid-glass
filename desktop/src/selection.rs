@@ -4,6 +4,8 @@
 //! dragged out and the freehand path, dashed; the crosshair and the bar while a colour
 //! selection's threshold is slid). The shared touches make the selections.
 
+use procraft_core::tr;
+
 use std::collections::HashMap;
 
 use egui::{
@@ -15,16 +17,18 @@ use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, text};
 use crate::transform::{
     Button, DASH, DASH_GAP, MENU_ARROW, MENU_GROUP, MENU_TEXT, MENU_WIDTH, Tapped, button_tip, floating_toolbar,
-    menu_slider, menu_title, popover_frame,
+    menu_slider_let_go, menu_title, popover_frame,
 };
 
-/// The selection toolbar's buttons with room, and where the window is narrow.
+/// The selection toolbar's buttons with room (narrower where the window is).
 const BUTTON_ROOMY: f32 = 83.0;
-const BUTTON_NARROW: f32 = 70.0;
 const FEATHER_WIDTH: f32 = 250.0;
 const START_DOT: u32 = 0xFFC7C7C7;
 const MESSAGE_BAR: Themed = Themed(0xFF606060, 0xFFD0D0D0);
 const MESSAGE_TEXT: Themed = Themed(0xFFB5B5B5, 0xFF3B3B3B);
+/// A kept selection's row slid left this far shows Delete (59 x 38, 13 in from the right) beside it.
+const SAVED_REVEAL: f32 = 82.0;
+const SAVED_DELETE: u32 = 0xFFEE4246;
 const KINDS: [SelectKind; 4] =
     [SelectKind::Automatic, SelectKind::Freehand, SelectKind::Rectangle, SelectKind::Ellipse];
 
@@ -48,22 +52,30 @@ pub struct Selection {
     /// Whether there is a selection; Color Fill on; the feather's amount; the popover open; the
     /// selections kept and their pictures.
     has: bool,
+    /// On a plugin's layer, the box round the strokes the selection takes (four corners, x then y,
+    /// canvas pixels); empty otherwise. And the artwork's revision and whether anything was selected
+    /// when it was read.
+    taken: Vec<f32>,
+    taken_at: Option<(u64, bool)>,
     color_fill: bool,
     feather: f32,
     popup: Popup,
     saved: u32,
     pictures: HashMap<u32, TextureHandle>,
+    /// A kept selection's row being slid (which, and how far), and the one slid open.
+    saved_drag: Option<(u32, f32)>,
+    saved_open: Option<u32>,
 }
 
 impl Selection {
-    /// The icon of how it selects now, for the pointer over the canvas.
-    pub fn kind_icon(&self) -> &'static icons::Icon {
-        match self.kind {
-            SelectKind::Automatic => &icons::AUTOMATIC,
-            SelectKind::Freehand => &icons::FREEHAND,
-            SelectKind::Rectangle => &icons::RECTANGLE_SHAPE,
-            SelectKind::Ellipse => &icons::ELLIPSE_SHAPE,
-        }
+    /// The tool as it starts, Color Fill on or off as it was left.
+    pub fn with_color_fill(on: bool) -> Selection {
+        Selection { color_fill: on, ..Selection::default() }
+    }
+
+    /// Color Fill is on: what is selected is filled as the tool closes.
+    pub fn color_fill(&self) -> bool {
+        self.color_fill
     }
 }
 
@@ -77,11 +89,15 @@ impl Default for Selection {
             sliding: None,
             drag: None,
             has: false,
+            taken: Vec::new(),
+            taken_at: None,
             color_fill: false,
             feather: 0.0,
             popup: Popup::None,
             saved: 0,
             pictures: HashMap::new(),
+            saved_drag: None,
+            saved_open: None,
         }
     }
 }
@@ -96,12 +112,14 @@ impl Selection {
         self.look(session);
     }
 
-    /// The tool closes; a freehand path drawn is closed into a selection.
+    /// The tool closes; a freehand path drawn is closed into a selection. With Color Fill, what is
+    /// selected is filled and the selection ends with it (one undo step, which brings it back).
     pub fn close(&mut self, session: &CanvasSession) {
         if !self.on {
             return;
         }
-        session.close_freehand();
+        session.close_selection_tool(self.color_fill);
+        self.has = session.has_selection();
         session.set_touch_selecting(None);
         self.on = false;
         self.set_popup(session, Popup::None);
@@ -110,17 +128,48 @@ impl Selection {
         self.look(session);
     }
 
-    /// The touches select as the tool is set: selecting by colour always adds.
+    /// The touches select as the tool is set: selecting by colour always adds, and so does anything
+    /// with nothing selected yet.
     fn touches(&self, session: &CanvasSession) {
-        let join =
-            if self.removes && self.kind != SelectKind::Automatic { SelectionJoin::Remove } else { SelectionJoin::Add };
-        session.set_touch_selecting(Some(SelectTouch { kind: self.kind, join, threshold: self.threshold }));
+        session.set_touch_selecting(Some(SelectTouch {
+            kind: self.kind,
+            join: self.join(),
+            threshold: self.threshold,
+        }));
     }
 
-    /// The selection shows tinted while selecting by colour, else striped.
+    /// How a new selection joins the one there is: selecting by colour always adds, and so does
+    /// anything with nothing selected yet.
+    fn join(&self) -> SelectionJoin {
+        let removes = self.removes && self.kind != SelectKind::Automatic && self.has;
+        if removes { SelectionJoin::Remove } else { SelectionJoin::Add }
+    }
+
+    /// Add or Remove (`removes`): what comes next joins so, and the freehand shapes waiting (a path
+    /// still open closed first) are joined so now, their dashed paths gone.
+    fn choose_removes(&mut self, session: &CanvasSession, removes: bool) {
+        session.close_freehand();
+        self.removes = removes;
+        session.settle_selection_shapes(self.join());
+        self.touches(session);
+        self.changed(session);
+    }
+
+    /// The selection shows covered by the colour with Color Fill on, else tinted while selecting
+    /// by colour, else striped; and while the tool is open the touches are set again, what is
+    /// selected having perhaps changed.
     fn look(&self, session: &CanvasSession) {
-        let tint = self.on && self.kind == SelectKind::Automatic;
-        session.set_selection_display(if tint { SelectionDisplay::Tint } else { SelectionDisplay::Stripes });
+        if self.on {
+            self.touches(session);
+        }
+        let display = if self.on && self.color_fill {
+            SelectionDisplay::ColourFill
+        } else if self.on && self.kind == SelectKind::Automatic {
+            SelectionDisplay::Tint
+        } else {
+            SelectionDisplay::Stripes
+        };
+        session.set_selection_display(display);
     }
 
     /// Nothing selected any more (a freehand path being drawn closed first), as Deselect does.
@@ -156,13 +205,10 @@ impl Selection {
         }
     }
 
-    /// A selection was made: Color Fill fills it.
+    /// A selection was made.
     pub fn changed(&mut self, session: &CanvasSession) {
         self.drag = None;
         self.has = session.has_selection();
-        if self.color_fill && self.has {
-            session.fill_selection();
-        }
         self.look(session);
     }
 
@@ -177,12 +223,22 @@ impl Selection {
         model: bool,
     ) -> Option<bool> {
         if !self.on {
+            self.taken.clear();
+            self.taken_at = None;
             return None;
+        }
+        // the strokes the selection takes, read again as the artwork changes
+        let at = (session.info().revision, self.has);
+        if self.taken_at != Some(at) {
+            self.taken = if self.has { session.taken_plugin_items_box() } else { Vec::new() };
+            self.taken_at = Some(at);
         }
         let mut x_ray_set = None;
         self.overlay(ctx, session, bar_top);
         let drawing = !session.freehand_path().is_empty();
         let (has, joins) = (self.has, self.kind != SelectKind::Automatic);
+        // only the other ways than by colour can remove, and only from a selection there is
+        let removable = joins && has;
         let segments: Vec<(&icons::Icon, &str, bool)> = KINDS
             .iter()
             .map(|&k| {
@@ -196,23 +252,24 @@ impl Selection {
             })
             .collect();
         let mut buttons = vec![
-            Button::new(&icons::SELECT_ADD, "Add", 44.0).active(!joins || !self.removes),
-            Button::new(&icons::SELECT_REMOVE, "Remove", 44.0).active(joins && self.removes).enabled(joins),
-            Button::new(&icons::INVERT, "Invert", 44.0).enabled(has),
-            Button::new(&icons::SELECT_COPY_PASTE, "Copy & Paste", 44.0).enabled(has || drawing),
-            Button::new(&icons::FEATHER, "Feather", 44.0).active(self.popup == Popup::Feather).enabled(has || drawing),
-            Button::new(&icons::SAVE_LOAD, "Save & Load", 44.0)
+            Button::new(&icons::SELECT_ADD, tr("Add"), 44.0).active(!removable || !self.removes),
+            Button::new(&icons::SELECT_REMOVE, tr("Remove"), 44.0).active(removable && self.removes).enabled(removable),
+            Button::new(&icons::INVERT, tr("Invert"), 44.0).enabled(has),
+            Button::new(&icons::SELECT_COPY_PASTE, tr("Copy & Paste"), 44.0).enabled(has || drawing),
+            Button::new(&icons::FEATHER, tr("Feather"), 44.0)
+                .active(self.popup == Popup::Feather)
+                .enabled(has || drawing),
+            Button::new(&icons::SAVE_LOAD, tr("Save & Load"), 44.0)
                 .active(self.popup == Popup::Saved)
                 .enabled(has || drawing),
-            Button::new(&icons::COLOR_FILL, "Color Fill", 37.0).active(self.color_fill),
+            Button::new(&icons::COLOR_FILL, tr("Color Fill"), 37.0).active(self.color_fill),
         ];
         // on a model: a selection reaches every surface under it
         if model {
-            buttons.push(Button::new(&icons::X_RAY, "X-Ray", 44.0).active(session.selection_x_ray()));
+            buttons.push(Button::new(&icons::X_RAY, tr("X-Ray"), 44.0).active(session.selection_x_ray()));
         }
-        buttons.push(Button::new(&icons::CLEAR_SELECTION, "Clear", 44.0).enabled(has || drawing));
-        let tapped =
-            floating_toolbar(ctx, look, "selection toolbar", (BUTTON_ROOMY, BUTTON_NARROW), &segments, &buttons, 41.0);
+        buttons.push(Button::new(&icons::CLEAR_SELECTION, tr("Clear"), 44.0).enabled(has || drawing));
+        let tapped = floating_toolbar(ctx, look, "selection toolbar", BUTTON_ROOMY, &segments, &buttons, 41.0);
         match tapped {
             Some(Tapped::Background) => self.set_popup(session, Popup::None),
             Some(Tapped::Segment(k)) => {
@@ -221,14 +278,8 @@ impl Selection {
                 self.touches(session);
                 self.changed(session);
             }
-            Some(Tapped::Button(0)) => {
-                self.removes = false;
-                self.touches(session);
-            }
-            Some(Tapped::Button(1)) => {
-                self.removes = true;
-                self.touches(session);
-            }
+            Some(Tapped::Button(0)) => self.choose_removes(session, false),
+            Some(Tapped::Button(1)) => self.choose_removes(session, true),
             Some(Tapped::Button(2)) => {
                 session.select_invert();
                 self.has = session.has_selection();
@@ -246,9 +297,7 @@ impl Selection {
             Some(Tapped::Button(5)) => self.open_popup(ctx, session, Popup::Saved),
             Some(Tapped::Button(6)) => {
                 self.color_fill = !self.color_fill;
-                if self.color_fill && self.has {
-                    session.fill_selection();
-                }
+                self.look(session);
             }
             Some(Tapped::Button(7)) if model => {
                 let on = !session.selection_x_ray();
@@ -297,7 +346,7 @@ impl Selection {
             return;
         }
         let index = if self.popup == Popup::Feather { 4 } else { 5 };
-        let (tip_x, tip_y) = button_tip(ctx, (BUTTON_ROOMY, BUTTON_NARROW), index, 8);
+        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 8);
         let width = if self.popup == Popup::Feather { FEATHER_WIDTH } else { MENU_WIDTH };
         let height = if self.popup == Popup::Feather { 40.0 + 4.0 + 59.0 + 16.0 } else { 40.0 + 8.0 + 172.0 } + 20.0;
         let screen = ctx.content_rect();
@@ -313,21 +362,32 @@ impl Selection {
                 ui.painter().rect_filled(group, 13, argb(MENU_GROUP));
                 let amount = self.feather;
                 let shown =
-                    if amount <= 0.0 { "None".to_owned() } else { format!("{}%", (amount * 100.0).round() as i32) };
+                    if amount <= 0.0 { tr("None").to_owned() } else { format!("{}%", (amount * 100.0).round() as i32) };
                 let row = Rect::from_min_size(group.min + vec2(0.0, 8.0), vec2(group.width(), 59.0));
-                if let Some(v) = menu_slider(ui, row, "Amount", amount, &shown) {
+                let (value, let_go) = menu_slider_let_go(ui, row, "Amount", amount, &shown);
+                if let Some(v) = value {
                     self.feather = v;
                     session.select_feather(v);
                 }
+                // let go, the line where the selection fades out goes
+                if let_go {
+                    session.select_feather_let_go();
+                }
                 return;
             }
-            // the selections kept: a new one, and each to put back
+            // the selections kept: a new one, and each to put back (an undo or redo may have
+            // brought a deleted one back, or deleted it again)
+            if session.saved_selection_count() != self.saved {
+                self.saved_open = None;
+                self.saved_drag = None;
+                self.open_popup_refresh(ctx, session);
+            }
             let ink = argb(MENU_TEXT);
             text(
                 ui.painter(),
                 pos2(inner.left() + 14.0, inner.top() + 20.0),
                 Align2::LEFT_CENTER,
-                "Selections",
+                tr("Selections"),
                 24.0,
                 Weight::Bold,
                 ink,
@@ -338,18 +398,62 @@ impl Selection {
                 self.saved = session.save_selection();
                 self.open_popup_refresh(ctx, session);
             }
-            for i in 0..self.saved {
-                let row = Rect::from_min_size(
-                    pos2(inner.left(), inner.top() + 48.0 + 52.0 * i as f32),
+            // the newest at the top, each named by its place among them, oldest first
+            let mut deleted = None;
+            for row in 0..self.saved {
+                let i = self.saved - 1 - row;
+                let place = Rect::from_min_size(
+                    pos2(inner.left(), inner.top() + 48.0 + 52.0 * row as f32),
                     vec2(inner.width(), 51.0),
                 );
-                if row.bottom() > inner.bottom() {
+                if place.bottom() > inner.bottom() {
                     break;
                 }
-                ui.painter().rect_filled(row, 13, argb(MENU_GROUP));
+                // slid left under a drag, it shows Delete beside it
+                let response = ui.interact(place, ui.scope_id().with(("saved selection", i)), Sense::click_and_drag());
+                let x = match self.saved_drag {
+                    Some((d, x)) if d == i => x,
+                    _ if self.saved_open == Some(i) => -SAVED_REVEAL,
+                    _ => 0.0,
+                };
+                if response.drag_started() {
+                    self.saved_drag = Some((i, x));
+                }
+                if let Some((d, x)) = self.saved_drag.as_mut()
+                    && *d == i
+                {
+                    *x = (*x + response.drag_delta().x).clamp(-SAVED_REVEAL, 0.0);
+                }
+                if response.drag_stopped() {
+                    self.saved_open = (x < -SAVED_REVEAL / 2.0).then_some(i);
+                    self.saved_drag = None;
+                }
+                let painter = ui.painter().with_clip_rect(place.intersect(ui.clip_rect()));
+                if x < 0.0 {
+                    let delete = Rect::from_min_size(
+                        pos2(place.right() - 13.0 - 59.0, place.center().y - 19.0),
+                        vec2(59.0, 38.0),
+                    );
+                    painter.rect_filled(delete, 11.0, argb(SAVED_DELETE));
+                    text(
+                        &painter,
+                        delete.center(),
+                        Align2::CENTER_CENTER,
+                        tr("Delete"),
+                        15.0,
+                        Weight::Regular,
+                        Color32::WHITE,
+                    );
+                    if ui.interact(delete, ui.scope_id().with(("delete saved selection", i)), Sense::click()).clicked()
+                    {
+                        deleted = Some(i);
+                    }
+                }
+                let row = place.translate(vec2(x, 0.0));
+                painter.rect_filled(row, 13, argb(MENU_GROUP));
                 let thumb = Rect::from_min_size(row.min + vec2(0.0, 2.5), vec2(64.0, 46.0));
                 let corners = egui::CornerRadius { nw: 13, sw: 13, ne: 0, se: 0 };
-                ui.painter().rect_filled(thumb, corners, Color32::BLACK);
+                painter.rect_filled(thumb, corners, Color32::BLACK);
                 if let Some(t) = self.pictures.get(&i) {
                     let size = t.size_vec2();
                     let k = (thumb.width() / size.x.max(1.0)).min(thumb.height() / size.y.max(1.0));
@@ -359,11 +463,11 @@ impl Selection {
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     let picture =
                         egui::epaint::RectShape::filled(shown, corners, Color32::WHITE).with_texture(t.id(), uv);
-                    ui.painter().add(picture);
+                    painter.add(picture);
                 }
-                let label = format!("Selection {}", i + 1);
+                let label = procraft_core::trf("Selection {0}", &[("0", &(i + 1))]);
                 text(
-                    ui.painter(),
+                    &painter,
                     pos2(thumb.right() + 14.0, row.center().y),
                     Align2::LEFT_CENTER,
                     &label,
@@ -371,11 +475,21 @@ impl Selection {
                     Weight::Regular,
                     ink,
                 );
-                if ui.interact(row, ui.scope_id().with(("saved selection", i)), Sense::click()).clicked() {
-                    session.load_selection(i);
-                    self.has = session.has_selection();
-                    self.look(session);
+                // a tap loads it, or puts away a row slid open
+                if response.clicked() && deleted.is_none() {
+                    if self.saved_open.is_some() {
+                        self.saved_open = None;
+                    } else {
+                        session.load_selection(i);
+                        self.has = session.has_selection();
+                        self.look(session);
+                    }
                 }
+            }
+            if let Some(i) = deleted {
+                self.saved_open = None;
+                session.delete_saved_selection(i);
+                self.open_popup_refresh(ctx, session);
             }
         });
     }
@@ -389,9 +503,43 @@ impl Selection {
     /// While a selection is made: the rectangle or ellipse dragged and the freehand path (dashed,
     /// its first point a dot to close it on), and the crosshair and bar while a colour selection's
     /// threshold is slid.
+    /// Whether arrow keys move the strokes the selection takes (on a plugin's layer).
+    pub fn nudges(&self) -> bool {
+        self.on && !self.taken.is_empty()
+    }
+
     fn overlay(&self, ctx: &egui::Context, session: &CanvasSession, bar_top: f32) {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("selection overlay")));
+        let view = session.view_matrix();
+        let [a, b, c, d, e, f] =
+            view.get(..6).and_then(|v| <[f32; 6]>::try_from(v).ok()).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let to_window = |x: f32, y: f32| pos2(a * x + c * y + e, b * x + d * y + f) / ppp;
+        // the shapes joined to the selection while the tool is open: their paths, dashed
+        for outline in session.selection_outlines() {
+            let mut points: Vec<Pos2> = outline.as_chunks::<2>().0.iter().map(|&[x, y]| to_window(x, y)).collect();
+            if points.len() >= 2 {
+                points.extend(points.first().copied());
+                dashed(&painter, &points);
+            }
+        }
+        // the strokes the selection takes on a plugin's layer: their box, as the transform box shows
+        if self.taken.len() == 8 {
+            let corners: Vec<Pos2> = self.taken.as_chunks::<2>().0.iter().map(|&[x, y]| to_window(x, y)).collect();
+            let mut edge = corners.clone();
+            edge.extend(corners.first());
+            painter.extend(Shape::dashed_line_with_offset(
+                &edge,
+                Stroke::new(1.0, argb(DASH_GAP)),
+                &[5.0],
+                &[5.0],
+                5.0,
+            ));
+            painter.extend(Shape::dashed_line_with_offset(&edge, Stroke::new(1.0, argb(DASH)), &[5.0], &[5.0], 0.0));
+            for corner in corners {
+                crate::transform::node(&painter, corner, argb(crate::transform::NODE_BLUE), 1.0);
+            }
+        }
         if let Some((a, b)) = self.drag {
             let (a, b) = (a / ppp, b / ppp);
             let r = Rect::from_two_pos(a, b);
@@ -422,7 +570,10 @@ impl Selection {
             let screen = ctx.content_rect();
             let band = Rect::from_min_size(pos2(screen.left(), bar_top), vec2(screen.width(), 24.0));
             painter.rect_filled(band, 0, argb(MESSAGE_BAR));
-            let reading = format!("Selection Threshold {:.1}%", (threshold * 1000.0).round() / 10.0);
+            let reading = procraft_core::trf(
+                "Selection Threshold {0}%",
+                &[("0", &format_args!("{:.1}", (threshold * 1000.0).round() / 10.0))],
+            );
             text(&painter, band.center(), Align2::CENTER_CENTER, &reading, 14.0, Weight::Regular, argb(MESSAGE_TEXT));
         }
     }

@@ -1,8 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.calculateTargetValue
-import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,13 +63,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.core.AnimationPlayback
+import io.github.artcraftandroid.procraft.core.scrollDrag
+import io.github.artcraftandroid.procraft.core.scrollDragVelocity
+import io.github.artcraftandroid.procraft.core.scrollMotion
+import io.github.artcraftandroid.procraft.core.scrollMotionAt
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-/** The bar is 657 wide on a wide screen, 446 upright; the timeline 12 in from each side. */
-private val WideBarWidth = 657.dp
-private val UprightBarWidth = 446.dp
 private val BarHeight = 96.dp
 private val HeldFrame = Color(0xFFA3A3A3)
 private val BarGap = 25.dp
@@ -83,6 +85,64 @@ private const val MAX_ONION = 12
 /** Play's and Add Frame's inset from the bar's ends. */
 private val BarInset = 26.dp
 
+/** A frame's card's shape: the canvas's, a [cw] x [ch] one (two thirds as wide as tall when not known). */
+private fun frameAspect(cw: Int, ch: Int): Float = if (cw > 0 && ch > 0) (cw.toFloat() / ch).coerceIn(0.25f, 2f) else 0.66f
+
+/** How far apart the timeline's frames are counted for the bar's width: whole points across a card, and 2. */
+internal fun framePitch(aspect: Float): Dp = floor(FrameHeight.value * aspect).coerceAtLeast(1f).dp + 2.dp
+
+/**
+ * The bar's width in a window [window] wide on a screen [screen] wide, its frames [pitch] apart:
+ * the timeline holds as many whole frames as fit the room the window leaves it (an odd number, so
+ * that the current one is in the middle) and 2 more, the bar 12 more each side. The room: the window
+ * less 20 under 700, less 300 under 982, and from there less 180, or less 500 on a screen 1112 or
+ * wider (446 upright on a 744 screen, about 657 in landscape on a 1133 one). Kept 8 inside each side
+ * of the window.
+ */
+internal fun animationBarWidth(window: Dp, screen: Dp, pitch: Dp): Dp {
+    val room = when {
+        window < 700.dp -> window - 20.dp
+        window < 982.dp -> window - 300.dp
+        screen < 1112.dp -> window - 180.dp
+        else -> window - 500.dp
+    }
+    val fits = minOf(room, window - 16.dp - 26.dp)
+    var frames = floor(fits / pitch).toInt().coerceAtLeast(1)
+    if (frames % 2 == 0) frames -= 1
+    return pitch * frames + 26.dp
+}
+
+/** The settings' popover's width. */
+private val SettingsWidth = 290.dp
+
+/**
+ * Where the settings' popover stands from the bar's left: its middle over Settings' middle
+ * [settingsAt], kept within a [barWidth] bar, or from the bar's left end on a bar narrower than it
+ * (a narrow window and a wide canvas: three frames of a 16:9 canvas on a phone held upright).
+ */
+internal fun settingsPopoverLeft(settingsAt: Dp, barWidth: Dp): Dp =
+    (settingsAt - SettingsWidth / 2).coerceIn(0.dp, (barWidth - SettingsWidth).coerceAtLeast(0.dp))
+
+/** The screen's width as it is turned now ([window]'s, where it can't be told). */
+@Composable
+private fun displayWidth(window: Dp): Dp {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val density = LocalDensity.current
+    return remember(config, density, window) {
+        val manager = context.getSystemService(android.view.WindowManager::class.java)
+        val px = when {
+            manager == null -> null
+            android.os.Build.VERSION.SDK_INT >= 30 -> manager.maximumWindowMetrics.bounds.width()
+            else -> android.util.DisplayMetrics().also {
+                @Suppress("DEPRECATION")
+                manager.defaultDisplay.getRealMetrics(it)
+            }.widthPixels
+        }
+        px?.let { with(density) { it.toDp() } } ?: window
+    }
+}
+
 /**
  * Animation Assist's bar at the bottom: Play, Settings and Add Frame over the timeline of frames,
  * the current one in the middle; with its settings or the current frame's options above it.
@@ -90,8 +150,9 @@ private val BarInset = 26.dp
 @Composable
 fun BoxScope.AnimationBar(vm: CanvasViewModel) {
     if (vm.animation == null) return
-    val screen = androidx.compose.ui.platform.LocalConfiguration.current
-    val barWidth = if (screen.screenWidthDp > screen.screenHeightDp) WideBarWidth else UprightBarWidth
+    val window = windowWidth()
+    val (cw, ch) = vm.canvasSize()
+    val barWidth = animationBarWidth(window, displayWidth(window), framePitch(frameAspect(cw, ch)))
     Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
         // where Settings' middle is along the bar, for the arrow of its popover
         var settingsAt by remember { mutableStateOf(281.5.dp) }
@@ -101,7 +162,7 @@ fun BoxScope.AnimationBar(vm: CanvasViewModel) {
             var colorsPage by remember { mutableStateOf(false) }
             if (!vm.animationSettingsOpen) colorsPage = false
             if (vm.animationSettingsOpen) {
-                DownPopover(290.dp, 145.dp, Modifier.offset(x = (settingsAt - 145.dp).coerceIn(0.dp, barWidth - 290.dp))) {
+                DownPopover(SettingsWidth, SettingsWidth / 2, Modifier.offset(x = settingsPopoverLeft(settingsAt, barWidth))) {
                     if (colorsPage) OnionColorsPage(vm) { colorsPage = false } else AnimationSettingsPage(vm) { colorsPage = true }
                 }
             } else if (vm.frameOptionsOpen) {
@@ -112,12 +173,12 @@ fun BoxScope.AnimationBar(vm: CanvasViewModel) {
                 val pages = vm.animation?.pages == true
                 Row(Modifier.fillMaxWidth().padding(start = BarInset, end = BarInset, top = 8.dp).height(30.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (pages) "Page Assist" else if (vm.playingFrame != null) "Pause" else "Play", color = BarInk, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                        if (pages) tr("Page Assist") else if (vm.playingFrame != null) tr("Pause") else tr("Play"), color = BarInk, fontSize = 17.sp, fontWeight = FontWeight.Bold,
                         modifier = if (pages) Modifier else Modifier.clickable { vm.togglePlaying() },
                     )
                     Spacer(Modifier.weight(1f))
                     if (!pages) BarText(
-                        "Settings",
+                        tr("Settings"),
                         // measured inside the row's padding
                         Modifier.onGloballyPositioned { c -> settingsAt = BarInset + with(density) { (c.positionInParent().x + c.size.width / 2f).toDp() } },
                     ) {
@@ -125,7 +186,7 @@ fun BoxScope.AnimationBar(vm: CanvasViewModel) {
                         vm.frameOptionsOpen = false
                     }
                     Spacer(Modifier.width(23.dp))
-                    BarText(if (pages) "New Page" else "Add Frame", Modifier) { vm.addFrame() }
+                    BarText(if (pages) tr("New Page") else tr("Add Frame"), Modifier) { vm.addFrame() }
                 }
                 Timeline(vm, barWidth - 24.dp, Modifier.offset(x = 12.dp, y = 42.dp))
             }
@@ -151,11 +212,11 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
     val slots = vm.frameSlots
     val focus = vm.playingSlot ?: vm.currentSlot ?: 0
     val (cw, ch) = vm.canvasSize()
-    val aspect = if (cw > 0 && ch > 0) (cw.toFloat() / ch).coerceIn(0.25f, 2f) else 0.66f
-    val frameWidth = FrameHeight * aspect + 1.dp
+    val frameWidth = FrameHeight * frameAspect(cw, ch) + 1.dp
     val pitch = frameWidth + 1.dp
-    val pitchPx = with(LocalDensity.current) { pitch.toPx() }
+    val density = LocalDensity.current.density
     val last = (slots.size - 1).coerceAtLeast(0)
+    val end = last * pitch.value
     // the place in the middle, fractional while the track moves
     var at by remember { mutableFloatStateOf(focus.toFloat()) }
     var dragging by remember { mutableStateOf(false) }
@@ -165,7 +226,7 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
     val scope = rememberCoroutineScope()
     fun scrubTo(p: Float) {
         at = p
-        val i = p.roundToInt()
+        val i = p.roundToInt().coerceIn(0, last)
         if (i != shown) {
             shown = i
             slots.getOrNull(i)?.let(vm::scrubFrame)
@@ -177,13 +238,16 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
         if (vm.playingFrame != null) at = focus.toFloat() else animate(at, focus.toFloat(), animationSpec = Motion.frameSlide()) { v, _ -> if (!dragging) at = v }
     }
     DisposableEffect(Unit) { onDispose { if (dragging) vm.endScrub(null) } }
-    val drag = rememberDraggableState { delta -> scrubTo((at - delta / pitchPx).coerceIn(0f, last.toFloat())) }
+    val drag = rememberDraggableState { delta ->
+        scrubTo(scrollDrag(at * pitch.value, -delta / density, 0f, end, width.value) / pitch.value)
+    }
     Box(
         modifier.size(width, 44.dp).clip(RoundedCornerShape(18.dp)).background(TrackFill).border(1.dp, TrackEdge, RoundedCornerShape(18.dp))
             .draggable(
                 drag,
                 Orientation.Horizontal,
                 enabled = slots.size > 1,
+                startDragImmediately = settling?.isActive == true,
                 onDragStarted = {
                     settling?.cancel()
                     if (!dragging) {
@@ -193,11 +257,17 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
                     }
                 },
                 onDragStopped = { velocity ->
-                    val target = exponentialDecay<Float>().calculateTargetValue(at, -velocity / pitchPx).roundToInt().coerceIn(0, last)
+                    val from = at * pitch.value
+                    val speed = scrollDragVelocity(from, -velocity / density, 0f, end, width.value)
+                    val motion = scrollMotion(from, speed, 0f, end, pitch.value)
                     settling = scope.launch {
-                        animate(at, target.toFloat(), -velocity / pitchPx, Motion.frameSlide()) { v, _ -> scrubTo(v.coerceIn(0f, last.toFloat())) }
+                        val start = withFrameNanos { it }
+                        do {
+                            val step = scrollMotionAt(motion, withFrameNanos { (it - start) / 1e9f })
+                            scrubTo(step.position / pitch.value)
+                        } while (!step.done)
                         dragging = false
-                        vm.endScrub(target)
+                        vm.endScrub(at.roundToInt().coerceIn(0, last))
                     }
                 },
             ),
@@ -211,12 +281,20 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
                     Modifier.offset(x = x, y = 2.dp).size(frameWidth, FrameHeight).clip(RoundedCornerShape(6.dp)).background(if (held) HeldFrame else Color.White)
                         .border(1.dp, Color(0xFF9A9A9A), RoundedCornerShape(6.dp)).clickable { vm.tapFrame(i) },
                 ) {
-                    if (!held) vm.animationFrames.getOrNull(frame)?.let { vm.frameThumbnails[it] }?.let { Image(it, contentDescription = "Frame ${i + 1}", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(2.dp)) }
+                    if (!held) vm.animationFrames.getOrNull(frame)?.let { vm.frameThumbnails[it] }?.let { Image(it, contentDescription = frameLabel(vm, i, frame), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(2.dp)) }
                 }
             }
         }
     }
     Box(Modifier.offset(x = 12.dp + width / 2 - 12.dp, y = 42.dp + 44.dp + 3.dp).size(24.dp, 3.dp).clip(RoundedCornerShape(1.5.dp)).background(Pc.Accent))
+}
+
+/** Timeline place [slot]'s name: "Frame N", counting only the frames that play, else "Background" or "Foreground". */
+private fun frameLabel(vm: CanvasViewModel, slot: Int, frame: Int): String {
+    val played = vm.playedSlots
+    if (slot !in played) return if (frame == 0) tr("Background") else tr("Foreground")
+    val first = played.firstOrNull()?.let { vm.frameSlots.getOrNull(it) } ?: 0
+    return tr("Frame {0}", frame - first + 1)
 }
 
 /** A panel standing on the bar, its arrow pointing down at [arrowX] from its left edge. */
@@ -245,9 +323,9 @@ private fun DownPopover(width: Dp, arrowX: Dp, modifier: Modifier, content: @Com
 @Composable
 private fun ColumnScope.AnimationSettingsPage(vm: CanvasViewModel, onColors: () -> Unit) {
     val a = vm.animation ?: return
-    Text("Settings", color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 11.dp, bottom = 21.dp))
+    Text(tr("Settings"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 11.dp, bottom = 21.dp))
     Group {
-        for ((i, pair) in listOf(AnimationPlayback.LOOP to "Loop", AnimationPlayback.PING_PONG to "Ping-Pong", AnimationPlayback.ONE_SHOT to "One Shot").withIndex()) {
+        for ((i, pair) in listOf(AnimationPlayback.LOOP to tr("Loop"), AnimationPlayback.PING_PONG to tr("Ping-Pong"), AnimationPlayback.ONE_SHOT to tr("One Shot")).withIndex()) {
             val (mode, label) = pair
             val chosen = a.playback == mode
             if (i > 0) RowLine()
@@ -262,19 +340,19 @@ private fun ColumnScope.AnimationSettingsPage(vm: CanvasViewModel, onColors: () 
     }
     Spacer(Modifier.height(10.dp))
     SliderGroup {
-        ValueSlider("Frames Per Second", "${a.fps}", (a.fps.toFloat() - 1f) / 59f) { v -> vm.changeAnimation { it.copy(fps = (1 + (v * 59f).roundToInt()).toUInt()) } }
+        ValueSlider(tr("Frames Per Second"), "${a.fps}", (a.fps.toFloat() - 1f) / 59f) { v -> vm.changeAnimation { it.copy(fps = (1 + (v * 59f).roundToInt()).toUInt()) } }
         val onion = a.onionFrames.toInt()
-        ValueSlider("Onion skin frames", when (onion) { 0 -> "None"; MAX_ONION -> "Max"; else -> "$onion" }, onion / MAX_ONION.toFloat()) { v ->
+        ValueSlider(tr("Onion skin frames"), when (onion) { 0 -> tr("None"); MAX_ONION -> tr("Max"); else -> "$onion" }, onion / MAX_ONION.toFloat()) { v ->
             vm.changeAnimation { it.copy(onionFrames = (v * MAX_ONION).roundToInt().toUInt()) }
         }
-        ValueSlider("Onion skin opacity", "${(a.onionOpacity * 100).roundToInt()} %", a.onionOpacity) { v -> vm.changeAnimation { it.copy(onionOpacity = v) } }
+        ValueSlider(tr("Onion skin opacity"), "${(a.onionOpacity * 100).roundToInt()} %", a.onionOpacity) { v -> vm.changeAnimation { it.copy(onionOpacity = v) } }
     }
     Spacer(Modifier.height(9.dp))
     Group {
-        ToggleRow("Blend primary frame", a.blendPrimary, 44.5.dp) { vm.changeAnimation { it.copy(blendPrimary = !it.blendPrimary) } }
+        ToggleRow(tr("Blend primary frame"), a.blendPrimary, 44.5.dp) { vm.changeAnimation { it.copy(blendPrimary = !it.blendPrimary) } }
         RowLine()
         Box(Modifier.fillMaxWidth().height(44.5.dp).clickable(onClick = onColors).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-            Text("Onion skin colors", color = Pc.PanelTitle, fontSize = 17.sp)
+            Text(tr("Onion skin colors"), color = Pc.PanelTitle, fontSize = 17.sp)
         }
     }
 }
@@ -291,17 +369,18 @@ private fun ColumnScope.OnionColorsPage(vm: CanvasViewModel, onBack: () -> Unit)
     var mode by remember { mutableStateOf(io.github.artcraftandroid.procraft.canvas.ColorMode.DISC) }
     val rgbOf = { v: List<Float> -> v.take(3).fold(0) { acc, x -> (acc shl 8) or (x.coerceIn(0f, 1f) * 255f).roundToInt() } }
     val unit = { rgb: Int -> listOf((rgb shr 16) and 0xFF, (rgb shr 8) and 0xFF, rgb and 0xFF).map { it / 255f } }
-    val c = remember(after) {
-        HeldColor(rgbOf(if (after) a.after else a.before), greyHue = 0f) { rgb -> vm.changeAnimation { if (after) it.copy(after = unit(rgb)) else it.copy(before = unit(rgb)) } }
-    }
+    // where the picker's changes go: the frames before the current one, or (second) after it
+    val into = { second: Boolean -> { rgb: Int -> vm.changeAnimation { if (second) it.copy(after = unit(rgb)) else it.copy(before = unit(rgb)) } } }
+    // one picker for both, editing the swatch tapped
+    val c = remember { HeldColor(rgbOf(a.before), greyHue = 0f, into(false)) }
     // the back button at the panel's very edge
     Row(Modifier.offset(x = (-8).dp).fillMaxWidth().height(34.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
-            Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = Pc.SlideValue, modifier = Modifier.requiredSize(34.dp))
+            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.SlideValue, modifier = Modifier.requiredSize(34.dp))
         }
-        Text("Colors", color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(tr("Colors"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
         Text(
-            "Reset", color = Pc.SlideValue, fontSize = 17.sp,
+            tr("Reset"), color = Pc.SlideValue, fontSize = 17.sp,
             modifier = Modifier.clickable {
                 vm.changeAnimation { it.copy(before = listOf(0f, 0f, 0f), after = listOf(0f, 0f, 0f)) }
                 c.setRgb(0)
@@ -312,7 +391,10 @@ private fun ColumnScope.OnionColorsPage(vm: CanvasViewModel, onBack: () -> Unit)
         for ((i, v) in listOf(a.before, a.after).withIndex()) {
             Box(
                 Modifier.size(44.dp, 26.dp).clip(RoundedCornerShape(7.dp)).background(SwatchRim).padding(1.dp)
-                    .clip(RoundedCornerShape(6.dp)).background(Color(0xFF000000.toInt() or rgbOf(v))).clickable { after = i == 1 },
+                    .clip(RoundedCornerShape(6.dp)).background(Color(0xFF000000.toInt() or rgbOf(v))).clickable {
+                        after = i == 1
+                        c.edit(rgbOf(v), into(after))
+                    },
             )
         }
     }
@@ -350,10 +432,10 @@ private fun ColumnScope.FrameOptionsPage(vm: CanvasViewModel) {
     val last = vm.animationFrames.size - 1
     // re-read when the hold changes
     val hold = vm.holdVersion.let { vm.frameHold() }
-    Text(if (a.pages) "Page options" else "Frame options", color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 11.dp, bottom = 15.dp))
+    Text(if (a.pages) tr("Page options") else tr("Frame options"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 11.dp, bottom = 15.dp))
     if (!a.pages) {
         SliderGroup(top = 4.dp) {
-            ValueSlider("Hold duration", if (hold == 0) "None" else "$hold", hold / CanvasViewModel.MAX_HOLD.toFloat(), onEnd = vm::endFrameHold) { v ->
+            ValueSlider(tr("Hold duration"), if (hold == 0) tr("None") else "$hold", hold / CanvasViewModel.MAX_HOLD.toFloat(), onEnd = vm::endFrameHold) { v ->
                 vm.changeFrameHold((v * CanvasViewModel.MAX_HOLD).roundToInt())
             }
         }
@@ -361,11 +443,26 @@ private fun ColumnScope.FrameOptionsPage(vm: CanvasViewModel) {
     }
     Group {
         Row(Modifier.fillMaxWidth().height(44.dp).clickable { vm.duplicateFrame() }.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Duplicate", color = Pc.PanelTitle, fontSize = 17.sp)
+            Text(tr("Duplicate"), color = Pc.PanelTitle, fontSize = 17.sp)
         }
         RowLine()
         Row(Modifier.fillMaxWidth().height(44.dp).clickable { vm.deleteFrame() }.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Delete", color = Pc.PanelTitle, fontSize = 17.sp)
+            Text(tr("Delete"), color = Pc.PanelTitle, fontSize = 17.sp)
+        }
+        // a plugin's in-betweens: a frame drawn between this one and the next
+        if (vm.tweensOn && !a.pages && vm.heldPlace == 0 && index < last) {
+            RowLine()
+            Row(Modifier.fillMaxWidth().height(44.dp).clickable { vm.addInbetween() }.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("In-between"), color = Pc.PanelTitle, fontSize = 17.sp)
+            }
+        }
+        // a plugin's actions for the frame, after the app's own
+        val actions = remember { vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.FRAME) }
+        for (action in actions) {
+            RowLine()
+            Row(Modifier.fillMaxWidth().height(44.dp).clickable { vm.runFrameAction(action.key) }.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(action.label, color = Pc.PanelTitle, fontSize = 17.sp)
+            }
         }
     }
     // (a held place has neither)
@@ -374,9 +471,9 @@ private fun ColumnScope.FrameOptionsPage(vm: CanvasViewModel) {
     if (foreground || background) {
         Spacer(Modifier.height(10.dp))
         Group {
-            if (foreground) ToggleRow("Foreground", a.foreground, 44.dp) { vm.changeAnimation { it.copy(foreground = !it.foreground) } }
+            if (foreground) ToggleRow(tr("Foreground"), a.foreground, 44.dp) { vm.changeAnimation { it.copy(foreground = !it.foreground) } }
             if (foreground && background) RowLine()
-            if (background) ToggleRow("Background", a.background, 44.dp) { vm.changeAnimation { it.copy(background = !it.background) } }
+            if (background) ToggleRow(tr("Background"), a.background, 44.dp) { vm.changeAnimation { it.copy(background = !it.background) } }
         }
     }
 }
@@ -417,6 +514,8 @@ private val RowLineFill = Color(0x09FFFFFF)
 private fun ValueSlider(label: String, value: String, fraction: Float, onEnd: () -> Unit = {}, onChange: (Float) -> Unit) {
     val change by rememberUpdatedState(onChange)
     val end by rememberUpdatedState(onEnd)
+    val pressed = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val glass = rememberIos26Glass(pressed.value)
     Column(Modifier.fillMaxWidth().height(55.dp).padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 6.5.dp)) {
             Text(label, color = Pc.SlideLabel, fontSize = 17.sp, modifier = Modifier.weight(1f), maxLines = 1)
@@ -424,6 +523,7 @@ private fun ValueSlider(label: String, value: String, fraction: Float, onEnd: ()
         }
         Box(
             Modifier.fillMaxWidth().height(22.dp)
+                .trackGlassPress(true) { pressed.value = it }
                 .pointerInput(Unit) {
                     detectTapGestures {
                         change((it.x / size.width).coerceIn(0f, 1f))
@@ -440,10 +540,20 @@ private fun ValueSlider(label: String, value: String, fraction: Float, onEnd: ()
                     val y = size.height / 2f
                     val h = 3.dp.toPx()
                     val x = fraction.coerceIn(0f, 1f) * size.width
-                    drawRect(Pc.SlideTrack, Offset(0f, y - h / 2f), Size(size.width, h))
-                    drawRect(Pc.Accent, Offset(0f, y - h / 2f), Size(x, h))
-                    val knob = Size(16.dp.toPx(), 10.dp.toPx())
-                    drawRoundRect(Color.White, Offset((x - knob.width / 2f).coerceIn(0f, size.width - knob.width), y - knob.height / 2f), knob, CornerRadius(knob.height / 2f))
+                    drawRoundRect(Pc.SlideTrack, Offset(0f, y - h / 2f), Size(size.width, h), CornerRadius(h / 2f))
+                    drawRoundRect(Pc.Accent, Offset(0f, y - h / 2f), Size(x, h), CornerRadius(h / 2f))
+                    val kw = 22.dp.toPx()
+                    val kh = 13.dp.toPx()
+                    val kx = x.coerceIn(kw / 2f, (size.width - kw / 2f).coerceAtLeast(kw / 2f))
+                    drawIos26GlassSliderKnob(
+                        center = Offset(kx, y),
+                        baseWidth = kw,
+                        baseHeight = kh,
+                        glass = glass,
+                        accentColor = Pc.Accent,
+                        trackColor = Pc.SlideTrack,
+                        trackHeight = h,
+                    )
                 },
         )
     }

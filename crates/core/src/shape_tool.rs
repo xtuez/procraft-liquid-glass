@@ -229,7 +229,7 @@ impl CanvasSession {
         {
             return false;
         }
-        let (brush, style, base_diameter) = st.stroke_brush(ToolKind::Paint, current);
+        let (brush, style, base_diameter) = st.stroke_brush(st.tool, current);
         let diameter = base_diameter * st.brush_scale();
         st.strokes = st.strokes.wrapping_add(1);
         let seed = st.strokes.wrapping_mul(0x9e37_79b9);

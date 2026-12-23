@@ -3,6 +3,8 @@
 //! side by side where the window is wide, stacked where it is narrow. Their kinds switch along the
 //! top; their sliders change the adjustment at once (adjusting.rs).
 
+use procraft_core::tr;
+
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use procraft_core::{AdjustShown, CanvasSession, ChromaticKind, GlitchKind, HalftoneKind, NoiseKind, PerspectiveKind};
 
@@ -35,51 +37,56 @@ const CURVE_NODE: u32 = 0xFF0171EA;
 /// The Delete pill over a tapped curve point.
 const CURVE_MENU_FILL: Themed = Themed(0xFF262626, 0xFFF0F0F0);
 const BALANCE_PAIRS: [(&str, &str, [u32; 3]); 3] = [
-    ("Cyan", "Red", [0xFF00FFFF, 0xFF808080, 0xFFFF0000]),
-    ("Magenta", "Green", [0xFFFF00FF, 0xFF808080, 0xFF00FF00]),
-    ("Yellow", "Blue", [0xFFFFFF00, 0xFF808080, 0xFF0000FF]),
+    (procraft_core::message!("Cyan"), procraft_core::message!("Red"), [0xFF00FFFF, 0xFF808080, 0xFFFF0000]),
+    (procraft_core::message!("Magenta"), procraft_core::message!("Green"), [0xFFFF00FF, 0xFF808080, 0xFF00FF00]),
+    (procraft_core::message!("Yellow"), procraft_core::message!("Blue"), [0xFFFFFF00, 0xFF808080, 0xFF0000FF]),
 ];
-const BALANCE_TONES: [&str; 3] = ["Shadows", "Midtones", "Highlights"];
+const BALANCE_TONES: [&str; 3] =
+    [procraft_core::message!("Shadows"), procraft_core::message!("Midtones"), procraft_core::message!("Highlights")];
 
 const GLITCH_KINDS: [(GlitchKind, &str, f32, &Icon); 4] = [
-    (GlitchKind::Artifact, "Artifact", 111.0, &icons::GLITCH_ARTIFACT),
-    (GlitchKind::Wave, "Wave", 99.0, &icons::GLITCH_WAVE),
-    (GlitchKind::Signal, "Signal", 104.0, &icons::GLITCH_SIGNAL),
-    (GlitchKind::Diverge, "Diverge", 113.0, &icons::GLITCH_DIVERGE),
+    (GlitchKind::Artifact, procraft_core::message!("Artifact"), 111.0, &icons::GLITCH_ARTIFACT),
+    (GlitchKind::Wave, procraft_core::message!("Wave"), 99.0, &icons::GLITCH_WAVE),
+    (GlitchKind::Signal, procraft_core::message!("Signal"), 104.0, &icons::GLITCH_SIGNAL),
+    (GlitchKind::Diverge, procraft_core::message!("Diverge"), 113.0, &icons::GLITCH_DIVERGE),
 ];
 const NOISE_KINDS: [(NoiseKind, &str, f32, &Icon); 3] = [
-    (NoiseKind::Clouds, "Clouds", 149.0, &icons::NOISE_CLOUDS),
-    (NoiseKind::Billows, "Billows", 149.0, &icons::NOISE_BILLOWS),
-    (NoiseKind::Ridges, "Ridges", 148.0, &icons::NOISE_RIDGES),
+    (NoiseKind::Clouds, procraft_core::message!("Clouds"), 149.0, &icons::NOISE_CLOUDS),
+    (NoiseKind::Billows, procraft_core::message!("Billows"), 149.0, &icons::NOISE_BILLOWS),
+    (NoiseKind::Ridges, procraft_core::message!("Ridges"), 148.0, &icons::NOISE_RIDGES),
 ];
 const HALFTONE_KINDS: [(HalftoneKind, &str, f32, &Icon); 3] = [
-    (HalftoneKind::FullColor, "Full Color", 140.0, &icons::HALFTONE_FULL),
-    (HalftoneKind::ScreenPrint, "Screen Print", 157.0, &icons::HALFTONE_SCREEN),
-    (HalftoneKind::Newspaper, "Newspaper", 151.0, &icons::HALFTONE_NEWS),
+    (HalftoneKind::FullColor, procraft_core::message!("Full Color"), 140.0, &icons::HALFTONE_FULL),
+    (HalftoneKind::ScreenPrint, procraft_core::message!("Screen Print"), 157.0, &icons::HALFTONE_SCREEN),
+    (HalftoneKind::Newspaper, procraft_core::message!("Newspaper"), 151.0, &icons::HALFTONE_NEWS),
 ];
 const CHROMA_KINDS: [(ChromaticKind, &str, f32, &Icon); 2] = [
-    (ChromaticKind::Perspective, "Perspective", 204.0, &icons::CHROMA_PERSPECTIVE),
-    (ChromaticKind::Displace, "Displace", 204.0, &icons::CHROMA_DISPLACE),
+    (ChromaticKind::Perspective, procraft_core::message!("Perspective"), 204.0, &icons::CHROMA_PERSPECTIVE),
+    (ChromaticKind::Displace, procraft_core::message!("Displace"), 204.0, &icons::CHROMA_DISPLACE),
 ];
 const PERSPECTIVE_KINDS: [(PerspectiveKind, &str, f32, &Icon); 2] = [
-    (PerspectiveKind::Positional, "Positional", 205.0, &icons::PERSPECTIVE_POSITIONAL),
-    (PerspectiveKind::Directional, "Directional", 211.5, &icons::PERSPECTIVE_DIRECTIONAL),
+    (PerspectiveKind::Positional, procraft_core::message!("Positional"), 205.0, &icons::PERSPECTIVE_POSITIONAL),
+    (PerspectiveKind::Directional, procraft_core::message!("Directional"), 211.5, &icons::PERSPECTIVE_DIRECTIONAL),
 ];
 
 /// A slider's value as shown: None at nothing, Max at all (`max`), else a percentage.
 pub(crate) fn shown(v: f32, max: bool) -> String {
     if v <= 0.0 {
-        "None".into()
+        tr("None").into()
     } else if max && v >= 1.0 {
-        "Max".into()
+        tr("Max").into()
     } else {
         format!("{}%", (v * 100.0).round() as i32)
     }
 }
 
-/// Where a toolbar `size` big floats: centred, 25 above the window's foot.
-pub(crate) fn panel_rect(screen: Rect, w: f32, h: f32) -> Rect {
-    Rect::from_min_size(pos2(screen.center().x - w / 2.0, screen.bottom() - PANEL_RISE - h), vec2(w, h))
+/// Where a toolbar `size` big floats: centred, 25 above the window's foot; floating, where the
+/// layout has it (see [`crate::panel::bottom_rect`]).
+pub(crate) fn panel_rect(ctx: &egui::Context, screen: Rect, w: f32, h: f32) -> Rect {
+    crate::panel::bottom_rect(
+        ctx,
+        Rect::from_min_size(pos2(screen.center().x - w / 2.0, screen.bottom() - PANEL_RISE - h), vec2(w, h)),
+    )
 }
 
 /// Draws a toolbar's panel and runs `inside` in it.
@@ -116,7 +123,7 @@ pub(crate) fn kinds_switch(
             ui.painter().rect_filled(cell, 15, argb(pc::ACCENT));
         }
         let ink = if on { Color32::WHITE } else { argb(MODES_TEXT) };
-        let words = ui.painter().layout_no_wrap(label.into(), Weight::Regular.font(14.0), ink).size().x;
+        let words = crate::look::layout_no_wrap(ui.painter(), label.into(), Weight::Regular.font(14.0), ink).size().x;
         let left = cell.center().x - (30.0 + 2.0 + words) / 2.0;
         look.icon(ui, glyph, pos2(left + 15.0, cell.center().y), 30.0, ink);
         text(ui.painter(), pos2(left + 32.0, cell.center().y), Align2::LEFT_CENTER, label, 14.0, Weight::Regular, ink);
@@ -189,7 +196,7 @@ fn option_slider_let_go(
 /// Recolor's toolbar: the Flood slider, how far from the colour under the reticle the fill
 /// reaches. Returns the value dragged to.
 pub(crate) fn recolor_toolbar(ctx: &egui::Context, threshold: f32) -> Option<f32> {
-    let rect = panel_rect(ctx.content_rect(), 332.0, 70.0);
+    let rect = panel_rect(ctx, ctx.content_rect(), 332.0, 70.0);
     let mut moved = None;
     panel(ctx, "recolor toolbar", rect, |ui| {
         let shown = format!("{}%", (threshold * 100.0).round());
@@ -197,7 +204,7 @@ pub(crate) fn recolor_toolbar(ctx: &egui::Context, threshold: f32) -> Option<f32
             ui,
             pos2(rect.center().x - 150.0, rect.top() + 8.0),
             300.0,
-            "Flood",
+            tr("Flood"),
             threshold,
             &shown,
             false,
@@ -265,16 +272,16 @@ impl Toolbars {
         screen: Rect,
         wide: bool,
     ) {
-        let rect = if wide { panel_rect(screen, 903.0, 113.0) } else { panel_rect(screen, 532.0, 292.0) };
+        let rect = if wide { panel_rect(ctx, screen, 903.0, 113.0) } else { panel_rect(ctx, screen, 532.0, 292.0) };
         let mut more = None;
         panel(ctx, "noise toolbar", rect, |ui| {
-            let kinds: Vec<(&str, f32, &Icon)> = NOISE_KINDS.iter().map(|k| (k.1, k.2, k.3)).collect();
+            let kinds: Vec<(&str, f32, &Icon)> = NOISE_KINDS.iter().map(|k| (tr(k.1), k.2, k.3)).collect();
             let chosen = NOISE_KINDS.iter().position(|k| k.0 == shown.noise_kind).unwrap_or(0);
             let top = rect.top() + if wide { 8.0 } else { 10.0 };
             if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, top), 472.0, &kinds, chosen) {
                 session.adjustment_noise_kind(NOISE_KINDS.get(i).map_or(NoiseKind::Clouds, |k| k.0));
             }
-            let names = ["Scale", "Octaves", "Turbulence"];
+            let names = [tr("Scale"), tr("Octaves"), tr("Turbulence")];
             for (i, name) in names.iter().enumerate() {
                 let v = shown.noise.get(i).copied().unwrap_or(0.0);
                 let at = if wide {
@@ -300,7 +307,7 @@ impl Toolbars {
                 // single or multi, and additive, under the sliders
                 let row =
                     Rect::from_min_size(pos2(rect.center().x - 246.0, rect.bottom() - 10.0 - 40.0), vec2(492.0, 40.0));
-                for (k, (multi, label)) in [(false, "Single"), (true, "Multi")].into_iter().enumerate() {
+                for (k, (multi, label)) in [(false, tr("Single")), (true, tr("Multi"))].into_iter().enumerate() {
                     let b = Rect::from_min_size(pos2(row.left() + k as f32 * 167.0, row.top()), vec2(160.0, 40.0));
                     let on = shown.noise_multi == multi;
                     ui.painter().rect_filled(b, 20, if on { argb(pc::ACCENT) } else { argb(NOISE_BUTTON) });
@@ -312,7 +319,15 @@ impl Toolbars {
                 }
                 let switch_at = pos2(row.right() - 63.0, row.center().y - 14.0);
                 let words = pos2((row.left() + 334.0 + switch_at.x) / 2.0, row.center().y);
-                text(ui.painter(), words, Align2::CENTER_CENTER, "Additive", 16.0, Weight::Regular, argb(MODES_TEXT));
+                text(
+                    ui.painter(),
+                    words,
+                    Align2::CENTER_CENTER,
+                    tr("Additive"),
+                    16.0,
+                    Weight::Regular,
+                    argb(MODES_TEXT),
+                );
                 switch(ui, switch_at, shown.noise_added, "additive");
                 let hit = Rect::from_min_size(switch_at, vec2(63.0, 28.0));
                 if ui.interact(hit, ui.scope_id().with("additive"), Sense::click()).clicked() {
@@ -336,7 +351,7 @@ impl Toolbars {
         screen: Rect,
         wide: bool,
     ) {
-        let rect = if wide { panel_rect(screen, 903.0, 95.0) } else { panel_rect(screen, 532.0, 272.0) };
+        let rect = if wide { panel_rect(ctx, screen, 903.0, 95.0) } else { panel_rect(ctx, screen, 532.0, 272.0) };
         let tone = shown.balance_tone as usize;
         let mut more = None;
         panel(ctx, "balance panel", rect, |ui| {
@@ -351,7 +366,7 @@ impl Toolbars {
                     let top = rect.top() + 16.0 + k as f32 * 63.0;
                     Rect::from_min_size(pos2(rect.left() + 26.0, top), vec2(rect.width() - 52.0, 55.0))
                 };
-                if let Some(v) = balance_row(ui, row, left, right, v, colours) {
+                if let Some(v) = balance_row(ui, row, tr(left), tr(right), v, colours) {
                     session.adjustment_balance(k as u32, v);
                 }
             }
@@ -371,7 +386,7 @@ impl Toolbars {
                     let chosen = tone == i;
                     ui.painter().rect_filled(b, 20, if chosen { argb(pc::ACCENT) } else { argb(PANEL_BUTTON) });
                     let ink = if chosen { Color32::WHITE } else { argb(PANEL_BUTTON_TEXT) };
-                    text(ui.painter(), b.center(), Align2::CENTER_CENTER, name, 15.0, Weight::Regular, ink);
+                    text(ui.painter(), b.center(), Align2::CENTER_CENTER, tr(name), 15.0, Weight::Regular, ink);
                     if ui.interact(b, ui.scope_id().with(("tone", i)), Sense::click()).clicked() {
                         session.adjustment_balance_tone(i as u32);
                     }
@@ -379,8 +394,8 @@ impl Toolbars {
             }
         });
         if let (true, Some(button)) = (self.more_open, more) {
-            options_menu(ctx, &mut self.more_open, button, "Color Balance", 3.0 * 41.0 - 1.0, |ui, inner| {
-                if let Some(i) = options_choices(ui, look, inner, 40.0, &BALANCE_TONES, tone) {
+            options_menu(ctx, &mut self.more_open, button, tr("Color Balance"), 3.0 * 41.0 - 1.0, |ui, inner| {
+                if let Some(i) = options_choices(ui, look, inner, 40.0, &BALANCE_TONES.map(tr), tone) {
                     session.adjustment_balance_tone(i as u32);
                 }
             });
@@ -390,7 +405,7 @@ impl Toolbars {
     /// The curves panel: the chosen channel's curve over a grid (drag its points; touch elsewhere
     /// to add one; tap a point for Delete over it), and the channels.
     fn curves(&mut self, ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect) {
-        let rect = panel_rect(screen, 584.0, 183.0);
+        let rect = panel_rect(ctx, screen, 584.0, 183.0);
         let channel = shown.curve_channel;
         let points: Vec<Pos2> = shown
             .curves
@@ -474,13 +489,15 @@ impl Toolbars {
                 let at = to_screen(*p);
                 delete_at = Some(Rect::from_min_size(pos2(at.x - 39.0, at.y - 14.0 - 44.0), vec2(78.0, 44.0)));
             }
-            // the channels
+            // the channels (a filter layer's curves have alpha too)
             let column = Rect::from_min_max(pos2(inner.right() - 111.0, inner.top()), inner.max);
-            let h = (column.height() - 3.0) / 4.0;
-            for (i, name) in ["Gamma", "Red", "Green", "Blue"].iter().enumerate() {
+            let names = [tr("Gamma"), tr("Red"), tr("Green"), tr("Blue"), tr("Alpha")];
+            let count = (shown.curve_channels as usize).clamp(1, names.len());
+            let h = (column.height() - (count as f32 - 1.0)) / count as f32;
+            for (i, name) in names.iter().take(count).enumerate() {
                 let top = column.top() + i as f32 * (h + 1.0);
                 let cell = Rect::from_min_size(pos2(column.left(), top), vec2(column.width(), h));
-                let (upper, lower) = (if i == 0 { 13 } else { 0 }, if i == 3 { 13 } else { 0 });
+                let (upper, lower) = (if i == 0 { 13 } else { 0 }, if i + 1 == count { 13 } else { 0 });
                 let corners = egui::CornerRadius { nw: upper, ne: upper, sw: lower, se: lower };
                 let chosen = channel as usize == i;
                 ui.painter().rect_filled(cell, corners, if chosen { argb(pc::ACCENT) } else { argb(PANEL_BUTTON) });
@@ -499,7 +516,7 @@ impl Toolbars {
                     ui.painter(),
                     pill.center(),
                     Align2::CENTER_CENTER,
-                    "Delete",
+                    tr("Delete"),
                     17.0,
                     Weight::Regular,
                     Color32::WHITE,
@@ -523,7 +540,7 @@ impl Toolbars {
         button: Rect,
     ) {
         let height = 44.0 + 12.0 + 89.0;
-        options_menu(ctx, &mut self.more_open, button, "Channel", height, |ui, inner| {
+        options_menu(ctx, &mut self.more_open, button, tr("Channel"), height, |ui, inner| {
             let ink = argb(MENU_TEXT);
             let additive = Rect::from_min_size(inner.min, vec2(inner.width(), 44.0));
             ui.painter().rect_filled(additive, 16, argb(OPTIONS_GROUP_FILL));
@@ -531,7 +548,7 @@ impl Toolbars {
                 ui.painter(),
                 pos2(additive.left() + 12.0, additive.center().y),
                 Align2::LEFT_CENTER,
-                "Additive",
+                tr("Additive"),
                 15.0,
                 Weight::Regular,
                 ink,
@@ -543,7 +560,7 @@ impl Toolbars {
             }
             let group = Rect::from_min_size(pos2(inner.left(), additive.bottom() + 12.0), vec2(inner.width(), 89.0));
             let chosen = usize::from(shown.noise_multi);
-            if let Some(k) = options_choices(ui, look, group, 44.0, &["Single", "Multi"], chosen) {
+            if let Some(k) = options_choices(ui, look, group, 44.0, &[tr("Single"), tr("Multi")], chosen) {
                 session.adjustment_noise_ways(k == 1, shown.noise_added);
             }
         });
@@ -680,17 +697,17 @@ fn glitch(
     screen: Rect,
     wide: bool,
 ) {
-    let rect = if wide { panel_rect(screen, 973.0, 120.0) } else { panel_rect(screen, 640.0, 167.0) };
+    let rect = if wide { panel_rect(ctx, screen, 973.0, 120.0) } else { panel_rect(ctx, screen, 640.0, 167.0) };
     panel(ctx, "glitch toolbar", rect, |ui| {
-        let kinds: Vec<(&str, f32, &Icon)> = GLITCH_KINDS.iter().map(|k| (k.1, k.2, k.3)).collect();
+        let kinds: Vec<(&str, f32, &Icon)> = GLITCH_KINDS.iter().map(|k| (tr(k.1), k.2, k.3)).collect();
         let chosen = GLITCH_KINDS.iter().position(|k| k.0 == shown.glitch_kind).unwrap_or(0);
         if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 8.0), 466.0, &kinds, chosen) {
             session.adjustment_glitch_kind(GLITCH_KINDS.get(i).map_or(GlitchKind::Artifact, |k| k.0));
         }
         let names: &[&str] = match shown.glitch_kind {
-            GlitchKind::Artifact | GlitchKind::Signal => &["Amount", "Block Size", "Zoom"],
-            GlitchKind::Wave => &["Amplitude", "Frequency", "Zoom"],
-            GlitchKind::Diverge => &["Red shift", "Green shift", "Blue shift", "Zoom"],
+            GlitchKind::Artifact | GlitchKind::Signal => &[tr("Amount"), tr("Block Size"), tr("Zoom")],
+            GlitchKind::Wave => &[tr("Amplitude"), tr("Frequency"), tr("Zoom")],
+            GlitchKind::Diverge => &[tr("Red shift"), tr("Green shift"), tr("Blue shift"), tr("Zoom")],
         };
         let top = rect.top() + 8.0 + 34.0 + 12.0;
         for (k, name) in names.iter().enumerate() {
@@ -715,9 +732,9 @@ fn glitch(
 
 /// The bloom toolbar: transition, size and burn.
 fn bloom(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect, wide: bool) {
-    let rect = if wide { panel_rect(screen, 1013.0, 95.0) } else { panel_rect(screen, 532.0, 220.0) };
+    let rect = if wide { panel_rect(ctx, screen, 1013.0, 95.0) } else { panel_rect(ctx, screen, 532.0, 220.0) };
     panel(ctx, "bloom toolbar", rect, |ui| {
-        for (i, name) in ["Transition", "Size", "Burn"].iter().enumerate() {
+        for (i, name) in [tr("Transition"), tr("Size"), tr("Burn")].iter().enumerate() {
             let v = shown.bloom.get(i).copied().unwrap_or(0.0);
             let (at, w) = if wide {
                 // side by side, 301 wide and 39 apart
@@ -737,7 +754,7 @@ fn plugin_filter(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustSho
     use procraft_core::{PluginControl, plugin_slider_along, plugin_slider_at, plugin_slider_shown};
     let Some(filter) = &shown.plugin else { return };
     let rows = filter.controls.len().max(1) as f32;
-    let rect = panel_rect(screen, 532.0, 41.0 + 54.0 * rows + 8.5 * (rows - 1.0));
+    let rect = panel_rect(ctx, screen, 532.0, 41.0 + 54.0 * rows + 8.5 * (rows - 1.0));
     panel(ctx, "plugin filter toolbar", rect, |ui| {
         for (i, control) in filter.controls.iter().enumerate() {
             let at = pos2(rect.center().x - 250.0, rect.top() + 24.0 + i as f32 * 62.5);
@@ -766,6 +783,9 @@ fn plugin_filter(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustSho
                         session.plugin_filter_switch(control.key.clone(), !control.on);
                     }
                 }
+                // (a filter has none)
+                // a filter has neither
+                PluginControl::File { .. } | PluginControl::Texture { .. } | PluginControl::Folder { .. } => {}
             }
         }
     });
@@ -773,9 +793,9 @@ fn plugin_filter(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustSho
 
 /// The halftone toolbar: full colour, screen print or newspaper.
 fn halftone(ctx: &egui::Context, look: &mut Look, session: &CanvasSession, shown: &AdjustShown, screen: Rect) {
-    let rect = panel_rect(screen, 507.0, 66.0);
+    let rect = panel_rect(ctx, screen, 507.0, 66.0);
     panel(ctx, "halftone toolbar", rect, |ui| {
-        let kinds: Vec<(&str, f32, &Icon)> = HALFTONE_KINDS.iter().map(|k| (k.1, k.2, k.3)).collect();
+        let kinds: Vec<(&str, f32, &Icon)> = HALFTONE_KINDS.iter().map(|k| (tr(k.1), k.2, k.3)).collect();
         let chosen = HALFTONE_KINDS.iter().position(|k| k.0 == shown.halftone_kind).unwrap_or(0);
         if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 16.0), 475.0, &kinds, chosen) {
             session.adjustment_halftone_kind(HALFTONE_KINDS.get(i).map_or(HalftoneKind::FullColor, |k| k.0));
@@ -785,17 +805,17 @@ fn halftone(ctx: &egui::Context, look: &mut Look, session: &CanvasSession, shown
 
 /// The chromatic aberration toolbar: perspective or displace, with the kind's two sliders.
 fn chromatic(ctx: &egui::Context, look: &mut Look, session: &CanvasSession, shown: &AdjustShown, screen: Rect) {
-    let rect = panel_rect(screen, 668.0, 120.0);
+    let rect = panel_rect(ctx, screen, 668.0, 120.0);
     panel(ctx, "chromatic toolbar", rect, |ui| {
-        let kinds: Vec<(&str, f32, &Icon)> = CHROMA_KINDS.iter().map(|k| (k.1, k.2, k.3)).collect();
+        let kinds: Vec<(&str, f32, &Icon)> = CHROMA_KINDS.iter().map(|k| (tr(k.1), k.2, k.3)).collect();
         let chosen = CHROMA_KINDS.iter().position(|k| k.0 == shown.chroma_kind).unwrap_or(0);
         if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 8.0), 428.0, &kinds, chosen) {
             session.adjustment_chroma_kind(CHROMA_KINDS.get(i).map_or(ChromaticKind::Perspective, |k| k.0));
         }
         let names = if shown.chroma_kind == ChromaticKind::Perspective {
-            ["Transition", "Fall off"]
+            [tr("Transition"), tr("Fall off")]
         } else {
-            ["Blur", "Transparency"]
+            [tr("Blur"), tr("Transparency")]
         };
         for (k, name) in names.iter().enumerate() {
             let v = shown.chroma.get(k).copied().unwrap_or(0.0);
@@ -809,9 +829,9 @@ fn chromatic(ctx: &egui::Context, look: &mut Look, session: &CanvasSession, show
 
 /// The perspective blur toolbar: positional or directional.
 fn perspective(ctx: &egui::Context, look: &mut Look, session: &CanvasSession, shown: &AdjustShown, screen: Rect) {
-    let rect = panel_rect(screen, 492.0, 66.0);
+    let rect = panel_rect(ctx, screen, 492.0, 66.0);
     panel(ctx, "perspective toolbar", rect, |ui| {
-        let kinds: Vec<(&str, f32, &Icon)> = PERSPECTIVE_KINDS.iter().map(|k| (k.1, k.2, k.3)).collect();
+        let kinds: Vec<(&str, f32, &Icon)> = PERSPECTIVE_KINDS.iter().map(|k| (tr(k.1), k.2, k.3)).collect();
         let chosen = PERSPECTIVE_KINDS.iter().position(|k| k.0 == shown.perspective_kind).unwrap_or(0);
         if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 16.0), 460.0, &kinds, chosen) {
             session.adjustment_perspective_kind(PERSPECTIVE_KINDS.get(i).map_or(PerspectiveKind::Positional, |k| k.0));

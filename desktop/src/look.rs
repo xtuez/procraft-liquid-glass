@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
@@ -22,6 +22,29 @@ pub fn light() -> bool {
 
 pub fn set_light(on: bool) {
     LIGHT.store(on, Ordering::Relaxed);
+}
+
+/// The accent a plugin gives the interface (0xRRGGBB with the top byte set), or 0: as measured.
+static ACCENT_GIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// The interface's blues: the accent, the Done buttons' and the menus' (0xRRGGBB). Each is drawn in
+/// a plugin's accent while one gives it.
+const BLUES: [u32; 4] = [0x0076FD, 0x0190FF, 0x0A84FF, 0x007AFF];
+
+/// The accent (0xRRGGBB) as a plugin gives it, or none: the interface's own blues.
+pub fn set_accent(rgb: Option<u32>) {
+    ACCENT_GIVEN.store(rgb.map_or(0, |rgb| 0xFF00_0000 | (rgb & 0xFF_FFFF)), Ordering::Relaxed);
+}
+
+/// `v` (0xAARRGGBB), or the accent a plugin gives where `v` is one of the interface's blues (its
+/// alpha kept).
+fn recoloured(v: u32) -> u32 {
+    recolour(v, ACCENT_GIVEN.load(Ordering::Relaxed))
+}
+
+/// `v` (0xAARRGGBB) with `given` (as [`ACCENT_GIVEN`] holds it) in place of the interface's blues.
+fn recolour(v: u32, given: u32) -> u32 {
+    if given != 0 && BLUES.contains(&(v & 0xFF_FFFF)) { (v & 0xFF00_0000) | (given & 0xFF_FFFF) } else { v }
 }
 
 /// A colour the interface shows as the first (0xAARRGGBB) while dark, the second while light.
@@ -56,8 +79,14 @@ impl From<u32> for Themed {
 /// A colour written 0xAARRGGBB, as the Android app writes them (as it is now, for one with a
 /// light look).
 pub fn argb(v: impl Shade) -> Color32 {
-    let [a, r, g, b] = v.value().to_be_bytes();
+    let [a, r, g, b] = recoloured(v.value()).to_be_bytes();
     Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// A kind's icon and words on a modes track ([`pc::MODES_FILL`]): white on the chosen one's blue,
+/// [`pc::MODES_INK`] on the track itself.
+pub fn modes_ink(chosen: bool) -> Color32 {
+    if chosen { Color32::WHITE } else { argb(pc::MODES_INK) }
 }
 
 /// `a` turned `t` (0..1) of the way to `b`.
@@ -91,21 +120,31 @@ pub mod pc {
     pub const ACTION_DISC_SIZE: f32 = 32.0;
     pub const COLOR_DOT: f32 = 31.0;
 
+    // the bar and the tracks translucent, each straight over what is behind (#2d2d2d and #676767
+    // over white; light 235 and 244); the thumbs opaque (#a6a6a6, white on the light look), each
+    // with a soft shadow a point below it
     pub const SIDE_BAR: Themed = Themed(0xE7171717, 0xCFE5E5E5);
     pub const SLIDER_TRACK: Themed = Themed(0xC93E3E3E, 0xBFF0F0F0);
-    pub const SLIDER_RIM: Themed = Themed(0xB96E6E6E, 0xFFE9E9E9);
+    /// A lighter rim round each track, more of what is behind showing through it (150 over white;
+    /// light 249).
+    pub const SLIDER_RIM: Themed = Themed(0xB96E6E6E, 0xB9F7F7F7);
     pub const SLIDER_RIM_WIDTH: f32 = 0.8;
-    pub const SLIDER_THUMB: Themed = Themed(0xFFA6A6A6, 0xFFF8F8F8);
-    pub const SIDE_GLYPH: Themed = Themed(0xFF969696, 0xFF646464);
-    pub const SIDE_GLYPH_DISABLED: Themed = Themed(0x1AFFFFFF, 0x33000000);
+    /// A hairline round each track's window in the bar, a little darker than the bar (38 against
+    /// the dark bar's 45 over white, about 220 against the light bar's 235).
+    pub const SLIDER_EDGE: Themed = Themed(0x28000000, 0x10000000);
+    pub const SLIDER_EDGE_WIDTH: f32 = 0.5;
+    pub const SLIDER_THUMB: Themed = Themed(0xFFA6A6A6, 0xFFFFFFFF);
+    /// A value saved on a slider (a notch): a short bar across the track, mid grey and see-through
+    /// on either look, so that it shows on the dark track and the light one (119 over the dark
+    /// track's 103 and 162 over the light one's 244, over white).
+    pub const NOTCH_MARK: u32 = 0xB3808080;
+    /// The modify outline and undo and redo: light, the dark look's grey turned over (105, and
+    /// about 204 greyed out over the light bar).
+    pub const SIDE_GLYPH: Themed = Themed(0xFF969696, 0xFF696969);
+    pub const SIDE_GLYPH_DISABLED: Themed = Themed(0x1AFFFFFF, 0x22000000);
     pub const SIDE_BAR_WIDTH: f32 = 51.0;
     pub const SIDE_BAR_HEIGHT: f32 = 519.0;
     pub const SIDE_BAR_CORNER: f32 = 20.0;
-    /// Where the side bar's centre sits, as a fraction of the window's height.
-    pub const SIDE_BAR_CENTRE: f32 = 0.5234;
-    /// Left under the side bar in a window too short for its measured tracks, and how short they go.
-    const SHORT_SIDE_BAR_FOOT: f32 = 17.0;
-    const SHORTEST_TRACK: f32 = 44.0;
     pub const SLIDER_WIDTH: f32 = 40.0;
     pub const SLIDER_HEIGHT: f32 = 170.0;
     pub const SLIDER_CORNER: f32 = 13.0;
@@ -117,6 +156,18 @@ pub mod pc {
     pub const MODIFY_CORNER: f32 = 6.0;
 
     pub const GLASS_MENU_EDGE: Themed = Themed(0x24FFFFFF, 0x14000000);
+
+    /// The band under the top bar a snapped shape or an adjustment shows, translucent over the
+    /// canvas, and its words.
+    pub const MODE_BAR: Themed = Themed(0xD63B3B3B, 0xD6EEEEEE);
+    pub const MODE_TEXT: Themed = Themed(0xFFC5C5C5, 0xFF6A6A6A);
+    /// The track of the kinds a snapped shape or an adjustment can be (QuickShape's kinds, Layer /
+    /// Pencil) ...
+    pub const MODES_FILL: Themed = Themed(0xFF7B7B7B, 0xFFFFFFFF);
+    /// ... and the icon and words of the kinds not chosen on it: white on the dark look's grey,
+    /// the kinds' dark grey on the light look's white (as the light kinds tracks measure). The
+    /// chosen one's are white on the blue.
+    pub const MODES_INK: Themed = Themed(0xFFFFFFFF, 0xFF3B3B3B);
 
     /// The gaps between the tool buttons and between the action buttons for a bar `width` wide:
     /// the room left after both margins picks one of five steps, or where its two ends would run
@@ -138,19 +189,6 @@ pub mod pc {
             BAR_MARGIN * 2.0 + GALLERY_WIDTH + (BAR_BUTTON_WIDTH + action) * 4.0 + BAR_BUTTON_WIDTH * 5.0 + tool * 4.0
         };
         [measured, (8.0, 14.0)].into_iter().find(|&gaps| needs(gaps) <= width).unwrap_or((2.0, 4.0))
-    }
-
-    /// The side bar in a window `height` tall: its top from the window's, and how long each of its
-    /// two tracks is. At `SIDE_BAR_CENTRE` with its measured tracks wherever that clears the top
-    /// bar; in a shorter window just under the top bar, its tracks giving up what it is short of,
-    /// so that all of it can be reached.
-    pub fn side_bar_fit(height: f32) -> (f32, f32) {
-        let top = height * SIDE_BAR_CENTRE - SIDE_BAR_HEIGHT / 2.0;
-        if top >= BAR_HEIGHT {
-            return (top, SLIDER_HEIGHT);
-        }
-        let rest = SIDE_BAR_HEIGHT - SLIDER_HEIGHT * 2.0;
-        (BAR_HEIGHT, ((height - BAR_HEIGHT - SHORT_SIDE_BAR_FOOT - rest) / 2.0).clamp(SHORTEST_TRACK, SLIDER_HEIGHT))
     }
 }
 
@@ -204,8 +242,9 @@ pub static INTER_FACES: [(Weight, &[u8]); 4] = [
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts(Vec::new()));
     let ctx = ctx.clone();
+    let language = procraft_core::app_language();
     std::thread::spawn(move || {
-        let system = system_fonts();
+        let system = system_fonts(language);
         if !system.is_empty() {
             ctx.set_fonts(fonts(system));
             ctx.request_repaint();
@@ -241,12 +280,29 @@ fn fonts(system: Vec<(String, egui::FontData)>) -> egui::FontDefinitions {
 /// their families through Core Text (where the files are differs from one release to the next):
 /// `(name, font)` each, a collection's own face of the family.
 #[cfg(target_os = "macos")]
-fn system_fonts() -> Vec<(String, egui::FontData)> {
-    const FAMILIES: [&str; 5] =
-        ["PingFang SC", "Hiragino Sans GB", "Apple SD Gothic Neo", "Arial Unicode MS", "Apple Symbols"];
+fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
+    const FAMILIES: &[&str] = &[
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Apple SD Gothic Neo",
+        "Kohinoor Devanagari", // i18n: literal
+        "Sama Gurmukhi",       // i18n: literal
+        "Tamil Sangam MN",     // i18n: literal
+        "Telugu Sangam MN",    // i18n: literal
+        "Thonburi",            // i18n: literal
+        "Arial Unicode MS",
+        "Apple Symbols",
+    ];
     let mut read: Vec<(std::path::PathBuf, String)> = Vec::new();
-    FAMILIES
-        .iter()
+    let preferred = match language {
+        "ja" => Some("Hiragino Sans"),       // i18n: literal
+        "ko" => Some("Apple SD Gothic Neo"), // i18n: literal
+        "zh-Hant" => Some("PingFang TC"),    // i18n: literal
+        _ => None,
+    };
+    preferred
+        .into_iter()
+        .chain(FAMILIES.iter().copied())
         .filter_map(|family| {
             let (file, face) = core_text::font_file(family)?;
             // two families in one face are read once
@@ -254,22 +310,26 @@ fn system_fonts() -> Vec<(String, egui::FontData)> {
                 return None;
             }
             let bytes = std::fs::read(&file).ok()?;
-            // its face in a collection, by its PostScript name
-            let index = swash::FontDataRef::new(&bytes)
-                .and_then(|data| {
-                    data.fonts().position(|font| {
-                        let name = font.localized_strings().find_by_id(swash::StringId::PostScript, None);
-                        name.is_some_and(|name| name.to_string() == face)
-                    })
-                })
-                .and_then(|i| u32::try_from(i).ok())
-                .unwrap_or(0);
+            let index = font_face_index(&bytes, &face);
             read.push((file, face));
             let mut font = egui::FontData::from_owned(bytes);
             font.index = index;
             Some((format!("system {family}"), font))
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn font_face_index(bytes: &[u8], face: &str) -> u32 {
+    swash::FontDataRef::new(bytes)
+        .and_then(|data| {
+            data.fonts().position(|font| {
+                let name = font.localized_strings().find_by_id(swash::StringId::PostScript, None);
+                name.is_some_and(|name| name.to_string() == face)
+            })
+        })
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(0)
 }
 
 /// Core Text's calls for the fonts' files, unsafe as the system's are.
@@ -300,7 +360,7 @@ mod core_text {
 /// Arabic, Hebrew, Indic, Thai, ...), those of them it has: names (a brush's from another app,
 /// an artwork's typed in any language) shown as written. `(name, font)` each.
 #[cfg(not(target_os = "macos"))]
-fn system_fonts() -> Vec<(String, egui::FontData)> {
+fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
     #[cfg(windows)]
     let (dir, files): (std::path::PathBuf, &[&str]) = (
         std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts"),
@@ -326,18 +386,42 @@ fn system_fonts() -> Vec<(String, egui::FontData)> {
             "truetype/noto/NotoSansArabic-Regular.ttf",
             "truetype/noto/NotoSansHebrew-Regular.ttf",
             "truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "truetype/noto/NotoSansGurmukhi-Regular.ttf",
+            "truetype/noto/NotoSansTamil-Regular.ttf",
+            "truetype/noto/NotoSansTelugu-Regular.ttf",
             "truetype/noto/NotoSansThai-Regular.ttf",
             "truetype/dejavu/DejaVuSans.ttf",
         ],
     );
     #[cfg(not(any(windows, unix)))]
     let (dir, files): (std::path::PathBuf, &[&str]) = (std::path::PathBuf::new(), &[]);
-    files
+    let preferred: &[&str] = match (cfg!(windows), language) {
+        (true, "ja") => &["YuGothR.ttc", "msgothic.ttc"],
+        (true, "ko") => &["malgun.ttf"],
+        (true, "zh-Hant") => &["msjh.ttc"],
+        _ => &[],
+    };
+    preferred
         .iter()
+        .copied()
+        .chain(files.iter().copied().filter(|file| !preferred.contains(file)))
         .filter_map(|file| {
             let bytes = std::fs::read(dir.join(file)).ok()?;
-            // a collection's first face (each of these has its regular weight first)
-            Some((format!("system {file}"), egui::FontData::from_owned(bytes)))
+            #[cfg(unix)]
+            let face = match language {
+                "ja" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKjp-Regular"),
+                "ko" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKkr-Regular"),
+                "zh-Hans" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKsc-Regular"),
+                "zh-Hant" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKtc-Regular"),
+                _ => None,
+            };
+            #[cfg(unix)]
+            let index = face.map_or(0, |face| font_face_index(&bytes, face));
+            #[cfg(not(unix))]
+            let index = 0;
+            let mut font = egui::FontData::from_owned(bytes);
+            font.index = index;
+            Some((format!("system {file}"), font))
         })
         .collect()
 }
@@ -392,21 +476,14 @@ fn tracked_runs(
         };
         job.append(text, 0.0, format);
     }
-    let galley = painter.layout_job(job);
+    let galley = layout_job(painter, job);
     let rect = align.anchor_size(at, galley.size());
-    painter.galley(rect.min, galley, colour);
+    draw_layout(painter, rect.min, galley, colour);
     rect
 }
 
 /// Text of one weight, `size` points, wrapped `width` wide, laid out to be drawn.
-pub fn wrapped(
-    painter: &Painter,
-    text: &str,
-    size: f32,
-    weight: Weight,
-    colour: Color32,
-    width: f32,
-) -> Arc<egui::Galley> {
+pub fn wrapped(painter: &Painter, text: &str, size: f32, weight: Weight, colour: Color32, width: f32) -> TextLayout {
     let mut job = LayoutJob::default();
     let format = TextFormat {
         font_id: weight.font(size),
@@ -416,7 +493,7 @@ pub fn wrapped(
     };
     job.append(text, 0.0, format);
     job.wrap.max_width = width;
-    painter.layout_job(job)
+    layout_job(painter, job)
 }
 
 /// Text wrapped `width` wide with its lines centred (about x = 0 where it is drawn) and
@@ -429,7 +506,7 @@ pub fn wrapped_centred(
     colour: Color32,
     width: f32,
     line_height: f32,
-) -> Arc<egui::Galley> {
+) -> TextLayout {
     let mut job = LayoutJob::default();
     let format = TextFormat {
         font_id: weight.font(size),
@@ -441,7 +518,7 @@ pub fn wrapped_centred(
     job.append(text, 0.0, format);
     job.wrap.max_width = width;
     job.halign = egui::Align::Center;
-    painter.layout_job(job)
+    layout_job(painter, job)
 }
 
 /// How far across (points) the pointer has gone since the last frame while held on `response`, a
@@ -470,7 +547,7 @@ pub fn text_width(painter: &Painter, text: &str, size: f32, weight: Weight) -> f
     let mut job = LayoutJob::default();
     let format = TextFormat { font_id: weight.font(size), extra_letter_spacing: TRACKING * size, ..Default::default() };
     job.append(text, 0.0, format);
-    painter.layout_job(job).size().x
+    layout_job(painter, job).size().x
 }
 
 /// Text of one weight; see [`text_runs`].
@@ -486,6 +563,116 @@ pub fn text(
     text_runs(painter, at, align, &[(text, weight)], size, colour)
 }
 
+#[derive(Clone)]
+pub enum TextLayout {
+    Galley(Arc<egui::Galley>),
+    Shaped { texture: TextureHandle, size: egui::Vec2, scale: f32, centered: bool },
+}
+
+impl TextLayout {
+    pub fn size(&self) -> egui::Vec2 {
+        match self {
+            Self::Galley(galley) => galley.size(),
+            Self::Shaped { size, .. } => *size,
+        }
+    }
+}
+
+pub fn layout(painter: &Painter, text: String, font: FontId, ink: Color32, width: f32) -> TextLayout {
+    layout_job(painter, LayoutJob::simple(text, font, ink, width))
+}
+
+pub fn layout_no_wrap(painter: &Painter, text: String, font: FontId, ink: Color32) -> TextLayout {
+    layout(painter, text, font, ink, f32::INFINITY)
+}
+
+pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
+    // Keep Arabic runs, Indic conjuncts and Thai marks together through font fallback.
+    if !job
+        .text
+        .chars()
+        .any(|ch| matches!(ch, '\u{0600}'..='\u{0a7f}' | '\u{0b80}'..='\u{0c7f}' | '\u{0e00}'..='\u{0e7f}' | '\u{fb50}'..='\u{feff}'))
+    {
+        return TextLayout::Galley(painter.layout_job(job));
+    }
+    let scale = painter.ctx().pixels_per_point();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    job.hash(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    let id = egui::Id::unique("shaped_interface_text");
+    let key = hasher.finish();
+    type Cache = HashMap<u64, TextLayout>;
+    if let Some(shaped) = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Cache>(id).get(&key).cloned()) {
+        return shaped;
+    }
+    crate::text::fonts_ready();
+    let runs = job
+        .sections
+        .iter()
+        .map(|section| {
+            let format = &section.format;
+            let size = format.font_id.size;
+            let weight = match &format.font_id.family {
+                FontFamily::Name(name) if name.as_ref() == Weight::Medium.name() => 500,
+                FontFamily::Name(name) if name.as_ref() == Weight::SemiBold.name() => 600,
+                FontFamily::Name(name) if name.as_ref() == Weight::Bold.name() => 700,
+                _ => 400,
+            };
+            procraft_core::InterfaceRun {
+                text: &job.text[section.byte_range.start.0..section.byte_range.end.0],
+                size,
+                line_height: format.line_height.unwrap_or(size * 1.2),
+                weight,
+                colour: format.color.to_srgba_unmultiplied(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let centered = job.halign == egui::Align::Center;
+    let width = job.wrap.max_width.is_finite().then_some(job.wrap.max_width);
+    let Some(drawn) = procraft_core::draw_interface_text(&runs, scale, width, centered, job.wrap.max_rows) else {
+        return TextLayout::Galley(painter.layout_job(job));
+    };
+    let image = egui::ColorImage::from_rgba_premultiplied(drawn.pixels, &drawn.rgba);
+    let texture = painter.ctx().load_texture("shaped_interface_text", image, TextureOptions::LINEAR);
+    let shaped = TextLayout::Shaped { texture, size: drawn.size.into(), scale, centered };
+    painter.ctx().data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<Cache>(id);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, shaped.clone());
+    });
+    shaped
+}
+
+pub fn draw_layout(painter: &Painter, at: Pos2, words: TextLayout, ink: Color32) {
+    draw_layout_rotated(painter, at, words, ink, 0.0);
+}
+
+pub fn draw_layout_rotated(painter: &Painter, at: Pos2, words: TextLayout, ink: Color32, angle: f32) {
+    match words {
+        TextLayout::Galley(galley) => {
+            if angle == 0.0 {
+                painter.galley(at, galley, ink);
+            } else {
+                painter.add(egui::epaint::TextShape::new(at, galley, ink).with_angle(angle));
+            }
+        }
+        TextLayout::Shaped { texture, size, scale, centered } => {
+            let x = if centered { -size.x / 2.0 } else { 0.0 };
+            let pad = 2.0 / scale;
+            let min = vec2(x - pad, -pad);
+            let rect = Rect::from_min_size(at + min, texture.size_vec2() / scale);
+            let mut mesh = egui::Mesh::with_texture(texture.id());
+            mesh.add_rect_with_uv(rect, ALL, Color32::WHITE);
+            if angle != 0.0 {
+                mesh.rotate(egui::emath::Rot2::from_angle(angle), at);
+            }
+            painter.add(mesh);
+        }
+    }
+}
+
 /// The whole of a texture.
 const ALL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
 
@@ -493,27 +680,67 @@ const ALL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
 #[derive(Default)]
 pub struct Look {
     icons: HashMap<(&'static str, u32), TextureHandle>,
+    /// Icons a plugin draws (path data on the icons' grid), by it and their size in pixels.
+    path_icons: HashMap<(String, u32), TextureHandle>,
     /// Each drawn shape's texture and what it was drawn from.
     shapes: HashMap<&'static str, (u64, TextureHandle)>,
+    /// How many times as big as its points what is drawn on a layer shows, where that isn't 1: a
+    /// part of the interface a plugin sizes. Its icons and shapes are drawn for the pixels they
+    /// show on.
+    zooms: HashMap<egui::LayerId, f32>,
 }
 
 impl Look {
+    /// What is drawn on `layer` from now on shows `zoom` times as big as its points (1: as they
+    /// are).
+    pub fn set_zoom(&mut self, layer: egui::LayerId, zoom: f32) {
+        if zoom == 1.0 {
+            self.zooms.remove(&layer);
+        } else {
+            self.zooms.insert(layer, zoom);
+        }
+    }
+
+    /// How many pixels a point of what `ui` draws shows on.
+    fn pixels_per_point(&self, ui: &Ui) -> f32 {
+        let ppp = ui.ctx().pixels_per_point();
+        self.zooms.get(&ui.layer_id()).map_or(ppp, |zoom| ppp * zoom)
+    }
+
     /// `icon` shown `width` points across (its frame scaled to it), centred at `centre`, in `colour`.
     pub fn icon(&mut self, ui: &Ui, icon: &Icon, centre: Pos2, width: f32, colour: Color32) {
-        let ppp = ui.ctx().pixels_per_point();
+        self.icon_on(ui, ui.painter(), icon, centre, width, colour);
+    }
+
+    /// [`Look::icon`] drawn with `painter`, within what it clips to.
+    pub fn icon_on(&mut self, ui: &Ui, painter: &Painter, icon: &Icon, centre: Pos2, width: f32, colour: Color32) {
+        let ppp = self.pixels_per_point(ui);
         let px = (width * ppp).round().max(1.0) as u32;
         let texture = self
             .icons
             .entry((icon.name, px))
             .or_insert_with(|| ui.ctx().load_texture(icon.name, raster_icon(icon, px), TextureOptions::LINEAR));
         let height = width * icon.height / icon.width;
-        ui.painter().image(texture.id(), Rect::from_center_size(centre, vec2(width, height)), ALL, colour);
+        painter.image(texture.id(), Rect::from_center_size(centre, vec2(width, height)), ALL, colour);
+    }
+
+    /// A plugin's icon, SVG path data on the interface icons' 24-unit grid (as the core checked and
+    /// wrote it), filled even-odd to fill `rect`, in `colour`.
+    pub fn path_icon(&mut self, ui: &Ui, d: &str, rect: Rect, colour: Color32) {
+        let ppp = self.pixels_per_point(ui);
+        let px = (rect.width() * ppp).round().max(1.0) as u32;
+        let texture = self.path_icons.entry((d.to_owned(), px)).or_insert_with(|| {
+            let icon = Icon { name: "plugin icon", width: 24.0, height: 24.0, parts: &[] };
+            let svg = format!(r##"<path d="{d}" fill="#fff" fill-rule="evenodd"/>"##);
+            ui.ctx().load_texture("plugin icon", raster_svg(&icon, &svg, px), TextureOptions::LINEAR)
+        });
+        ui.painter().image(texture.id(), rect, ALL, colour);
     }
 
     /// `icon` stretched to fill `rect` (drawn as wide as it, then squeezed or stretched to its
     /// height), in `colour`.
     pub fn icon_in(&mut self, ui: &Ui, icon: &Icon, rect: Rect, colour: Color32) {
-        let ppp = ui.ctx().pixels_per_point();
+        let ppp = self.pixels_per_point(ui);
         let px = (rect.width() * ppp).round().max(1.0) as u32;
         let texture = self
             .icons
@@ -532,7 +759,7 @@ impl Look {
         rect: Rect,
         draw: impl FnOnce(&mut tiny_skia::Pixmap, tiny_skia::Transform),
     ) {
-        let ppp = ui.ctx().pixels_per_point();
+        let ppp = self.pixels_per_point(ui);
         let (w, h) = ((rect.width() * ppp).ceil().max(1.0) as u32, (rect.height() * ppp).ceil().max(1.0) as u32);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // drawn again when the interface turns light or dark
@@ -562,7 +789,7 @@ impl Look {
 
 /// `icon` drawn white `px` pixels across.
 fn raster_icon(icon: &Icon, px: u32) -> egui::ColorImage {
-    let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}">"#, icon.width, icon.height);
+    let mut svg = String::new();
     for part in icon.parts {
         if part.fill {
             let rule = if part.even_odd { "evenodd" } else { "nonzero" };
@@ -575,7 +802,15 @@ fn raster_icon(icon: &Icon, px: u32) -> egui::ColorImage {
             ));
         }
     }
-    svg.push_str("</svg>");
+    raster_svg(icon, &svg, px)
+}
+
+/// The SVG elements `parts`, drawn in `icon`'s frame, `px` pixels across.
+fn raster_svg(icon: &Icon, parts: &str, px: u32) -> egui::ColorImage {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}">{parts}</svg>"#,
+        icon.width, icon.height
+    );
     let ph = ((px as f32) * icon.height / icon.width).round().max(1.0) as u32;
     let drawn = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok().and_then(|tree| {
         let mut pixmap = tiny_skia::Pixmap::new(px, ph)?;
@@ -698,7 +933,20 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{pc, spring};
+    use super::{pc, recolour, spring};
+
+    #[test]
+    fn a_plugin_s_accent_takes_the_place_of_the_blues_only() {
+        let red = 0xFF00_0000 | 0xFD0000;
+        // none given: as measured
+        assert_eq!(recolour(pc::ACCENT, 0), pc::ACCENT);
+        // the accent, a Done button's blue, a see-through accent; not a grey or a near blue
+        assert_eq!(recolour(pc::ACCENT, red), 0xFFFD0000);
+        assert_eq!(recolour(0xFF0190FF, red), 0xFFFD0000);
+        assert_eq!(recolour(0x800076FD, red), 0x80FD0000);
+        assert_eq!(recolour(0xFF262626, red), 0xFF262626);
+        assert_eq!(recolour(0xFF0076FE, red), 0xFF0076FE);
+    }
 
     #[test]
     fn the_top_bars_ends_never_meet_and_a_wide_enough_window_keeps_its_measured_step() {
@@ -719,20 +967,78 @@ mod tests {
         }
     }
 
+    /// The grey (0..255) `top` (0xAARRGGBB, a grey) shows over an `under` grey.
+    fn over(top: u32, under: f32) -> f32 {
+        let [a, g, ..] = top.to_be_bytes();
+        let a = f32::from(a) / 255.0;
+        f32::from(g) * a + under * (1.0 - a)
+    }
+
     #[test]
-    fn the_side_bar_stays_as_measured_or_fits_under_the_top_bar() {
-        // portrait top 333.5, landscape top 130
-        assert!((pc::side_bar_fit(1133.0).0 - 333.5).abs() < 0.1);
-        assert!((pc::side_bar_fit(744.0).0 - 130.0).abs() < 0.1);
-        for height in 580..2000 {
-            assert_eq!(pc::side_bar_fit(height as f32).1, pc::SLIDER_HEIGHT);
+    fn a_saved_value_s_mark_shows_on_the_track_in_either_look() {
+        for track in [pc::SLIDER_TRACK.0, pc::SLIDER_TRACK.1] {
+            // over the white canvas, the black surround and a mid grey
+            for behind in [255.0, 0.0, 128.0] {
+                let under = over(track, behind);
+                let mark = over(pc::NOTCH_MARK, under);
+                assert!((mark - under).abs() >= 15.0, "{track:x} over {behind}: {mark} on {under}");
+            }
         }
-        for height in 480..580 {
-            let height = height as f32;
-            let (top, track) = pc::side_bar_fit(height);
-            assert_eq!(top, pc::BAR_HEIGHT);
-            assert!(top + pc::SIDE_BAR_HEIGHT - (pc::SLIDER_HEIGHT - track) * 2.0 <= height, "{height}");
+        // as measured over white: 119 on the dark track's 103, 162 on the light one's 244
+        let (dark, light) = (over(pc::SLIDER_TRACK.0, 255.0), over(pc::SLIDER_TRACK.1, 255.0));
+        assert!((dark - 103.0).abs() < 2.0 && (over(pc::NOTCH_MARK, dark) - 119.0).abs() < 2.0);
+        assert!((light - 244.0).abs() < 2.0 && (over(pc::NOTCH_MARK, light) - 162.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn the_side_bar_s_tracks_thumbs_and_glyphs_are_as_measured_in_either_look() {
+        // over white: the rims 150 and 249, the hairlines round the windows 38 and about 220
+        for (light, rim, edge) in [(false, 150.0, 38.0), (true, 249.0, 220.0)] {
+            let pick = |c: super::Themed| if light { c.1 } else { c.0 };
+            let (bar, track) = (over(pick(pc::SIDE_BAR), 255.0), over(pick(pc::SLIDER_TRACK), 255.0));
+            let shown = over(pick(pc::SLIDER_RIM), 255.0);
+            assert!((shown - rim).abs() < 2.0 && shown > track + 4.0, "{light}: rim {shown}");
+            let shown = over(pick(pc::SLIDER_EDGE), bar);
+            assert!((shown - edge).abs() < 3.0 && shown < bar - 5.0, "{light}: edge {shown}");
         }
+        // light: a white thumb, and the dark look's glyph grey turned over; greyed out, about 204
+        assert_eq!(pc::SLIDER_THUMB.1, 0xFFFFFFFF);
+        assert_eq!(pc::SIDE_GLYPH.1 & 0xFF, 0xFF - (pc::SIDE_GLYPH.0 & 0xFF));
+        assert!((over(pc::SIDE_GLYPH_DISABLED.1, over(pc::SIDE_BAR.1, 255.0)) - 204.0).abs() < 2.0);
+        // light over white, as the reference measures: both bars 235, the track 244, its hairline
+        // half a point
+        assert!((over(pc::SIDE_BAR.1, 255.0) - 235.0).abs() < 1.5);
+        assert!((over(pc::BAR.1, 255.0) - 235.0).abs() < 1.5);
+        assert!((over(pc::SLIDER_TRACK.1, 255.0) - 244.0).abs() < 1.5);
+        assert_eq!(pc::SLIDER_EDGE_WIDTH, 0.5);
+    }
+
+    /// A colour's grey (0..255), as the eye weighs its red, green and blue (0xAARRGGBB, opaque).
+    fn grey(c: u32) -> f32 {
+        let [_, r, g, b] = c.to_be_bytes();
+        0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
+    }
+
+    #[test]
+    fn the_kinds_not_chosen_and_the_band_s_words_show_in_either_look() {
+        // QuickShape's kinds and Layer / Pencil: the ones not chosen on the track itself
+        for (fill, ink) in [(pc::MODES_FILL.0, pc::MODES_INK.0), (pc::MODES_FILL.1, pc::MODES_INK.1)] {
+            assert!((grey(ink) - grey(fill)).abs() >= 100.0, "{ink:x} on {fill:x}");
+        }
+        // as measured: white on the dark look's #7b7b7b, #3b3b3b on the light look's white (where
+        // white, as it was, showed nothing at all); the chosen one white on the blue
+        assert_eq!(pc::MODES_INK.0, 0xFFFF_FFFF);
+        assert_eq!(pc::MODES_INK.1, 0xFF3B_3B3B);
+        assert_eq!(grey(0xFFFF_FFFF), grey(pc::MODES_FILL.1));
+        assert_eq!(super::modes_ink(true), egui::Color32::WHITE);
+        // the band under the top bar and its words, over white: #c5c5c5 on the dark band (91),
+        // #6a6a6a on the light one (241), where the shape's band had #c5c5c5 (197 on 241)
+        for (band, words) in [(pc::MODE_BAR.0, pc::MODE_TEXT.0), (pc::MODE_BAR.1, pc::MODE_TEXT.1)] {
+            let under = over(band, 255.0);
+            assert!((over(words, under) - under).abs() >= 100.0, "{words:x} on {under}");
+        }
+        assert!((over(pc::MODE_BAR.1, 255.0) - 241.0).abs() < 1.5);
+        assert!((over(0xFFC5_C5C5, over(pc::MODE_BAR.1, 255.0)) - over(pc::MODE_BAR.1, 255.0)).abs() < 100.0);
     }
 
     #[test]

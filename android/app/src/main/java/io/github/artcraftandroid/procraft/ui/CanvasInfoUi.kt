@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,11 +28,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -82,7 +84,7 @@ private val Placeholder get() = if (Pc.light) Color(0xFFB8B8BC) else Color(0xFF6
 private val SignLine get() = if (Pc.light) Color(0xFF9A9A9A) else Color(0xFF494949)
 private val CapsuleFill get() = if (Pc.light) Color(0xFFFBFBFB) else Color(0xFF1A1A1A)
 private val CapsuleEdge get() = if (Pc.light) Color(0xFFE0E0E0) else Color(0xFF373737)
-private val DoneBlue = Color(0xFF0190FF)
+private val DoneBlue get() = Pc.tinted(Color(0xFF0190FF))
 private val CardCorner = 25.dp
 
 /** Where a wide screen's page starts and ends, beside the pages' card. */
@@ -99,7 +101,7 @@ private val SignClear get() = if (Pc.light) Color(0xFF393939) else PhotoGlyph
 private fun InfoPagesCard(page: Int, onPage: (Int) -> Unit) {
     val shape = RoundedCornerShape(20.dp)
     Column(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(320.dp).fillMaxHeight().clip(shape).background(RailFill).border(1.dp, CardEdge, shape)) {
-        Text("Canvas Info", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
+        Text(tr("Canvas Info"), color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
         Column(Modifier.padding(start = 8.dp, end = 8.dp, top = 17.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             InfoTabs.forEachIndexed { i, tab ->
                 val chosen = i == page
@@ -120,13 +122,13 @@ private fun InfoPagesCard(page: Int, onPage: (Int) -> Unit) {
 /** A page of the rail: its name, and its icon shown [size] across (each its own). */
 private class InfoTab(val label: String, val icon: ImageVector, val size: Dp)
 
-private val InfoTabs = listOf(
-    InfoTab("About this artwork", PcIcons.InfoAbout, 39.dp),
-    InfoTab("Dimensions", PcIcons.InfoDimensions, 51.dp),
-    InfoTab("Layers", PcIcons.InfoLayers, 35.dp),
-    InfoTab("Color profile", PcIcons.InfoProfile, 33.dp),
-    InfoTab("Video settings", PcIcons.InfoVideo, 55.dp),
-    InfoTab("Statistics", PcIcons.InfoStatistics, 35.dp),
+private val InfoTabs get() = listOf(
+    InfoTab(tr("About this artwork"), PcIcons.InfoAbout, 39.dp),
+    InfoTab(tr("Dimensions"), PcIcons.InfoDimensions, 51.dp),
+    InfoTab(tr("Layers"), PcIcons.InfoLayers, 35.dp),
+    InfoTab(tr("Color profile"), PcIcons.InfoProfile, 33.dp),
+    InfoTab(tr("Video settings"), PcIcons.InfoVideo, 55.dp),
+    InfoTab(tr("Statistics"), PcIcons.InfoStatistics, 35.dp),
 )
 
 /**
@@ -149,6 +151,7 @@ fun CanvasInfo(vm: CanvasViewModel) {
     var profile by remember { mutableStateOf(session.profile()) }
     var askProfile by remember { mutableStateOf(false) }
     val signature = remember { mutableStateListOf<List<Offset>>().apply { addAll(readSignature(dir)) } }
+    var defaultSaved by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -219,30 +222,53 @@ fun CanvasInfo(vm: CanvasViewModel) {
         Row(Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             // Cancel, with Import before it on the colour profile page
             Row(Modifier.height(43.dp).clip(CircleShape).background(CapsuleFill).border(1.dp, CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
-                if (page == 3) CapsuleText("Import") { importer.launch(arrayOf("*/*")) }
-                CapsuleText("Cancel") { close() }
+                if (page == 3) CapsuleText(tr("Import")) { importer.launch(arrayOf("*/*")) }
+                CapsuleText(tr("Cancel")) { close() }
             }
             Spacer(Modifier.width(13.dp))
             Box(Modifier.size(44.dp, 45.dp).clip(CircleShape).background(DoneBlue).clickable { done() }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
-        Column(Modifier.padding(start = if (wide) WideContentStart else 105.dp, end = if (wide) WideContentEnd else 24.dp, top = 100.dp).verticalScroll(rememberScrollState())) {
+        Column(Modifier.padding(start = if (wide) WideContentStart else 105.dp, end = if (wide) WideContentEnd else 24.dp, top = 100.dp).kineticVerticalScroll(rememberScrollState())) {
             when (page) {
                 0 -> {
-                    AboutCard(photo, author, { author = it.take(256) }, { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, signature)
+                    AboutCard(
+                        photo = photo,
+                        author = author,
+                        onAuthor = { author = it.take(256); defaultSaved = false },
+                        onPhoto = {
+                            defaultSaved = false
+                            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        signature = signature,
+                        onSignatureChanged = { defaultSaved = false },
+                        defaultSaved = defaultSaved,
+                        onUseAsDefault = {
+                            val existingPhoto = about?.let { File(it, "photo.jpg") }?.takeIf { it.exists() }
+                            vm.saveDefaultAbout(
+                                author = author,
+                                newPhotoUri = newPhoto,
+                                existingPhotoFile = existingPhoto,
+                                signature = signature.map { s -> s.flatMap { listOf(it.x, it.y) } },
+                                clearPhoto = false,
+                            ) {
+                                defaultSaved = true
+                            }
+                        },
+                    )
                     Spacer(Modifier.height(21.dp))
                     val created = info?.createdMs?.toLong()?.takeIf { it > 0 } ?: dir?.let { File(it, "artwork.json").lastModified() }?.takeIf { it > 0 }
                     val modified = dir?.let { File(it, "artwork.json").lastModified() }?.takeIf { it > 0 } ?: created
-                    Rows(listOf("Date created" to (created?.let(::dateText) ?: "—"), "Date modified" to (modified?.let(::dateText) ?: "—")))
+                    Rows(listOf(tr("Date created") to (created?.let(::dateText) ?: "—"), tr("Date modified") to (modified?.let(::dateText) ?: "—")))
                 }
                 1 -> {
                     val c = session.info()
                     val dpi = c.dpi.coerceAtLeast(1f)
                     val mm = { px: UInt -> "${(px.toFloat() / dpi * 25.4f).roundToInt()}mm" }
-                    Rows(listOf("Pixel width" to "${c.width}px", "Pixel height" to "${c.height}px"))
+                    Rows(listOf(tr("Pixel width") to "${c.width}px", tr("Pixel height") to "${c.height}px"))
                     Spacer(Modifier.height(21.dp))
-                    Rows(listOf("Physical width" to mm(c.width), "Physical height" to mm(c.height)))
+                    Rows(listOf(tr("Physical width") to mm(c.width), tr("Physical height") to mm(c.height)))
                     Spacer(Modifier.height(21.dp))
                     Rows(listOf("DPI" to if (dpi % 1f == 0f) "${dpi.toInt()}" else "%.1f".format(dpi)))
                 }
@@ -251,18 +277,18 @@ fun CanvasInfo(vm: CanvasViewModel) {
                     val sets = session.textureSetStats()
                     Rows(
                         if (sets.isEmpty()) {
-                            listOf("Layers used" to "${l.used}")
+                            listOf(tr("Layers used") to "${l.used}")
                         } else {
                             sets.map { it.name to "${it.used}" }
                         },
                     )
                     Spacer(Modifier.height(21.dp))
                     // a model has no drawing guide to assist with
-                    Rows((if (vm.modelOpen) emptyList() else listOf("Assisted layers" to "${l.assisted}")) + listOf("Clipping layers" to "${l.clipping}", "Layer masks" to "${l.masks}", "Layer groups" to "${l.groups}"))
+                    Rows((if (vm.modelOpen) emptyList() else listOf(tr("Assisted layers") to "${l.assisted}")) + listOf(tr("Clipping layers") to "${l.clipping}", tr("Layer masks") to "${l.masks}", tr("Layer groups") to "${l.groups}"))
                 }
                 3 -> {
-                    Rows(listOf("Current color profile" to session.profile()), tall = 44)
-                    Text("Available color profiles", color = Ink, fontSize = 17.sp, modifier = Modifier.padding(start = 16.dp, top = 32.dp, bottom = 11.dp))
+                    Rows(listOf(tr("Current color profile") to session.profile()), tall = 44)
+                    Text(tr("Available color profiles"), color = Ink, fontSize = 17.sp, modifier = Modifier.padding(start = 16.dp, top = 32.dp, bottom = 11.dp))
                     // the profiles of the canvas's kind: RGB, or CMYK
                     val names = if (session.isCmyk()) io.github.artcraftandroid.procraft.core.cmykProfiles() else io.github.artcraftandroid.procraft.core.colorProfiles()
                     ProfileRows(names, profile.takeIf { it != session.profile() }) { profile = it }
@@ -274,11 +300,11 @@ fun CanvasInfo(vm: CanvasViewModel) {
                     val (quality, resolution, codec) = io.github.artcraftandroid.procraft.core.timeLapseSettingNames(vm.timeLapseSettings().core())
                     Rows(
                         listOf(
-                            "Video length" to "%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60),
-                            "Video quality" to quality,
-                            "Video resolution" to resolution,
-                            "Video file size" to megabytes(bytes),
-                            "Video codec" to codec,
+                            tr("Video length") to "%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60),
+                            tr("Video quality") to quality,
+                            tr("Video resolution") to resolution,
+                            tr("Video file size") to megabytes(bytes),
+                            tr("Video codec") to codec,
                         ),
                     )
                 }
@@ -286,9 +312,9 @@ fun CanvasInfo(vm: CanvasViewModel) {
                     val minutes = (info?.trackedMs?.toLong() ?: 0L) / 60_000L
                     Rows(
                         listOf(
-                            "Total strokes made" to "${info?.strokes ?: 0u}",
-                            "Tracked time" to "${minutes / 60}h ${minutes % 60}m",
-                            "Total file size" to megabytes(dir?.walkTopDown()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L),
+                            tr("Total strokes made") to "${info?.strokes ?: 0u}",
+                            tr("Tracked time") to "${minutes / 60}h ${minutes % 60}m",
+                            tr("Total file size") to megabytes(dir?.walkTopDown()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L),
                         ),
                     )
                 }
@@ -297,11 +323,11 @@ fun CanvasInfo(vm: CanvasViewModel) {
         }
         Alert(
             if (askProfile) Unit else null,
-            title = { "Change color profile?" },
-            message = { "Its colours keep their values and look as the new profile shows them, in the time-lapse recording too." },
-            action = "Change",
+            title = { tr("Change color profile?") },
+            message = { tr("Its colours keep their values and look as the new profile shows them, in the time-lapse recording too.") },
+            action = tr("Change"),
             destructive = false,
-            cancel = "Don't change",
+            cancel = tr("Don't change"),
             onCancel = {
                 askProfile = false
                 profile = session.profile()
@@ -357,19 +383,34 @@ private fun Rows(rows: List<Pair<String, String>>, tall: Int = 50) {
 
 /** The author: a photo (tap for another), "Made by" and the name, and a signature drawn on a line. */
 @Composable
-private fun AboutCard(photo: ImageBitmap?, author: String, onAuthor: (String) -> Unit, onPhoto: () -> Unit, signature: MutableList<List<Offset>>) {
-    Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(CardCorner)).background(CardFill)) {
+internal fun AboutCard(
+    photo: ImageBitmap?,
+    author: String,
+    onAuthor: (String) -> Unit,
+    onPhoto: () -> Unit,
+    signature: MutableList<List<Offset>>,
+    onSignatureChanged: () -> Unit = {},
+    defaultSaved: Boolean = false,
+    onUseAsDefault: (() -> Unit)? = null,
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(if (onUseAsDefault != null) 334.dp else 300.dp)
+            .clip(RoundedCornerShape(CardCorner))
+            .background(CardFill),
+    ) {
         Box(
             Modifier.align(Alignment.TopCenter).padding(top = 30.dp).size(97.dp).clip(CircleShape).background(PhotoFill).clickable(onClick = onPhoto),
             contentAlignment = Alignment.Center,
         ) {
-            if (photo != null) Image(photo, contentDescription = "Author photo", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            else Icon(PcIcons.Person, contentDescription = "Add a photo", tint = PhotoGlyph, modifier = Modifier.size(48.dp))
+            if (photo != null) Image(photo, contentDescription = tr("Author photo"), contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            else Icon(PcIcons.Person, contentDescription = tr("Add a photo"), tint = PhotoGlyph, modifier = Modifier.size(48.dp))
         }
         Row(Modifier.align(Alignment.TopCenter).padding(top = 146.dp), verticalAlignment = Alignment.Bottom) {
-            Text("Made by ", color = Ink, fontSize = 21.sp)
+            Text(tr("Made by "), color = Ink, fontSize = 21.sp)
             Box {
-                if (author.isEmpty()) Text("Name", color = Placeholder, fontSize = 21.sp)
+                if (author.isEmpty()) Text(tr("Name"), color = Placeholder, fontSize = 21.sp)
                 BasicTextField(
                     author,
                     onAuthor,
@@ -387,6 +428,7 @@ private fun AboutCard(photo: ImageBitmap?, author: String, onAuthor: (String) ->
                     awaitEachGesture {
                         val down = awaitFirstDown()
                         down.consume()
+                        onSignatureChanged()
                         val line = mutableListOf(Offset(down.position.x / size.width, down.position.y / size.height))
                         signature.add(line.toList())
                         while (true) {
@@ -408,10 +450,170 @@ private fun AboutCard(photo: ImageBitmap?, author: String, onAuthor: (String) ->
                     drawPath(path, Ink, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
                 }
             }
-            Text("Sign here", color = SignInk, fontSize = 11.sp, modifier = Modifier.offset(x = 50.dp, y = 90.dp))
+            Text(tr("Sign here"), color = SignInk, fontSize = 11.sp, modifier = Modifier.offset(x = 50.dp, y = 90.dp))
             // always there, at the line's end
-            Box(Modifier.offset(x = 330.dp, y = 58.dp).size(22.dp).clip(CircleShape).background(SignClear).clickable { signature.clear() }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.Cross, contentDescription = "Clear the signature", tint = CardFill, modifier = Modifier.size(14.dp))
+            Box(
+                Modifier.offset(x = 330.dp, y = 58.dp).size(22.dp).clip(CircleShape).background(SignClear).clickable {
+                    signature.clear()
+                    onSignatureChanged()
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(PcIcons.Cross, contentDescription = tr("Clear the signature"), tint = CardFill, modifier = Modifier.size(14.dp))
+            }
+        }
+        if (onUseAsDefault != null) {
+            val btnShape = RoundedCornerShape(10.dp)
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 12.dp)
+                    .clip(btnShape)
+                    .background(CapsuleFill)
+                    .border(1.dp, if (defaultSaved) Pc.Accent else CapsuleEdge, btnShape)
+                    .clickable(onClick = onUseAsDefault)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (defaultSaved) tr("Saved as default") else tr("Use this as default"),
+                    color = if (defaultSaved) Pc.Accent else Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** Modal editor for global default author name, photo and signature applied to newly created artworks. */
+@Composable
+internal fun DefaultSignatureDialog(vm: CanvasViewModel, onDismiss: () -> Unit) {
+    val dir = remember { vm.defaultAboutFolder() }
+    val about = remember(dir) { File(dir, "about") }
+    var author by remember { mutableStateOf(vm.defaultAuthor) }
+    var photo by remember {
+        mutableStateOf<ImageBitmap?>(
+            File(about, "photo.jpg").takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path)?.asImageBitmap() },
+        )
+    }
+    var newPhoto by remember { mutableStateOf<android.net.Uri?>(null) }
+    var clearPhoto by remember { mutableStateOf(false) }
+    val signature = remember { mutableStateListOf<List<Offset>>().apply { addAll(readSignature(dir)) } }
+    val context = LocalContext.current
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        val picked = uri?.let {
+            runCatching {
+                context.contentResolver.openInputStream(it)?.use { s -> BitmapFactory.decodeStream(s) }?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (picked != null) {
+            newPhoto = uri
+            photo = picked
+            clearPhoto = false
+        }
+    }
+    BackHandler { onDismiss() }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0x66000000))
+            .pointerInput(Unit) { detectTapGestures { onDismiss() } },
+        contentAlignment = Alignment.Center,
+    ) {
+        val cardShape = RoundedCornerShape(CardCorner)
+        Column(
+            Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth(0.92f)
+                .wrapContentHeight()
+                .clip(cardShape)
+                .background(ScreenFill)
+                .border(1.dp, CardEdge, cardShape)
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().height(45.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier
+                        .height(45.dp)
+                        .clip(CircleShape)
+                        .background(CapsuleFill)
+                        .border(1.dp, CapsuleEdge, CircleShape),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CapsuleText(tr("Cancel")) { onDismiss() }
+                }
+                Text(
+                    tr("Default Signature"),
+                    color = Ink,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Box(
+                    Modifier
+                        .size(44.dp, 45.dp)
+                        .clip(CircleShape)
+                        .background(DoneBlue)
+                        .clickable {
+                            vm.saveDefaultAbout(
+                                author = author,
+                                newPhotoUri = newPhoto,
+                                existingPhotoFile = File(about, "photo.jpg").takeIf { it.exists() },
+                                signature = signature.map { s -> s.flatMap { listOf(it.x, it.y) } },
+                                clearPhoto = clearPhoto,
+                            )
+                            onDismiss()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            AboutCard(
+                photo = photo,
+                author = author,
+                onAuthor = { author = it.take(256) },
+                onPhoto = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                signature = signature,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    tr("Automatically applied to new artworks."),
+                    color = SignInk,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                if (author.isNotEmpty() || photo != null || signature.isNotEmpty()) {
+                    Text(
+                        tr("Reset"),
+                        color = Color(0xFFFF453A),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                author = ""
+                                photo = null
+                                newPhoto = null
+                                clearPhoto = true
+                                signature.clear()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
     }

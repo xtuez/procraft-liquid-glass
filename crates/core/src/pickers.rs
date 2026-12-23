@@ -4,7 +4,7 @@
 //! curve.
 
 /// Hue, saturation and brightness (0..1) as RGB values (0..1).
-fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
     let h = h.rem_euclid(1.0) * 6.0;
     let c = v * s;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
@@ -21,7 +21,7 @@ fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 }
 
 /// RGB values (0..1) as hue, saturation and brightness (0..1).
-fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
@@ -45,7 +45,7 @@ fn to_encoded(c: f32) -> f32 {
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
-fn byte(c: f32) -> u32 {
+pub(crate) fn byte(c: f32) -> u32 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u32
 }
 
@@ -136,7 +136,7 @@ fn geometry(
 
 /// A `side` pixels square picture (RGBA) made a row at a time (`row` given its number and its
 /// pixels, clear), the rows side by side: the pickers remake theirs as a slider is dragged.
-fn picture_rows(side: usize, row: impl Fn(usize, &mut [[u8; 4]]) + Sync) -> Vec<u8> {
+pub(crate) fn picture_rows(side: usize, row: impl Fn(usize, &mut [[u8; 4]]) + Sync) -> Vec<u8> {
     let rows: Vec<usize> = (0..side).collect();
     let made = procraft_engine::par::side_by_side(&rows, |&y| {
         let mut line = vec![[0u8; 4]; side];
@@ -206,9 +206,189 @@ pub fn disc_picture(hue: f32, side: u32) -> Vec<u8> {
     })
 }
 
+/// The triangle picker's height across its square: an equilateral triangle of side 1.
+const TRIANGLE_HEIGHT: f32 = 0.866_025_4;
+
+/// The triangle picker's corners in its square (0..1, y down): the pure hue at the right, white
+/// at the top left, black at the bottom left, the triangle centred across the square.
+fn triangle_corners() -> [[f32; 2]; 3] {
+    let left = (1.0 - TRIANGLE_HEIGHT) / 2.0;
+    [[left + TRIANGLE_HEIGHT, 0.5], [left, 0.0], [left, 1.0]]
+}
+
+/// How much of the pure hue, white and black make a point of the triangle picker's square (they
+/// add up to 1; one below 0 is outside).
+fn triangle_parts(x: f32, y: f32) -> [f32; 3] {
+    let [p, w, k] = triangle_corners();
+    let det = (w[1] - k[1]) * (p[0] - k[0]) + (k[0] - w[0]) * (p[1] - k[1]);
+    let a = ((w[1] - k[1]) * (x - k[0]) + (k[0] - w[0]) * (y - k[1])) / det;
+    let b = ((k[1] - p[1]) * (x - k[0]) + (p[0] - k[0]) * (y - k[1])) / det;
+    [a, b, 1.0 - a - b]
+}
+
+/// Where saturation `s` and brightness `v` sit in the triangle picker's square (0..1, y down).
+#[uniffi::export]
+pub fn triangle_point(s: f32, v: f32) -> Vec<f32> {
+    let (s, v) = (s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+    let [p, w, k] = triangle_corners();
+    let (a, b, c) = (v * s, v * (1.0 - s), 1.0 - v);
+    vec![a * p[0] + b * w[0] + c * k[0], a * p[1] + b * w[1] + c * k[1]]
+}
+
+/// The saturation and brightness at a point of the triangle picker's square (0..1, y down); one
+/// outside the triangle is taken at its edge.
+#[uniffi::export]
+pub fn triangle_sv(x: f32, y: f32) -> Vec<f32> {
+    let parts = triangle_parts(x, y).map(|part| part.max(0.0));
+    let sum: f32 = parts.iter().sum();
+    let [a, b, _] = if sum > 0.0 { parts.map(|part| part / sum) } else { [0.0, 0.0, 1.0] };
+    let v = (a + b).clamp(0.0, 1.0);
+    vec![if v > 1e-6 { (a / v).clamp(0.0, 1.0) } else { 0.0 }, v]
+}
+
+/// The triangle picker's picture for `hue`, `side` pixels square: saturation and brightness
+/// between the pure hue, white and black, with a soft edge; premultiplied RGBA.
+#[uniffi::export]
+pub fn triangle_picture(hue: f32, side: u32) -> Vec<u8> {
+    let side = side.min(4096) as usize;
+    let n = side as f32;
+    picture_rows(side, |y, row| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let parts = triangle_parts((x as f32 + 0.5) / n, (y as f32 + 0.5) / n);
+            // how far in from the nearest side, in pixels
+            let inside = parts.iter().fold(f32::MAX, |least, &part| least.min(part)) * TRIANGLE_HEIGHT * n;
+            let edge = (inside + 0.5).clamp(0.0, 1.0);
+            if edge <= 0.0 {
+                continue;
+            }
+            let [a, b, _] = parts.map(|part| part.max(0.0));
+            let v = (a + b).clamp(0.0, 1.0);
+            let s = if v > 1e-6 { (a / v).clamp(0.0, 1.0) } else { 0.0 };
+            let rgb = hsv_to_rgb([hue, s, v]);
+            let premultiplied = |c: f32| (byte(c) as f32 * edge).round() as u8;
+            *px = [premultiplied(rgb[0]), premultiplied(rgb[1]), premultiplied(rgb[2]), (edge * 255.0).round() as u8];
+        }
+    })
+}
+
+/// How much larger the disc picker's disc grows when pinched open: to the hue ring's outer edge,
+/// covering the ring.
+pub const DISC_ZOOM: f32 = 1.736_519_3;
+
+/// [`DISC_ZOOM`], for the apps.
+#[uniffi::export]
+pub fn disc_zoom() -> f32 {
+    DISC_ZOOM
+}
+
+/// How far past [`DISC_ZOOM`] a pinch can stretch the disc, at most, and how far below its own size.
+const DISC_STRETCH_ABOVE: f32 = DISC_ZOOM * 0.1;
+const DISC_STRETCH_BELOW: f32 = 0.1;
+/// How hard the stretch past either end resists the fingers.
+const DISC_STRETCH_GIVE: f32 = 0.55;
+
+/// The disc picker's scale as a pinch on it stands at `fingers` (the fingers' spread as a share of
+/// where they began, times the scale it had then): as the fingers between its own size and
+/// [`DISC_ZOOM`], and past either end it gives ever less, never beyond a tenth of the way.
+#[uniffi::export]
+pub fn disc_pinch_scale(fingers: f32) -> f32 {
+    let f = if fingers.is_finite() { fingers } else { 1.0 };
+    // 1 - 1 / (x + 1): from nothing toward 1 as `x` grows, slower and slower
+    let eased = |past: f32, reach: f32| (1.0 - 1.0 / (past * DISC_STRETCH_GIVE / reach + 1.0)) * reach;
+    if f > DISC_ZOOM {
+        DISC_ZOOM + eased(f - DISC_ZOOM, DISC_STRETCH_ABOVE)
+    } else if f < 1.0 {
+        1.0 - eased(1.0 - f, DISC_STRETCH_BELOW)
+    } else {
+        f
+    }
+}
+
+/// Where the disc settles when a pinch on it ends at `fingers` (as [`disc_pinch_scale`] takes
+/// them): grown to [`DISC_ZOOM`] if they opened it half way or more, else back to its own size.
+#[uniffi::export]
+pub fn disc_pinch_settle(fingers: f32) -> f32 {
+    let f = if fingers.is_finite() { fingers } else { 1.0 };
+    if (f - 1.0) / (DISC_ZOOM - 1.0) >= 0.5 { DISC_ZOOM } else { 1.0 }
+}
+
+/// How the hue ring's knob shows with the disc grown to `scale`: its opacity and its size as a
+/// share of its own, both falling from 1 at the disc's own size to 0 once the disc covers the ring.
+#[uniffi::export]
+pub fn disc_ring_knob(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 1.0 {
+        return 1.0;
+    }
+    (1.0 - (scale - 1.0) / (DISC_ZOOM - 1.0)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pinch follows the fingers between the disc's own size and grown over the ring, gives
+    /// ever less past either (never a tenth beyond), and settles at whichever end it passed half of.
+    #[test]
+    fn the_disc_pinches_between_its_size_and_over_the_ring() {
+        // between the ends, as the fingers are
+        for f in [1.0, 1.2, 1.5, DISC_ZOOM] {
+            assert!((disc_pinch_scale(f) - f).abs() < 1e-6, "{f}");
+        }
+        // past them, less and less, toward a tenth more (of the grown size) or a tenth less
+        let mut last = DISC_ZOOM;
+        for f in [1.8, 2.0, 3.0, 6.0, 50.0] {
+            let s = disc_pinch_scale(f);
+            assert!(s > last && s < DISC_ZOOM * 1.1, "{f} gave {s}");
+            assert!(s - DISC_ZOOM < (f - DISC_ZOOM) * 0.55 + 1e-6);
+            last = s;
+        }
+        let mut last = 1.0;
+        for f in [0.95, 0.8, 0.5, 0.1, 0.0] {
+            let s = disc_pinch_scale(f);
+            assert!(s < last && s > 0.9, "{f} gave {s}");
+            last = s;
+        }
+        assert_eq!(disc_pinch_scale(f32::NAN), 1.0);
+        // let go: half way open or more, grown; less, back
+        let half = 1.0 + (DISC_ZOOM - 1.0) / 2.0;
+        assert_eq!(disc_pinch_settle(half), DISC_ZOOM);
+        assert_eq!(disc_pinch_settle(half - 0.01), 1.0);
+        assert_eq!(disc_pinch_settle(2.5), DISC_ZOOM);
+        assert_eq!(disc_pinch_settle(0.7), 1.0);
+        assert_eq!(disc_pinch_settle(f32::INFINITY), 1.0);
+        // the ring's knob fades and shrinks as the disc covers the ring
+        assert_eq!(disc_ring_knob(1.0), 1.0);
+        assert_eq!(disc_ring_knob(0.92), 1.0);
+        assert!((disc_ring_knob(half) - 0.5).abs() < 1e-5);
+        assert_eq!(disc_ring_knob(DISC_ZOOM), 0.0);
+        assert_eq!(disc_ring_knob(DISC_ZOOM * 1.05), 0.0);
+        // grown, the disc reaches the ring's outer edge (radius 105 within 182 as measured)
+        assert!((105.0 * DISC_ZOOM - 182.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_triangle_takes_saturation_and_brightness_and_gives_them_back() {
+        for (s, v) in [(1.0, 1.0), (0.0, 1.0), (0.5, 0.5), (0.25, 0.8), (0.9, 0.1)] {
+            let p = triangle_point(s, v);
+            let back = triangle_sv(p[0], p[1]);
+            assert!((back[0] - s).abs() < 1e-3 && (back[1] - v).abs() < 1e-3, "({s}, {v}) came back {back:?}");
+        }
+        // the corners: the pure hue, white, black
+        let [p, w, k] = triangle_corners();
+        assert_eq!(triangle_sv(p[0], p[1]), vec![1.0, 1.0]);
+        assert_eq!(triangle_sv(w[0], w[1]), vec![0.0, 1.0]);
+        assert_eq!(triangle_sv(k[0], k[1])[1], 0.0);
+        // past an edge, at the edge
+        let past = triangle_sv(1.0, 0.5);
+        assert!((past[0] - 1.0).abs() < 1e-3 && (past[1] - 1.0).abs() < 1e-3, "{past:?}");
+        // the picture: the pure hue near its corner, nothing outside
+        let side = 64;
+        let picture = triangle_picture(0.0, side);
+        let at = |x: usize, y: usize| picture[(y * side as usize + x) * 4..][..4].to_vec();
+        let near = at((p[0] * 64.0) as usize - 3, 32);
+        assert!(near[0] > 200 && near[1] < 60 && near[3] == 255, "{near:?}");
+        assert_eq!(at(63, 2), vec![0, 0, 0, 0]);
+    }
 
     #[test]
     fn the_square_goes_onto_the_disc_and_back() {

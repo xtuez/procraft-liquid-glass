@@ -1,12 +1,15 @@
 //! The keyboard shortcuts' list (#31), the core's (keys.rs) with the desktop's own: Ctrl (⌘) held
 //! alone a moment shows it for as long as it is held, as a tablet's system shows an app's
 //! shortcuts while its command key is held; Help's Keyboard shortcuts opens it until Done, Esc or
-//! a click beside it.
+//! a click beside it. With a plugin rebinding keys, it shows them as they are now.
 
+use procraft_core::tr;
+
+use crate::scroll::ScrollArea;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Galley, Id, Order, Rect, ScrollArea, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use procraft_core::ShortcutGroup;
+use egui::{Align2, Color32, Id, Order, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use procraft_core::{Plugins, ShortcutGroup};
 
 use crate::look::{Weight, argb, pc, text};
 
@@ -36,12 +39,14 @@ pub struct Shortcuts {
     /// the hold until it is let go.
     held_since: Option<Instant>,
     spoiled: bool,
+    /// The list while it shows, as the plugins had it when it began to.
+    list: Option<Vec<ShortcutGroup>>,
 }
 
 impl Shortcuts {
     /// Shows the list if it is open, or Ctrl (⌘) has been held alone long enough while `keys` go
-    /// to the canvas (no text being typed).
-    pub fn show(&mut self, ctx: &egui::Context, keys: bool) {
+    /// to the canvas (no text being typed): its keys as `plugins` say they are.
+    pub fn show(&mut self, ctx: &egui::Context, keys: bool, plugins: &Plugins) {
         let (alone, other) = ctx.input(|i| {
             let m = i.modifiers;
             let alone = m.command && !m.shift && !m.alt && (!m.ctrl || m.mac_cmd || !cfg!(target_os = "macos"));
@@ -63,10 +68,16 @@ impl Shortcuts {
                 ctx.request_repaint_after(HOLD - for_now);
             }
         }
+        if !self.open && !held {
+            self.list = None;
+            return;
+        }
+        let mac = cfg!(target_os = "macos");
+        let list = self.list.get_or_insert_with(|| plugins.key_shortcut_list(true, mac)).clone();
         if self.open {
-            self.open = !panel(ctx, true);
-        } else if held {
-            panel(ctx, false);
+            self.open = !panel(ctx, true, list);
+        } else {
+            panel(ctx, false, list);
         }
     }
 }
@@ -74,13 +85,14 @@ impl Shortcuts {
 /// The groups laid out: each row's keys and what it does as galleys, a column `width` wide.
 struct Laid {
     heading: String,
-    rows: Vec<(std::sync::Arc<Galley>, std::sync::Arc<Galley>)>,
+    rows: Vec<(crate::look::TextLayout, crate::look::TextLayout)>,
     height: f32,
 }
 
 fn lay_out(painter: &egui::Painter, groups: Vec<ShortcutGroup>) -> Vec<Laid> {
-    let galley =
-        |s: String, width: f32, colour: u32, weight: Weight| painter.layout(s, weight.font(14.0), argb(colour), width);
+    let galley = |s: String, width: f32, colour: u32, weight: Weight| {
+        crate::look::layout(painter, s, weight.font(14.0), argb(colour), width)
+    };
     groups
         .into_iter()
         .map(|g| {
@@ -89,7 +101,7 @@ fn lay_out(painter: &egui::Painter, groups: Vec<ShortcutGroup>) -> Vec<Laid> {
                 .into_iter()
                 .map(|r| {
                     let keys = galley(r.keys, KEYS_WIDTH - 12.0, TITLE, Weight::Medium);
-                    let does = galley(r.does, COLUMN - KEYS_WIDTH, INK, Weight::Regular);
+                    let does = galley(tr(&r.does).to_owned(), COLUMN - KEYS_WIDTH, INK, Weight::Regular);
                     (keys, does)
                 })
                 .collect();
@@ -123,9 +135,9 @@ fn columns(laid: &[Laid], columns: usize) -> Vec<Vec<&Laid>> {
     out
 }
 
-/// The list's panel in the middle of the window, with Done and a dimmed window around it if
-/// `closable`; true once closed.
-fn panel(ctx: &egui::Context, closable: bool) -> bool {
+/// The list's panel (`groups`) in the middle of the window, with Done and a dimmed window around it
+/// if `closable`; true once closed.
+fn panel(ctx: &egui::Context, closable: bool, groups: Vec<ShortcutGroup>) -> bool {
     let screen = ctx.content_rect();
     let mut close = false;
     if closable {
@@ -135,9 +147,8 @@ fn panel(ctx: &egui::Context, closable: bool) -> bool {
             close |= crate::ui::escape(ui.ctx()) || beside.clicked();
         });
     }
-    let mac = cfg!(target_os = "macos");
     let layer = egui::LayerId::new(Order::Tooltip, Id::unique("shortcuts"));
-    let laid = lay_out(&ctx.layer_painter(layer), procraft_core::key_shortcut_list(true, mac));
+    let laid = lay_out(&ctx.layer_painter(layer), groups);
     let fit = ((screen.width() - 40.0 - 2.0 * PAD + COLUMN_GAP) / (COLUMN + COLUMN_GAP)).floor();
     let cols = columns(&laid, (fit as usize).clamp(1, 3));
     let body_height = cols.iter().map(|c| c.iter().map(|g| g.height).sum::<f32>()).fold(0.0, f32::max) - GROUP_GAP;
@@ -150,7 +161,7 @@ fn panel(ctx: &egui::Context, closable: bool) -> bool {
         ui.painter().rect_filled(panel, 28, argb(FILL));
         ui.painter().rect_stroke(panel, 28, Stroke::new(1.0, argb(EDGE)), StrokeKind::Inside);
         let title = pos2(panel.left() + PAD, panel.top() + PAD);
-        text(ui.painter(), title, Align2::LEFT_TOP, "Keyboard shortcuts", 24.0, Weight::Bold, argb(TITLE));
+        text(ui.painter(), title, Align2::LEFT_TOP, tr("Keyboard shortcuts"), 24.0, Weight::Bold, argb(TITLE));
         let body = Rect::from_min_max(
             pos2(panel.left() + PAD, panel.top() + PAD + TITLE_HEIGHT + 16.0),
             pos2(panel.right() - PAD, panel.bottom() - PAD - done_height),
@@ -163,11 +174,19 @@ fn panel(ctx: &egui::Context, closable: bool) -> bool {
                     let x = rect.left() + c as f32 * (COLUMN + COLUMN_GAP);
                     let mut y = rect.top();
                     for group in column {
-                        text(painter, pos2(x, y), Align2::LEFT_TOP, &group.heading, 13.0, Weight::Bold, argb(HEADING));
+                        text(
+                            painter,
+                            pos2(x, y),
+                            Align2::LEFT_TOP,
+                            tr(&group.heading),
+                            13.0,
+                            Weight::Bold,
+                            argb(HEADING),
+                        );
                         y += HEADING_HEIGHT;
                         for (keys, does) in &group.rows {
-                            painter.galley(pos2(x, y), keys.clone(), argb(TITLE));
-                            painter.galley(pos2(x + KEYS_WIDTH, y), does.clone(), argb(INK));
+                            crate::look::draw_layout(painter, pos2(x, y), keys.clone(), argb(TITLE));
+                            crate::look::draw_layout(painter, pos2(x + KEYS_WIDTH, y), does.clone(), argb(INK));
                             y += keys.size().y.max(does.size().y) + ROW_GAP;
                         }
                         y += GROUP_GAP;
@@ -180,7 +199,15 @@ fn panel(ctx: &egui::Context, closable: bool) -> bool {
                 pos2(panel.right() - PAD - 80.0, panel.bottom() - PAD + 8.0 - DONE),
                 vec2(80.0, DONE),
             );
-            text(ui.painter(), done.center(), Align2::CENTER_CENTER, "Done", 16.0, Weight::Medium, argb(pc::ACCENT));
+            text(
+                ui.painter(),
+                done.center(),
+                Align2::CENTER_CENTER,
+                tr("Done"),
+                16.0,
+                Weight::Medium,
+                argb(pc::ACCENT),
+            );
             close |= ui.interact(done, ui.scope_id().with("done"), Sense::click()).clicked();
         }
     });

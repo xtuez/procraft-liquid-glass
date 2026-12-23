@@ -1,6 +1,8 @@
+
 //! Adjustments: the current layer redrawn through a filter while its values are dragged, kept as
 //! one undo step or put back; only what is selected changes.
 
+use procraft_engine::document::LayerId;
 use procraft_engine::geom::Vec2;
 use procraft_engine::selection::feather_radius;
 use procraft_engine::tone;
@@ -73,11 +75,29 @@ pub(crate) fn perspective(centre: [f32; 2], kind: PerspectiveKind, amount: f32, 
     }
 }
 
-/// Noise from its sliders (0..1): the amount reads three times as strong; the scale makes it
-/// coarser, the octaves add finer layers (one to five), the turbulence keeps more of each.
+/// The divisor of the canvas's size `filter` is drawn at while a touch drags it: a motion blur at
+/// min(1, 1/(3 × its amount)) of the size, a perspective blur at min(1, 1/(4 × its amount)), each
+/// rounded to a whole divisor (so what it is drawn into is one of a few sizes); any other filter
+/// whole (1). Its taps are as many times fewer, so a big canvas follows the drag; drawn whole
+/// once the touch lifts.
+pub(crate) fn dragged_divisor(filter: &Filter) -> u32 {
+    let wanted = match *filter {
+        Filter::Motion { along: [x, y] } => 3.0 * x.hypot(y) / MOTION_LENGTH_PX,
+        Filter::Zoom { amount, toward: [tx, ty], .. } => {
+            let gain = if tx != 0.0 || ty != 0.0 { DIRECTIONAL_GAIN } else { 1.0 };
+            4.0 * amount / (PERSPECTIVE_REACH * gain)
+        }
+        _ => return 1,
+    };
+    if wanted.is_finite() { wanted.round().clamp(1.0, 8.0) as u32 } else { 1 }
+}
+
+/// Noise from its sliders (0..1): the amount reads three times as strong (mixed in, all of it by a
+/// third, then stronger); the scale makes it coarser, the octaves add finer layers (one to five),
+/// the turbulence swirls it (up to a third of its lumps either way).
 fn noise(amount: f32, kind: NoiseKind, scale: f32, octaves: f32, turbulence: f32, multi: bool, added: bool) -> Filter {
     Filter::Noise {
-        amount: amount * 3.0 * 0.6,
+        amount: amount * 3.0,
         frequency: 0.0000517 + 0.4564 * (scale - 1.0).powi(4),
         octaves: (octaves * 4.0) as u32 + 1,
         turbulence: turbulence * 0.32,
@@ -113,6 +133,22 @@ fn chromatic(centre: [f32; 2], kind: ChromaticKind, amount: f32, offset: [f32; 2
         falloff: if displace { 0.0 } else { b },
         transparency: if displace { b } else { 0.0 },
     }
+}
+
+/// The Gaussian blur's sigma (canvas pixels) at `amount` (0..1), on the layer. It runs on the
+/// layer made smaller by 32 × the amount (rounded up), as many taps as one more than 63 × the
+/// amount's root, a third of them its sigma there at the share of that smaller size the amount
+/// reaches: so on the canvas a third of the taps times 32 × the amount, and a step narrower where
+/// that is a whole number (the smaller layer then as small as it reaches).
+pub(crate) fn gaussian_blur_sigma(amount: f32) -> f32 {
+    if amount.is_nan() || amount <= 0.0 {
+        return 0.0;
+    }
+    let a = amount.min(1.0);
+    let taps = (a.sqrt() * 63.0).floor() + 1.0;
+    let steps = a * 32.0;
+    let whole = steps >= 1.0 && steps.fract() == 0.0;
+    taps / 3.0 * if whole { steps - 1.0 } else { steps }
 }
 
 /// A halftone's cells (canvas pixels) for the amount.
@@ -174,6 +210,8 @@ const CLONE_BRUSH: (usize, usize) = (3, 0);
 /// pixels).
 pub(crate) const MOTION_DRAG_PT: f32 = 500.0;
 const MOTION_LENGTH_PX: f32 = 256.0;
+/// Nothing sharpened: the layer as it was, shown while Preview is held.
+const AS_IT_WAS: Filter = Filter::Sharpen { amount: 0.0 };
 
 impl State {
     /// A stroke that paints the adjustment on, with the paint brush (white into the mask). Cloning,
@@ -188,10 +226,15 @@ impl State {
         };
         self.strokes = self.strokes.wrapping_add(1);
         let seed = self.strokes.wrapping_mul(0x9e37_79b9);
-        let mut builder = StrokeBuilder::with_seed(brush.clone(), brush.diameter(sliders.size), pointer.into(), seed)
+        let builder = StrokeBuilder::with_seed(brush.clone(), brush.diameter(sliders.size), pointer.into(), seed)
             .with_input(self.input.clone())
             .on_view_turned(self.view.map_or(0.0, |v| v.rotation()))
+            .on_canvas_made_turned(self.doc.made_turns)
             .seen_at(self.view.map_or(1.0, |v| v.zoom()) / self.display_scale);
+        let mut builder = self.pressing.applied(builder, self.canvas_per_point());
+        if let Some(zoom) = self.whole_pixels(samples) {
+            builder = builder.read_in_whole_pixels(zoom);
+        }
         let canvas_samples = self.to_canvas(samples);
         if let (Some(source), None, Some(first)) = (self.clone_source, self.clone_offset, canvas_samples.first()) {
             let offset = source - first.pos;
@@ -207,61 +250,136 @@ impl State {
         }
         canvas.begin_pencil_stroke(current, style);
         canvas.add_stamps(&stamps);
-        self.stroke = Some(builder);
+        self.stroke = Some(Box::new(builder));
         self.redraw_painted_on();
     }
 
-    /// Keeps the stroke just painted on as its own undo step, and goes on with the adjustment.
+    /// The filter the adjustment shows: its own, or the layer as it was while Preview is held.
+    fn shown_filter(&self) -> Option<Filter> {
+        if self.adjust.previewing() { Some(AS_IT_WAS) } else { self.last_filter }
+    }
+
+    /// Cloning, keeps the stroke just painted as its own undo step, and goes on cloning (each
+    /// stroke copies from where its source was). An adjustment painted on keeps its strokes in its
+    /// mask, each a step of the mask's, its values reaching all of them, until it ends.
     pub(crate) fn bake_painted_on(&mut self) {
-        if !(self.adjusting && self.pencil) {
+        if !(self.adjusting && self.pencil && self.cloning) {
             return;
         }
-        let current = self.doc.current();
+        // a locked source goes back to where it was locked
+        if let Some(lock) = self.adjust.puck_lock() {
+            self.adjust.lock_back(lock);
+        }
+        let (current, shown) = (self.doc.current(), self.shown_filter());
         if let Some(canvas) = self.canvas.as_mut() {
+            canvas.name_next_step(crate::FILTER_STROKE);
             canvas.end_transform(true);
             canvas.begin_transform(current);
             canvas.begin_pencil();
-            if let Some(filter) = self.last_filter {
+            if let Some(filter) = shown {
                 canvas.set_filter(filter);
             }
         }
     }
 
-    /// Drops what was painted on since the last stroke kept, runs `between` (an undo or redo),
-    /// and goes on with the adjustment.
-    pub(crate) fn restart_painted_on(&mut self, between: Option<fn(&mut Canvas)>) {
+    /// Drops what was painted on since the last stroke kept (cloning) or since the adjustment was
+    /// painted on (nothing, when it is painted nowhere), runs `between` (an undo or redo), and goes
+    /// on with the adjustment.
+    pub(crate) fn restart_painted_on(&mut self, between: fn(&mut Canvas)) {
         if !(self.adjusting && self.pencil) {
             return;
         }
-        let current = self.doc.current();
+        let (current, shown) = (self.doc.current(), self.shown_filter());
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.end_transform(false);
-            if let Some(f) = between {
-                f(canvas);
-            }
+            between(canvas);
             canvas.begin_transform(current);
             canvas.begin_pencil();
-            if let Some(filter) = self.last_filter {
+            if let Some(filter) = shown {
                 canvas.set_filter(filter);
             }
         }
     }
 
-    /// Draws the adjustment again after more of it was painted on.
+    /// Draws the adjustment again after more of it was painted on (or less): the layer as it was
+    /// while Preview is held.
     pub(crate) fn redraw_painted_on(&mut self) {
         if self.pencil
-            && let (Some(filter), Some(canvas)) = (self.last_filter, self.canvas.as_mut())
+            && let (Some(filter), Some(canvas)) = (self.shown_filter(), self.canvas.as_mut())
         {
             canvas.set_filter(filter);
         }
     }
 
+    /// Whether undo (`undo`), or redo, has a step on the canvas: painting an adjustment on (not
+    /// cloning), a stroke of its mask's, or the canvas's own while it is painted nowhere (see
+    /// [`CanvasSession::step_painted_on`]).
+    pub(crate) fn canvas_can_step(&self, undo: bool) -> bool {
+        let Some(canvas) = self.canvas.as_deref() else { return false };
+        let own = if undo { canvas.can_undo() } else { canvas.can_redo() };
+        if !(self.adjusting && self.pencil) || self.cloning {
+            return own;
+        }
+        let (back, ahead) = canvas.pencil_steps();
+        let left = if undo { back } else { ahead };
+        left > 0 || (own && canvas.pencil_bare())
+    }
+
     /// Ends an open adjustment: `commit` keeps it as one undo step, otherwise the layer goes back.
     pub(crate) fn end_adjustment(&mut self, commit: bool) {
+        if let Some(mut edit) = self.live_adj.take() {
+            if edit.preview_hidden {
+                if let Some(layer) = self.doc.layer_mut(edit.layer) {
+                    layer.adjustment_data = edit.preview_backup.take();
+                }
+            }
+            self.adjusting = false;
+            self.pencil = false;
+            self.adjust_dragged = false;
+            self.filter_smaller = false;
+            if commit {
+                if self.doc != edit.before_doc {
+                    if let Some(canvas) = self.canvas.as_mut() {
+                        canvas.name_next_step(crate::message!("adjustment layer"));
+                        canvas.record_document(edit.before_doc);
+                        canvas.settings_dragged(None);
+                    }
+                    self.revision += 1;
+                }
+            } else {
+                if let Some(layer) = self.doc.layer_mut(edit.layer) {
+                    layer.adjustment_data = edit.before_data;
+                    layer.name = edit.before_name;
+                }
+                if let Some(canvas) = self.canvas.as_mut() {
+                    canvas.settings_dragged(None);
+                }
+            }
+            return;
+        }
+        // what is kept is drawn whole (put back, it needn't be)
+        if commit {
+            self.adjust_drag_ended();
+        } else {
+            self.adjust_dragged = false;
+            self.filter_smaller = false;
+        }
         let within = if commit && self.adjusting { self.changed_since_begin() } else { None };
         if self.heed_filter_run() {
             return;
         }
+        // Liquify: its last step closed, and set aside to come back as it ends (kept, or undone
+        // past its first step), with how many canvas steps there were before
+        let liquifying = self.liquify_open();
+        let set_aside = liquifying && (commit || self.liquify_set_aside);
+        let made = if liquifying {
+            self.liquify.halt();
+            self.close_liquify_step();
+            self.flush();
+            self.canvas.as_deref().map_or(0, Canvas::steps_made)
+        } else {
+            0
+        };
         self.pencil = false;
         self.cloning = false;
         self.clone_source = None;
@@ -271,6 +389,7 @@ impl State {
         {
             // perspective blur's step goes unnamed
             let name = match self.last_filter {
+                _ if liquifying => Some(crate::liquify_steps::LIQUIFY_STEP),
                 Some(Filter::Hsb { .. }) => Some("adjust HSB"),
                 Some(Filter::Curves) => Some("adjust Curves"),
                 Some(Filter::ColorBalance { .. }) => Some("change Color Balance"),
@@ -286,6 +405,9 @@ impl State {
             if let (true, Some(name)) = (commit, filter.as_deref().or(name)) {
                 canvas.name_next_step(name);
             }
+            if set_aside {
+                canvas.keep_liquify();
+            }
             // only where it changed is kept
             match within {
                 Some(within) => canvas.end_transform_within(commit, within),
@@ -295,14 +417,75 @@ impl State {
                 canvas.collapse_steps();
             }
         }
+        if liquifying {
+            self.liquify_ended(commit, set_aside, made);
+        }
     }
 
     fn adjust(&mut self, filter: Filter) {
+        if let Some(edit) = self.live_adj.as_mut() {
+            self.last_filter = Some(filter);
+            if let Some(lf) = filter_to_live(filter) {
+                let kind_enum = self.adjust.open_kind();
+                let kind = kind_enum.map_or_else(|| "Custom".to_owned(), |k| format!("{k:?}"));
+                let label = kind_enum.map_or_else(|| "Adjustment".to_owned(), crate::adjust_menu::adjustment_label);
+                let ui_state = self.adjust.to_live_ui_json();
+                let payload = procraft_engine::document::LiveAdjustment {
+                    kind,
+                    label: label.clone(),
+                    filter: lf,
+                    table: edit.table.clone(),
+                    ui_state,
+                };
+                if let Ok(json) = serde_json::to_string(&payload) {
+                    let layer_id = edit.layer;
+                    if let Some(layer) = self.doc.layer_mut(layer_id) {
+                        layer.adjustment_data = Some(json);
+                        if layer.name.starts_with("Adjustment ") {
+                            layer.name = label;
+                        }
+                    }
+                    if let Some(canvas) = self.canvas.as_mut() {
+                        canvas.settings_dragged(Some(layer_id));
+                    }
+                }
+            }
+            return;
+        }
         if self.adjusting
             && let Some(canvas) = self.canvas.as_mut()
         {
             self.last_filter = Some(filter);
+            // a motion or perspective blur a touch drags is drawn smaller, and whole once it lifts
+            let divisor = if self.adjust_dragged { dragged_divisor(&filter) } else { 1 };
+            self.filter_smaller = divisor > 1;
+            canvas.set_filter_at(filter, divisor);
+        }
+    }
+
+    /// A touch dragging the adjustment lifted (or became another gesture, or the adjustment is
+    /// kept): what was drawn smaller as it followed the drag is drawn whole.
+    pub(crate) fn adjust_drag_ended(&mut self) {
+        self.adjust_dragged = false;
+        if std::mem::take(&mut self.filter_smaller)
+            && self.adjusting
+            && let Some(filter) = self.shown_filter()
+            && let Some(canvas) = self.canvas.as_mut()
+        {
             canvas.set_filter(filter);
+        }
+    }
+}
+
+impl CanvasSession {
+    /// A touch dragging the adjustment ended: see [`State::adjust_drag_ended`].
+    pub(crate) fn adjust_drag_ended(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let smaller = st.filter_smaller;
+        st.adjust_drag_ended();
+        if smaller {
+            self.shared.frame(st);
         }
     }
 }
@@ -313,9 +496,11 @@ impl Shared {
         if steps.is_empty() {
             return;
         }
+        // with Drawing Assist on the layer, the symmetry's copies too, as a stroke's
+        let guide = st.doc.stroke_guide();
         if let Some(canvas) = st.canvas.as_mut() {
             for step in &steps {
-                canvas.liquify_stamps(step);
+                canvas.liquify_stamps(&crate::guide::mirrored_liquify(&guide, step));
             }
             if let Some(f) = st.last_filter {
                 canvas.set_filter(f);
@@ -335,14 +520,41 @@ impl CanvasSession {
         st.finish_stroke();
         st.settle();
         let current = st.doc.current();
-        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| !l.visible || l.text.is_some()) {
+        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| !l.visible || l.drawn_from_data()) {
             return false;
         }
+        if st.doc.layer(current).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Adjustment) {
+            let before_doc = st.doc.clone();
+            let (before_data, before_name, table) = st
+                .doc
+                .layer(current)
+                .map(|l| (l.adjustment_data.clone(), l.name.clone(), l.live_adjustment().and_then(|a| a.table)))
+                .unwrap_or((None, String::new(), None));
+            st.live_adj = Some(LiveAdjEdit {
+                layer: current,
+                before_doc,
+                before_data,
+                before_name,
+                table,
+                preview_hidden: false,
+                preview_backup: None,
+            });
+            st.adjusting = true;
+            st.last_filter = None;
+            st.adjust_dragged = false;
+            st.filter_smaller = false;
+            self.shared.frame(st);
+            return true;
+        }
+        let alpha_locked = st.doc.layer(current).is_some_and(|l| l.alpha_lock);
         let Some(canvas) = st.canvas.as_mut() else { return false };
         canvas.mark_steps();
+        canvas.set_filter_keeps_alpha(alpha_locked);
         canvas.begin_transform(current);
         st.adjusting = true;
         st.last_filter = None;
+        st.adjust_dragged = false;
+        st.filter_smaller = false;
         self.shared.frame(st);
         true
     }
@@ -534,7 +746,9 @@ impl CanvasSession {
         let st = &mut *guard;
         let centre = [st.doc.width() as f32 / 2.0, st.doc.height() as f32 / 2.0];
         let filter = match kind {
-            SwipeAdjustment::GaussianBlur => Filter::Blur { sigma: feather_radius(a) },
+            // painted on, each pixel picks a blur of its own by how much is painted there
+            SwipeAdjustment::GaussianBlur if st.pencil => Filter::PyramidBlur { amount: a },
+            SwipeAdjustment::GaussianBlur => Filter::Blur { sigma: gaussian_blur_sigma(a) },
             SwipeAdjustment::Sharpen => Filter::Sharpen { amount: a },
             // the amount reads three times as strong
             SwipeAdjustment::Noise => noise(a, NoiseKind::Clouds, 0.0, 0.0, NOISE_TURBULENCE, false, true),
@@ -591,6 +805,9 @@ impl CanvasSession {
         let entries: Vec<u8> = r.iter().zip(&g).zip(&b).zip(&a).flat_map(|(((&r, &g), &b), &a)| [r, g, b, a]).collect();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if let Some(edit) = st.live_adj.as_mut() {
+            edit.table = Some(entries.clone());
+        }
         if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
             canvas.set_table(gpu, &entries);
         }
@@ -703,6 +920,9 @@ impl CanvasSession {
         let a = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 1.0 };
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if let Some(edit) = st.live_adj.as_mut() {
+            edit.table = Some(entries.clone());
+        }
         if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
             canvas.set_table(gpu, &entries);
         }
@@ -710,22 +930,36 @@ impl CanvasSession {
         self.shared.frame(st);
     }
 
-    /// Starts liquifying the current layer; false when it cannot be.
+    /// Starts liquifying what is chosen: the current layer, or with several chosen or a group
+    /// current, every layer chosen or in a chosen group, pushed the same way; false when there is
+    /// none that can change. An adjustment already open is kept first.
     pub fn liquify_begin(&self) -> bool {
-        if !self.adjust_begin() {
-            return false;
-        }
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        st.liquify = LiquifyRun::default();
-        if let Some(canvas) = st.canvas.as_mut() {
-            // the layer's mask is pushed along with it
-            if let Some(mask) = st.doc.mask_of(st.doc.current()) {
-                canvas.transform_also(mask);
-            }
-            canvas.begin_liquify();
+        st.finish_stroke();
+        st.settle();
+        let layers = st.edited_layers();
+        let Some((&first, _)) = layers.split_first() else { return false };
+        let alpha_locked = layers.len() == 1 && st.doc.layer(first).is_some_and(|l| l.alpha_lock);
+        // each layer's mask is pushed along with it
+        let along: Vec<LayerId> =
+            layers.iter().skip(1).copied().chain(layers.iter().filter_map(|&id| st.doc.mask_of(id))).collect();
+        let along_kept = along.clone();
+        let Some(canvas) = st.canvas.as_mut() else { return false };
+        canvas.mark_steps();
+        canvas.set_filter_keeps_alpha(alpha_locked);
+        canvas.begin_transform(first);
+        for id in along {
+            canvas.transform_also(id);
         }
+        canvas.begin_liquify();
+        st.adjusting = true;
+        st.last_filter = None;
+        st.liquify = LiquifyRun::default();
+        st.liquify_steps = crate::liquify_steps::Steps::new(layers.iter().copied().take(1).chain(along_kept).collect());
+        st.liquify_kept = None;
         st.adjust(Filter::Liquify { amount: 1.0 });
+        self.shared.frame(st);
         true
     }
 
@@ -737,6 +971,7 @@ impl CanvasSession {
         let st = &mut *guard;
         let Some(view) = st.view else { return };
         if start {
+            st.liquify_stroke_begins(brush.kind);
             st.liquify.begin();
             if let (Some(Filter::Liquify { amount }), Some(canvas)) = (st.last_filter, st.canvas.as_mut())
                 && amount < 1.0
@@ -774,6 +1009,22 @@ impl CanvasSession {
         true
     }
 
+    /// The pen's barrel rolled `turn` radians with the liquify brush at window point (`x`, `y`): a
+    /// twirl turns as far with it, right or left as the barrel went. False if `brush` isn't a twirl.
+    pub fn liquify_rolled(&self, x: f32, y: f32, turn: f32, mut brush: LiquifyBrush) -> bool {
+        if !matches!(brush.kind, LiquifyKind::TwirlRight | LiquifyKind::TwirlLeft) {
+            return false;
+        }
+        brush.kind = if turn > 0.0 { LiquifyKind::TwirlRight } else { LiquifyKind::TwirlLeft };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(view) = st.view else { return true };
+        let Some(at) = view.screen_to_canvas(Vec2::new(x, y)).filter(|p| p.is_finite()) else { return true };
+        let steps = st.liquify.rolled(at, turn.abs(), brush);
+        self.shared.lay_liquify(st, steps);
+        true
+    }
+
     /// The liquify brush lifts: it carries on as it was going, for as long as `momentum` (0..1)
     /// lets it. True if something goes on, which needs [`CanvasSession::liquify_tick`].
     pub fn liquify_lift(&self, momentum: f32, brush: LiquifyBrush) -> bool {
@@ -792,24 +1043,28 @@ impl CanvasSession {
         st.liquify.going()
     }
 
-    /// How much of the liquify shows (0..1): the adjust slider.
+    /// How much of the liquify shows (0..1): the adjust slider. A drag of it is one undo step,
+    /// ended by [`CanvasSession::adjustment_liquify_amount_end`] (or by whatever is done next).
     pub fn liquify_amount(&self, amount: f32) {
         let a = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 1.0 };
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        st.liquify_adjusts();
         st.adjust(Filter::Liquify { amount: a });
         self.shared.frame(st);
     }
 
-    /// Everything liquified goes back to where it was.
+    /// Everything liquified goes back to where it was: an undo step of its own.
     pub fn liquify_reset(&self) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        st.liquify_resets();
         st.liquify = LiquifyRun::default();
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.liquify_clear();
         }
         st.adjust(Filter::Liquify { amount: 1.0 });
+        st.close_liquify_step();
         self.shared.frame(st);
     }
 
@@ -817,6 +1072,19 @@ impl CanvasSession {
     pub fn adjust_end(&self, commit: bool) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        // a filter layer's settings: kept as a step, or put back
+        if let Some(edit) = st.filters.layer.as_ref() {
+            let (layer, added) = (edit.layer, edit.added);
+            st.end_layer_edit(commit);
+            self.shared.frame(st);
+            drop(guard);
+            // Cancel in the settings a filter layer opened with as it was added: it goes again,
+            // its adding undone and nothing left to redo, as if it was never added
+            if added && !commit {
+                self.take_back_added(layer);
+            }
+            return;
+        }
         if st.adjusting {
             st.end_adjustment(commit);
             st.flush();
@@ -878,6 +1146,29 @@ impl CanvasSession {
     pub fn adjust_preview(&self, original: bool) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if let Some(edit) = st.live_adj.as_mut() {
+            if original && !edit.preview_hidden {
+                edit.preview_backup = st.doc.layer(edit.layer).and_then(|l| l.adjustment_data.clone());
+                if let Some(layer) = st.doc.layer_mut(edit.layer) {
+                    layer.adjustment_data = edit.before_data.clone();
+                }
+                edit.preview_hidden = true;
+                if let Some(canvas) = st.canvas.as_mut() {
+                    canvas.settings_dragged(Some(edit.layer));
+                }
+                self.shared.frame(st);
+            } else if !original && edit.preview_hidden {
+                if let Some(layer) = st.doc.layer_mut(edit.layer) {
+                    layer.adjustment_data = edit.preview_backup.take();
+                }
+                edit.preview_hidden = false;
+                if let Some(canvas) = st.canvas.as_mut() {
+                    canvas.settings_dragged(Some(edit.layer));
+                }
+                self.shared.frame(st);
+            }
+            return;
+        }
         if !st.adjusting {
             return;
         }
@@ -886,8 +1177,7 @@ impl CanvasSession {
             self.shared.frame(st);
             return;
         }
-        // nothing sharpened is the layer as it was
-        let filter = if original { Some(Filter::Sharpen { amount: 0.0 }) } else { st.last_filter };
+        let filter = if original { Some(AS_IT_WAS) } else { st.last_filter };
         if let (Some(f), Some(canvas)) = (filter, st.canvas.as_mut()) {
             canvas.set_filter(f);
             self.shared.frame(st);
@@ -900,6 +1190,38 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// Painting an adjustment on (not cloning, whose strokes are the canvas's steps): undo takes
+    /// its last stroke back off its mask, redo paints the last taken back again, and it stays open;
+    /// returns that step's name. None when it isn't painted on, or with no stroke to step and the
+    /// adjustment painted nowhere: then the canvas's own step is taken, and painting on goes on
+    /// after it (see `CanvasSession::edit`). Strokes still painted on whose steps the history let
+    /// go stay as they are.
+    pub(crate) fn step_painted_on(&self, undo: bool) -> Option<Option<String>> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if !(st.adjusting && st.pencil) || st.cloning {
+            return None;
+        }
+        st.finish_stroke();
+        let canvas = st.canvas.as_mut()?;
+        let (back, ahead) = canvas.pencil_steps();
+        let left = if undo { back } else { ahead };
+        if left == 0 {
+            return if canvas.pencil_bare() { None } else { Some(None) };
+        }
+        if undo {
+            canvas.pencil_undo();
+        } else {
+            canvas.pencil_redo();
+        }
+        st.redraw_painted_on();
+        st.flush();
+        st.revision += 1;
+        let name = st.canvas.as_deref().and_then(|c| c.pencil_step_name(!undo));
+        self.shared.frame(st);
+        Some(name)
+    }
+
     /// Perspective blur of `kind`, `amount` (0..1) of it, from `origin` (canvas pixels; none for
     /// the canvas's middle); directional, towards `arrow` (a canvas angle, radians).
     pub(crate) fn adjust_perspective(&self, kind: PerspectiveKind, amount: f32, origin: Option<[f32; 2]>, arrow: f32) {
@@ -930,4 +1252,126 @@ impl CanvasSession {
         });
         self.shared.frame(st);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Gaussian blur on the layer worked out as it runs, step by step: the layer made smaller
+    /// by 32 × the amount rounded up (once that is past one), the taps one more than 63 × the
+    /// amount's root, and their Gaussian a third of the taps times the share of the smaller layer
+    /// the amount reaches (the part of a step it is into, the rest of that step at one less than
+    /// the whole); in the smaller layer's texels, so as many canvas pixels each as it is smaller.
+    fn as_run(a: f32) -> f32 {
+        let taps = (a.sqrt() * 63.0).floor() + 1.0;
+        let steps = a * 32.0;
+        let smaller = steps.ceil();
+        let into = steps - steps.trunc();
+        let share = if smaller > 1.0 { into + (1.0 - into) * (1.0 - 1.0 / smaller) } else { into };
+        let texel = if smaller > 1.0 { smaller } else { 1.0 };
+        taps / 3.0 * share * texel
+    }
+
+    /// The Gaussian blur's sigma at each amount is the one its run on the layer makes, which is
+    /// much narrower than the feather's at the first few percent and a little wider between whole
+    /// steps; the amounts are those the swipe reaches, and its sigma is in canvas pixels, the same
+    /// for any canvas, zoom or screen.
+    #[test]
+    fn the_gaussian_blur_is_as_wide_as_its_run_on_the_layer_makes_it() {
+        let amounts = [
+            0.0, 0.002, 0.005, 0.01, 0.02, 0.03, 0.031_25, 0.032, 0.04, 0.05, 0.062_5, 0.07, 0.08, 0.1, 0.15, 0.2,
+            0.25, 0.3, 0.4, 0.5, 0.55, 0.6, 0.75, 0.9, 0.99, 1.0,
+        ];
+        println!("amount  feather(before)  now  as run  before/now");
+        for a in amounts {
+            let (before, now, run) = (feather_radius(a), gaussian_blur_sigma(a), as_run(a));
+            println!("{a:6.4} {before:9.3} {now:9.3} {run:9.3} {:6.2}", before / now.max(1e-6));
+            assert!((now - run).abs() <= 1e-4 * run.max(1.0), "{a}: {now} against {run}");
+        }
+        // known points: the most, a tenth, a hundredth, and a whole step (its smaller layer exact)
+        for (a, sigma) in
+            [(1.0, 64.0 / 3.0 * 31.0), (0.1, 20.0 / 3.0 * 3.2), (0.01, 7.0 / 3.0 * 0.32), (0.5, 15.0 * 15.0)]
+        {
+            assert!((gaussian_blur_sigma(a) - sigma).abs() < 1e-3, "{a}: {}", gaussian_blur_sigma(a));
+        }
+        // the first few percent blur much less than the feather did: a third at 1%
+        assert!(gaussian_blur_sigma(0.01) * 3.0 < feather_radius(0.01) * 1.01);
+        // nothing for nothing, and nothing for what isn't a number
+        assert_eq!(gaussian_blur_sigma(0.0), 0.0);
+        assert_eq!(gaussian_blur_sigma(f32::NAN), 0.0);
+        assert_eq!(gaussian_blur_sigma(-1.0), 0.0);
+        assert_eq!(gaussian_blur_sigma(2.0), gaussian_blur_sigma(1.0));
+    }
+}
+
+
+pub(crate) struct LiveAdjEdit {
+    pub layer: procraft_engine::document::LayerId,
+    pub before_doc: procraft_engine::document::Document,
+    pub before_data: Option<String>,
+    pub before_name: String,
+    pub table: Option<Vec<u8>>,
+    pub preview_hidden: bool,
+    pub preview_backup: Option<String>,
+}
+
+fn filter_to_live(f: Filter) -> Option<procraft_engine::document::LiveFilter> {
+    use procraft_engine::document::LiveFilter;
+    Some(match f {
+        Filter::Hsb { hue, saturation, brightness } => LiveFilter::Hsb { hue, saturation, brightness },
+        Filter::BrightnessContrast { brightness, contrast } => LiveFilter::BrightnessContrast { brightness, contrast },
+        Filter::BlackAndWhite { reds, yellows, greens, cyans, blues, magentas } => {
+            LiveFilter::BlackAndWhite { reds, yellows, greens, cyans, blues, magentas }
+        }
+        Filter::ColorOffset { offset } => LiveFilter::ColorOffset { offset },
+        Filter::Exposure { exposure, offset, gamma } => LiveFilter::Exposure { exposure, offset, gamma },
+        Filter::Tritone { shadows, midtones, highlights } => LiveFilter::Tritone { shadows, midtones, highlights },
+        Filter::Vibrance { amount } => LiveFilter::Vibrance { amount },
+        Filter::ColorBalance { shadows, midtones, highlights } => LiveFilter::ColorBalance { shadows, midtones, highlights },
+        Filter::Curves => LiveFilter::Curves,
+        Filter::GradientMap { amount } => LiveFilter::GradientMap { amount },
+        Filter::Blur { sigma } => LiveFilter::Blur { sigma },
+        Filter::Sharpen { amount } => LiveFilter::Sharpen { amount },
+        Filter::UnsharpMask { radius, amount, threshold } => LiveFilter::UnsharpMask { radius, amount, threshold },
+        Filter::Noise { amount, frequency, octaves, turbulence, kind, multi, added } => {
+            LiveFilter::Noise { amount, frequency, octaves, turbulence, kind, multi, added }
+        }
+        Filter::Motion { along } => LiveFilter::Motion { along },
+        Filter::Zoom { centre, amount, toward } => LiveFilter::Zoom { centre, amount, toward },
+        Filter::Chromatic { centre, amount, displace, offset, blur, falloff, transparency } => {
+            LiveFilter::Chromatic { centre, amount, displace, offset, blur, falloff, transparency }
+        }
+        Filter::Halftone { pitch, kind } => LiveFilter::Halftone { pitch, kind },
+        Filter::Bloom { sigma, amount, threshold, transition, burn } => {
+            LiveFilter::Bloom { sigma, amount, threshold, transition, burn }
+        }
+        Filter::Glitch { kind, amount, values, zoom, seed } => LiveFilter::Glitch { kind, amount, values, zoom, seed },
+        Filter::FastLensBlur { radius, blades, roundness, rotation, threshold, gain, ring } => {
+            LiveFilter::FastLensBlur { radius, blades, roundness, rotation, threshold, gain, ring }
+        }
+        Filter::CameraLensBlur { radius, blades, roundness, gain } => {
+            LiveFilter::CameraLensBlur { radius, blades, roundness, gain }
+        }
+        Filter::DropShadow { angle, distance, softness, opacity, color, shadow_only } => {
+            LiveFilter::DropShadow { angle, distance, softness, opacity, color, shadow_only }
+        }
+        Filter::LongShadow { angle, distance, opacity, color, shadow_only } => {
+            LiveFilter::LongShadow { angle, distance, opacity, color, shadow_only }
+        }
+        Filter::Repeater { copies, pos_x, pos_y, rot_x, rot_y, rot_z } => {
+            LiveFilter::Repeater { copies, pos_x, pos_y, rot_x, rot_y, rot_z }
+        }
+        Filter::Threshold { threshold, blend_with_original, color1, color2 } => {
+            LiveFilter::Threshold { threshold, blend_with_original, color1, color2 }
+        }
+        Filter::DeepGlow {
+            radius, exposure, threshold, soft_knee, falloff, aspect_ratio, chromatic_aberration,
+            core_tint, core_mix, outer_tint, outer_mix, highlight_desaturation, aces_tonemap, blend_mode,
+        } => LiveFilter::DeepGlow {
+            radius, exposure, threshold, soft_knee, falloff, aspect_ratio, chromatic_aberration,
+            core_tint, core_mix, outer_tint, outer_mix, highlight_desaturation, aces_tonemap, blend_mode,
+        },
+        Filter::Liquify { .. } | Filter::Clone { .. } | Filter::PyramidBlur { .. } => return None,
+    })
 }

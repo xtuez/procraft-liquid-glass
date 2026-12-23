@@ -20,7 +20,6 @@ use procraft_engine::stroke::StrokeBuilder;
 use procraft_engine::studio::MAX_GRAIN_SCALE;
 use procraft_engine::usd::{read_usd, read_usdc, read_usdz};
 use procraft_engine::view::View;
-use procraft_gpu::wgpu::util::DeviceExt as _;
 use procraft_gpu::{
     Canvas, Gpu, Light, Lighting, MOST_LIGHTS, MeshView, Orbit, SharedStroke, ShownSelection, StrokeStyle, StrokeTool,
     wgpu,
@@ -116,7 +115,7 @@ impl CanvasSession {
             c.record_outside_change(name);
         }
         st.flush();
-        let step = st.canvas.as_ref().and_then(Canvas::undo_step);
+        let step = st.canvas.as_deref().and_then(Canvas::undo_step);
         if let (Some(step), Some(scene)) = (step, st.scene.as_mut()) {
             if scene.look_steps.len() >= MOST_JOINT_STEPS {
                 scene.look_steps.remove(0);
@@ -132,7 +131,7 @@ impl CanvasSession {
 /// has been drawn, and until then the pixels it was opened with.
 pub(crate) struct TextureSet {
     doc: Document,
-    canvas: Option<Canvas>,
+    canvas: Option<Box<Canvas>>,
     pending: Pixels,
     /// A layer to fill with one colour (premultiplied RGBA8) when its canvas is made, unless
     /// pixels wait for it: a new set's Base Layer, with what the model's material gives.
@@ -397,10 +396,12 @@ pub fn unpack_model_artwork(path: String, dir: String) -> bool {
         let bytes = zip.read(name).ok_or(())?;
         let to = root.join(name);
         to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
-        fs::write(to, bytes).map_err(|_| ())
+        crate::storage::write(to, bytes).map_err(|_| ())
     });
     if wrote.is_err() {
         let _ = fs::remove_dir_all(root);
+    } else {
+        crate::gallery::artwork_made(root);
     }
     wrote.is_ok()
 }
@@ -453,7 +454,7 @@ pub(crate) struct Scene {
     /// Each texture set's side (pixels).
     texture_size: u32,
     /// The stroke as drawn on the screen: a canvas the window's size, and what it covers.
-    screen: Option<(Document, Canvas)>,
+    screen: Option<(Document, Box<Canvas>)>,
     bounds: IRect,
     /// Each set's picture as last shown on the model: its canvas's composite count, and whether
     /// it was the session's canvas then (its levels are made again when either changes).
@@ -704,7 +705,7 @@ const MODEL_PREVIEW_FRAMES: u32 = 72;
 const MODEL_PREVIEW_FPS: u32 = 18;
 
 /// What undo and redo call a channel's content replaced.
-const MAP_REPLACED: &str = "replace material map content";
+const MAP_REPLACED: &str = crate::message!("replace material map content");
 
 /// `image` (premultiplied RGBA8) stretched over a `side` square, read between its pixels. None if
 /// it holds nothing.
@@ -738,7 +739,7 @@ const REACH_GROWN: usize = 2;
 
 /// What undo and redo call a mesh or texture set hidden, shown, locked or unlocked, or meshes
 /// picked.
-const MESHES_SELECTED: &str = "select meshes";
+const MESHES_SELECTED: &str = crate::message!("select meshes");
 
 /// Which part a texel of a `side` square texture holds texture coordinates `uv`: the coordinates
 /// wrapped into the texture, rows running down from v = 1.
@@ -749,12 +750,12 @@ fn texel_of(uv: [f32; 2], side: u32) -> (u32, u32) {
 }
 
 /// What undo and redo call a tile chosen, and the layer's row chosen again.
-const TILE_CHOSEN: &str = "select material layer";
-const ROW_CHOSEN: &str = "deselect material layer";
+const TILE_CHOSEN: &str = crate::message!("select material layer");
+const ROW_CHOSEN: &str = crate::message!("deselect material layer");
 
 /// The step undone (true) or redone by work on `canvas`, from its next undo and redo steps
 /// `before` it.
-fn stepped(before: (Option<u64>, Option<u64>), canvas: &Canvas) -> Option<(u64, bool)> {
+pub(crate) fn stepped(before: (Option<u64>, Option<u64>), canvas: &Canvas) -> Option<(u64, bool)> {
     match (before, (canvas.undo_step(), canvas.redo_step())) {
         ((Some(s), _), (u, Some(r))) if r == s && u != Some(s) => Some((s, true)),
         ((_, Some(s)), (Some(u), r)) if u == s && r != Some(s) => Some((s, false)),
@@ -906,7 +907,7 @@ impl Scene {
         let (doc, screen) = self.screen.as_mut()?;
         let view = self.view.as_mut()?;
         screen.render(gpu, doc, None);
-        let seen = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let seen = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("layer as seen"),
             size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -999,7 +1000,8 @@ impl CanvasSession {
         texture_size: u32,
     ) -> Result<Arc<CanvasSession>, MobileError> {
         let (file, file_name, files) = if extension_of(&file_name) == "zip" {
-            let zipped = unzip_model(&file).ok_or_else(|| file_error("opening the model", "no model in the zip"))?;
+            let zipped = unzip_model(&file)
+                .ok_or_else(|| file_error(crate::message!("opening the model"), crate::tr("no model in the zip")))?;
             let mut all = zipped.files;
             all.extend(files);
             (zipped.model, zipped.name, all)
@@ -1009,7 +1011,7 @@ impl CanvasSession {
         let extension = extension_of(&file_name);
         let (mtl, picked) = companions(&file, &extension, files);
         let mesh = read_model(&file, &extension, mtl.as_deref())
-            .map_err(|e| file_error("opening the model", mesh_error_text(&e)))?;
+            .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
         let side = if texture_size == 0 { DEFAULT_TEXTURE_SIZE } else { texture_size.clamp(64, MOST_TEXTURE_SIZE) };
         let warnings = warnings_of(&mesh);
         let mut scene = Scene::new(mesh, ModelSource { bytes: file, extension, mtl }, side, 0, Vec::new());
@@ -1027,13 +1029,13 @@ impl CanvasSession {
             }
         }
         let session = CanvasSession::with_document(empty_texture(side), name, own);
-        session.shared.lock().scene = Some(scene);
+        session.shared.lock().scene = Some(Box::new(scene));
         Ok(session)
     }
 
     /// The model painted on, if this is one.
     pub fn model_info(&self) -> Option<ModelInfo> {
-        self.shared.lock().scene.as_ref().map(ModelInfo::of)
+        self.shared.lock().scene.as_deref().map(ModelInfo::of)
     }
 
     /// Each texture set's layers, in order, whichever is painted on; none unless a model is open.
@@ -1070,7 +1072,7 @@ impl CanvasSession {
         if w == 0 || h == 0 || image.rgba.len() != w as usize * h as usize * 4 {
             return false;
         }
-        if !self.shared.lock().scene_shown() || self.add_layer() == 0 {
+        if !self.shared.lock().scene_shown() || self.add_layer_quietly() == 0 {
             return false;
         }
         let mut guard = self.shared.lock();
@@ -1080,8 +1082,7 @@ impl CanvasSession {
         let (Some(gpu), Some(scene), Some(canvas)) = (st.gpu.as_ref(), st.scene.as_mut(), st.canvas.as_mut()) else {
             return false;
         };
-        let texture = gpu.device.create_texture_with_data(
-            &gpu.queue,
+        let texture = gpu.texture_with_data(
             &wgpu::TextureDescriptor {
                 label: Some("picture placed on the model"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1092,7 +1093,6 @@ impl CanvasSession {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
-            wgpu::util::TextureDataOrder::LayerMajor,
             &image.rgba,
         );
         let first = PicturePlace::first((w, h), size);
@@ -1864,7 +1864,9 @@ impl CanvasSession {
             zip.add(file, png);
         }
         let bytes = zip.finish();
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("exporting the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("exporting the model"), e))
+        })
     }
 
     /// The artwork, saved to `dir` first, as one file at `path` that comes back whole in another
@@ -1874,9 +1876,11 @@ impl CanvasSession {
         self.save(dir.clone())?;
         let root = Path::new(&dir);
         let mut zip = procraft_engine::zip::ZipWriter::new();
-        zip_folder(&mut zip, root, root).map_err(|e| file_error("saving", e))?;
+        zip_folder(&mut zip, root, root).map_err(|e| file_error(crate::message!("saving"), e))?;
         let bytes = zip.finish();
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("saving", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
+        })
     }
 
     /// Writes the model as a glTF binary at `path`, for a viewer that shows it in the room: as
@@ -1910,7 +1914,9 @@ impl CanvasSession {
             })
             .collect();
         let bytes = procraft_engine::gltf::write_glb(&mesh, &parts);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("exporting the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("exporting the model"), e))
+        })
     }
 
     /// Writes the model as a USDZ package at `path`: the mesh with a preview-surface material
@@ -1918,7 +1924,9 @@ impl CanvasSession {
     pub fn export_model_usdz(&self, path: String) -> Result<(), MobileError> {
         let files = self.model_files()?;
         let bytes = procraft_engine::usd::write_usdz(&files.mesh, &files.images);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("exporting the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("exporting the model"), e))
+        })
     }
 }
 
@@ -1930,7 +1938,7 @@ impl CanvasSession {
     pub fn export_model_textures(&self, dir: String) -> Result<Vec<String>, MobileError> {
         let files = self.model_files()?;
         let dir = Path::new(&dir);
-        fs::create_dir_all(dir).map_err(|e| file_error("making the folder", e))?;
+        fs::create_dir_all(dir).map_err(|e| file_error(crate::message!("making the folder"), e))?;
         let mut out = Vec::new();
         for (name, images) in files.names.iter().zip(&files.images) {
             let [colour, roughness, metallic] = images.maps.each_ref().map(|(_, png)| png);
@@ -1940,7 +1948,9 @@ impl CanvasSession {
                 .chain(images.occlusion.iter().map(|(_, png)| ("AmbientOcclusion", png)));
             for (channel, png) in named {
                 let path = dir.join(format!("{name}-{channel}.png"));
-                write_atomically(&path, |p| fs::write(p, png).map_err(|e| file_error("exporting the textures", e)))?;
+                write_atomically(&path, |p| {
+                    crate::storage::write(p, png).map_err(|e| file_error(crate::message!("exporting the textures"), e))
+                })?;
                 out.push(path.to_string_lossy().into_owned());
             }
         }
@@ -1952,22 +1962,28 @@ impl CanvasSession {
     pub fn export_model_render(&self, path: String, transparent: bool) -> Result<(), MobileError> {
         let (w, h, rgba) = self.model_picture(transparent)?;
         let png = crate::project::rgba_png(w, h, &rgba);
-        write_atomically(Path::new(&path), |p| fs::write(p, &png).map_err(|e| file_error("rendering the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &png).map_err(|e| file_error(crate::message!("rendering the model"), e))
+        })
     }
 
     /// The model as the window shows it, on the canvas's surround, as a JPEG at `path`.
     pub fn export_model_jpeg(&self, path: String) -> Result<(), MobileError> {
         let (w, h, rgba) = self.model_picture(false)?;
-        let rgb = crate::project::onto_white(&crate::project::straight_alpha(&rgba));
+        let rgb = crate::project::onto_white(&crate::project::straight_alpha(&rgba))?;
         let bytes = procraft_engine::jpeg::encode(&rgb, w, h, crate::project::JPEG_QUALITY);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("rendering the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("rendering the model"), e))
+        })
     }
 
     /// The model as the window shows it, on the canvas's surround, as a TIFF at `path`.
     pub fn export_model_tiff(&self, path: String) -> Result<(), MobileError> {
         let (w, h, rgba) = self.model_picture(false)?;
         let bytes = procraft_engine::formats::tiff(w, h, 72.0, &[], &rgba);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("rendering the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("rendering the model"), e))
+        })
     }
 }
 
@@ -1981,11 +1997,11 @@ impl CanvasSession {
         st.settle();
         let (w, h) = st.window_size;
         let (Some(gpu), Some(view)) = (st.gpu.as_ref(), st.scene.as_mut().and_then(|s| s.view.as_mut())) else {
-            return Err(file_error("rendering the model", "the model is not shown yet"));
+            return Err(file_error(crate::message!("rendering the model"), crate::tr("the model is not shown yet")));
         };
         let s = crate::SURROUND;
         let clear = if transparent { [0.0; 4] } else { [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0] };
-        let rgba = view.picture(gpu, w, h, clear).map_err(|e| file_error("rendering the model", e))?;
+        let rgba = view.picture(gpu, w, h, clear).map_err(|e| file_error(crate::message!("rendering the model"), e))?;
         Ok((w, h, rgba))
     }
 }
@@ -2083,7 +2099,7 @@ impl CanvasSession {
         for i in 0..count {
             let t = self
                 .model_turntable_picture(i, count, turntable, width, height, false)
-                .ok_or_else(|| file_error("saving", "the model is not shown yet"))?;
+                .ok_or_else(|| file_error(crate::message!("saving"), crate::tr("the model is not shown yet")))?;
             gif.get_or_insert_with(|| procraft_engine::formats::GifWriter::new(t.width, t.height)).frame(
                 &t.rgba,
                 delay.max(1),
@@ -2091,8 +2107,11 @@ impl CanvasSession {
             );
             self.exported(0.95 * (i + 1) as f32 / count as f32);
         }
-        let bytes = gif.ok_or_else(|| file_error("saving", "there are no frames"))?.finish();
-        write_atomically(Path::new(&path), |f| fs::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
+        let bytes =
+            gif.ok_or_else(|| file_error(crate::message!("saving"), crate::tr("there are no frames")))?.finish();
+        write_atomically(Path::new(&path), |f| {
+            crate::storage::write(f, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
+        })?;
         self.exported(1.0);
         Ok(())
     }
@@ -2111,22 +2130,22 @@ impl CanvasSession {
         let (w, h) = (width.max(1), height.max(1));
         self.exported(0.0);
         write_atomically(Path::new(&path), |f| {
-            let out = fs::File::create(f).map_err(|e| file_error("saving", e))?;
+            let out = fs::File::create(f).map_err(|e| file_error(crate::message!("saving"), e))?;
             let mut encoder = png::Encoder::new(std::io::BufWriter::new(out), w, h);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(png::Compression::Fast);
-            encoder.set_animated(count, 0).map_err(|e| file_error("saving", e))?;
-            encoder.set_frame_delay(delay, 1000).map_err(|e| file_error("saving", e))?;
-            let mut writer = encoder.write_header().map_err(|e| file_error("saving", e))?;
+            encoder.set_animated(count, 0).map_err(|e| file_error(crate::message!("saving"), e))?;
+            encoder.set_frame_delay(delay, 1000).map_err(|e| file_error(crate::message!("saving"), e))?;
+            let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
             for i in 0..count {
                 let t = self
                     .model_turntable_picture(i, count, turntable, w, h, false)
-                    .ok_or_else(|| file_error("saving", "the model is not shown yet"))?;
-                writer.write_image_data(&t.rgba).map_err(|e| file_error("saving", e))?;
+                    .ok_or_else(|| file_error(crate::message!("saving"), crate::tr("the model is not shown yet")))?;
+                writer.write_image_data(&t.rgba).map_err(|e| file_error(crate::message!("saving"), e))?;
                 self.exported(0.95 * (i + 1) as f32 / count as f32);
             }
-            writer.finish().map_err(|e| file_error("saving", e))
+            writer.finish().map_err(|e| file_error(crate::message!("saving"), e))
         })?;
         self.exported(1.0);
         Ok(())
@@ -2165,7 +2184,9 @@ impl CanvasSession {
             st.finish_stroke();
             st.settle();
             let pictures = st.channel_pictures()?;
-            let Some(scene) = st.scene.as_ref() else { return Err(file_error("exporting the model", "no model")) };
+            let Some(scene) = st.scene.as_ref() else {
+                return Err(file_error(crate::message!("exporting the model"), crate::tr("no model")));
+            };
             let maps = scene.surface_maps.clone();
             (scene.mesh.clone(), scene.set_names(), pictures, maps, scene.texture_size, file_stem(&st.name, "Model"))
         };
@@ -2274,7 +2295,7 @@ impl State {
     /// Each texture set's colour, roughness and metalness as painted (premultiplied RGBA8, the
     /// texture size square), drawn now: none for a channel never painted.
     fn channel_pictures(&mut self) -> Result<Vec<[Option<Vec<u8>>; 3]>, MobileError> {
-        let failed = |e: String| file_error("reading the model's textures", e);
+        let failed = |e: String| file_error(crate::message!("reading the model's textures"), e);
         let gpu = self.gpu.as_ref().ok_or_else(|| failed("the model is not shown yet".to_owned()))?;
         let Some(scene) = self.scene.as_mut() else { return Ok(Vec::new()) };
         let (current, painted) = (scene.current, scene.channel);
@@ -2314,7 +2335,7 @@ fn waiting_picture(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Re
 /// strokes carried onto the model, drawing them in `stroke`, and goes without brush images.
 fn set_canvas(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Result<(), String> {
     if set.canvas.is_none() {
-        let mut c = Canvas::for_drawn_strokes(gpu, &set.doc, stroke).map_err(|e| e.to_string())?;
+        let mut c = Box::new(Canvas::for_drawn_strokes(gpu, &set.doc, stroke).map_err(|e| e.to_string())?);
         for (id, pixels) in set.take_pending() {
             if let Err(e) = c.upload_layer(gpu, id, &pixels) {
                 log::error!("opening a texture set's layer: {e}");
@@ -2338,7 +2359,8 @@ fn to_waiting(gpu: &Gpu, set: &mut TextureSet) {
 /// A texture set's canvas becoming the session's: paged as the session's canvases are, its brush
 /// images made now so the first stroke doesn't wait for them.
 fn to_session(gpu: &Gpu, canvas: &mut Canvas) {
-    canvas.set_resident_budget(crate::layers::resident_budget());
+    let (w, h) = canvas.size();
+    canvas.set_resident_budget(crate::layers::canvas_budget(w, h));
     canvas.prepare_brush_images(gpu);
 }
 
@@ -2438,7 +2460,7 @@ fn set_pixels(set: &mut TextureSet, gpu: Option<&procraft_gpu::Gpu>) -> Result<P
             let mut pixels = Vec::new();
             // the layers with pixels (a group has none of its own)
             for id in set.doc.pixel_layer_ids() {
-                let rgba = canvas.read_layer(gpu, id).map_err(|e| file_error("reading a layer", e))?;
+                let rgba = canvas.read_layer(gpu, id).map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                 pixels.push((id, rgba));
             }
             Ok(pixels)
@@ -2532,20 +2554,25 @@ impl State {
 pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapshot) -> Result<(), MobileError> {
     let file = dir.join(format!("model.{}", model.source.extension));
     if !file.exists() {
-        write_atomically(&file, |p| fs::write(p, &model.source.bytes).map_err(|e| file_error("saving the model", e)))?;
+        write_atomically(&file, |p| {
+            crate::storage::write(p, &model.source.bytes)
+                .map_err(|e| file_error(crate::message!("saving the model"), e))
+        })?;
     }
     let mtl = dir.join("model.mtl");
     if let Some(text) = model.source.mtl.as_ref()
         && !mtl.exists()
     {
-        write_atomically(&mtl, |p| fs::write(p, text).map_err(|e| file_error("saving the model", e)))?;
+        write_atomically(&mtl, |p| {
+            crate::storage::write(p, text).map_err(|e| file_error(crate::message!("saving the model"), e))
+        })?;
     }
     let side = model.saved.texture_size;
     // the maps, written once: they don't change
     for (part, name, rgba) in &model.maps {
         let path = dir.join("maps").join(format!("{part}-{name}.png"));
         if !path.exists() {
-            fs::create_dir_all(dir.join("maps")).map_err(|e| file_error("making the folder", e))?;
+            fs::create_dir_all(dir.join("maps")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
             write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
         }
     }
@@ -2556,7 +2583,7 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
         if channel > 0 {
             folder = folder.join(format!("c{channel}"));
         }
-        fs::create_dir_all(&folder).map_err(|e| file_error("making the folder", e))?;
+        fs::create_dir_all(&folder).map_err(|e| file_error(crate::message!("making the folder"), e))?;
         for (id, rgba) in pixels {
             let hash = pixels_hash(rgba);
             let path = folder.join(format!("{}.png", id.0));
@@ -2611,10 +2638,11 @@ fn read_set_layers(folder: &Path, doc: &Document, side: u32) -> Pixels {
 /// The model saved in the artwork folder `dir`, as `saved` describes it.
 pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, MobileError> {
     let extension = extension_of(&format!("model.{}", saved.extension));
-    let bytes = fs::read(dir.join(format!("model.{extension}"))).map_err(|e| file_error("opening the model", e))?;
+    let bytes = fs::read(dir.join(format!("model.{extension}")))
+        .map_err(|e| file_error(crate::message!("opening the model"), e))?;
     let mtl = fs::read_to_string(dir.join("model.mtl")).ok();
     let mesh = read_model(&bytes, &extension, mtl.as_deref())
-        .map_err(|e| file_error("opening the model", mesh_error_text(&e)))?;
+        .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
     let side = saved.texture_size.clamp(64, MOST_TEXTURE_SIZE);
     let waiting = saved
         .sets
@@ -2766,7 +2794,7 @@ impl State {
         let mut old = TextureSet {
             doc: std::mem::replace(&mut self.doc, Document::new(1, 1)),
             canvas: self.canvas.take(),
-            pending: crate::project::opened_pixels(std::mem::take(&mut self.pending_pixels), side, side),
+            pending: crate::project::opened_pixels(std::mem::take(&mut self.pending_pixels), side, side).0,
             fill: None,
         };
         if let Some(gpu) = self.gpu.as_ref() {
@@ -2833,7 +2861,7 @@ impl State {
             c.record_outside_change(name);
             self.flush();
             if let Some(s) = steps.get_mut(to.0) {
-                *s = self.canvas.as_ref().and_then(Canvas::undo_step);
+                *s = self.canvas.as_deref().and_then(Canvas::undo_step);
             }
         }
         let Some(scene) = self.scene.as_mut() else { return };
@@ -3010,7 +3038,7 @@ impl State {
     /// The selection as fills take it: on a model, kept to the meshes picked.
     pub(crate) fn reach_selection(&mut self) -> Option<procraft_engine::selection::Mask> {
         let selection = self.selection.clone();
-        let Some(reach) = self.scene.as_mut().and_then(Scene::reach) else { return selection };
+        let Some(reach) = self.scene.as_deref_mut().and_then(Scene::reach) else { return selection };
         let Some(mut within) = selection else { return Some(reach) };
         for (c, r) in within.data.iter_mut().zip(&reach.data) {
             *c = ((u16::from(*c) * u16::from(*r) + 127) / 255) as u8;
@@ -3021,7 +3049,7 @@ impl State {
     /// An adjustment opens: on a model with meshes picked, it keeps to them, as it does to a
     /// selection, until [`State::scene_selection_back`].
     pub(crate) fn scene_selection_for_adjustment(&mut self) {
-        if self.scene.as_mut().and_then(Scene::reach).is_none() {
+        if self.scene.as_deref_mut().and_then(Scene::reach).is_none() {
             return;
         }
         let narrowed = self.reach_selection();
@@ -3046,7 +3074,7 @@ impl State {
 
     /// How the selection shows on the model from now on, if there is one.
     pub(crate) fn scene_selection_look(&mut self, look: Option<procraft_gpu::SelectionLook>) {
-        let mask = self.canvas.as_ref().and_then(Canvas::selection_view).cloned();
+        let mask = self.canvas.as_deref().and_then(Canvas::selection_view).cloned();
         let Some(scene) = self.scene.as_mut() else { return };
         let part = scene.current;
         let Some(view) = scene.view.as_mut() else { return };
@@ -3078,7 +3106,7 @@ impl State {
 
     /// Why a stroke on the model can't land, if it can't.
     pub(crate) fn scene_blocked(&self) -> Option<crate::layers::Blocked> {
-        self.scene.as_ref().filter(|_| self.scene_shown()).and_then(Scene::why_blocked)
+        self.scene.as_deref().filter(|_| self.scene_shown()).and_then(Scene::why_blocked)
     }
 
     /// The texel of the texture set painted on under window point (`x`, `y`), on a shown model:
@@ -3122,7 +3150,7 @@ impl State {
         let mut old = TextureSet {
             doc: std::mem::replace(&mut self.doc, set.doc),
             canvas: std::mem::replace(&mut self.canvas, set.canvas),
-            pending: crate::project::opened_pixels(pending, w, h),
+            pending: crate::project::opened_pixels(pending, w, h).0,
             fill: None,
         };
         if let Some(gpu) = self.gpu.as_ref() {
@@ -3164,18 +3192,41 @@ impl State {
         self.strokes = self.strokes.wrapping_add(1);
         self.info.strokes = self.info.strokes.saturating_add(1);
         let seed = self.strokes.wrapping_mul(0x9e37_79b9);
-        let mut builder = StrokeBuilder::with_seed(brush.clone(), diameter, pointer.into(), seed)
-            .with_input(self.input.clone())
-            .scaled(zoom)
-            .seen_at(1.0);
-        let stamps = builder.add(&window_samples(samples));
+        let builder =
+            StrokeBuilder::with_seed(brush.clone(), diameter, pointer.into(), seed).with_input(self.input.clone());
+        // (its samples in window pixels)
+        let mut builder = self.pressing.applied(builder.scaled(zoom).seen_at(1.0), self.display_scale);
+        // a brush engine's, drawn by it (on the screen's canvas, where it gets its tips)
+        let engine = self.hooks.clone().filter(|_| brush.engine.is_some()).map(|hooks| {
+            let starting = crate::plugin_brushes::Starting {
+                colour: self.color,
+                secondary: self.secondary,
+                diameter,
+                start_diameter: brush.diameter(crate::starting_sliders_of(&brush, tool).size),
+                opacity: self.sliders(tool).opacity.clamp(0.0, 1.0),
+                tool: match tool.stroke_tool() {
+                    StrokeTool::Erase => 1,
+                    StrokeTool::Smudge => 2,
+                    _ => 0,
+                },
+                pointer: match pointer {
+                    PointerKind::Finger => 0,
+                    PointerKind::Mouse => 2,
+                    _ => 1,
+                },
+                seed,
+                under_at: None,
+                turn: 0.0,
+            };
+            (hooks, starting)
+        });
         let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
         // the screen's canvas, the window's size
         let stale = scene.screen.as_ref().is_none_or(|(d, _)| (d.width(), d.height()) != size);
         if stale {
             let doc = Document::new(size.0.max(1), size.1.max(1));
             match Canvas::new(gpu, &doc) {
-                Ok(c) => scene.screen = Some((doc, c)),
+                Ok(c) => scene.screen = Some((doc, Box::new(c))),
                 Err(e) => return log::error!("3D stroke canvas: {e}"),
             }
         }
@@ -3203,6 +3254,22 @@ impl State {
         let Some((screen_doc, screen)) = scene.screen.as_mut() else { return };
         // the screen's canvas holds its own copies of the brush's shape and grain
         screen.use_sources(gpu, &mut style, &brush);
+        if let Some((hooks, starting)) = engine
+            && let Some(o) = crate::plugin_brushes::engine_stroke(
+                &hooks,
+                &brush,
+                style.tool,
+                starting,
+                (false, false),
+                screen,
+                gpu,
+                false,
+            )
+        {
+            style = o.style;
+            builder = builder.with_engine(Box::new(o.first));
+        }
+        let stamps = builder.add(&window_samples(samples));
         screen.begin_stroke(screen_doc.current(), style);
         screen.add_stamps(&stamps);
         scene.bounds = bounds_of(&stamps);
@@ -3214,7 +3281,7 @@ impl State {
                 canvas.set_stroke_grain(&gpu.device, grain);
             }
         }
-        self.stroke = Some(builder);
+        self.stroke = Some(Box::new(builder));
         if !laid {
             self.begin_material_strokes(&brush, canvas_style, current);
         }
@@ -3591,14 +3658,14 @@ impl State {
             for k in 1..=2usize {
                 let session_own = part == scene.current && scene.channel == k;
                 let canvas = if session_own {
-                    self.canvas.as_ref()
+                    self.canvas.as_deref()
                 } else {
                     scene
                         .channels
                         .get(part)
                         .and_then(|c| c.get(k - 1))
                         .and_then(|s| s.as_ref())
-                        .and_then(|s| s.canvas.as_ref())
+                        .and_then(|s| s.canvas.as_deref())
                 };
                 let key = canvas.map(|c| (c.composites(), session_own));
                 let Some(shown) = scene.channel_shown.get_mut(part).and_then(|c| c.get_mut(k - 1)) else { continue };
@@ -3641,6 +3708,7 @@ impl State {
                 windows: &self.backdrop_windows,
                 sigma: crate::BACKDROP_SIGMA_PT * self.display_scale,
                 light_interface: self.light,
+                window_sigma: crate::WINDOW_SIGMA_PT * self.display_scale,
             };
             canvas.frost_over(gpu, target, format, size, s, backdrop, &mut |encoder, small, (w, h)| match studio {
                 Some(orbit) => view.render_studio(gpu, encoder, small, w, h, clear, orbit),
@@ -3854,8 +3922,8 @@ impl ModelInfo {
 #[uniffi::export]
 pub fn model_warning_name(warning: ModelWarning) -> String {
     match warning {
-        ModelWarning::OverlappingUvs => "Overlapping UV Coordinates",
-        ModelWarning::RepeatingTextures => "Repeating Textures",
+        ModelWarning::OverlappingUvs => crate::tr("Overlapping UV Coordinates"),
+        ModelWarning::RepeatingTextures => crate::tr("Repeating Textures"),
     }
     .to_owned()
 }
@@ -4006,6 +4074,47 @@ mod tests {
         assert!(painted(&s) > 100);
     }
 
+    /// #444's follow-up: where the GPU reads what it draws into 32-bit floats back as nothing (as
+    /// a PowerVR Rogue GE8320's OpenGL ES, which can't filter them: see the GPU crate's
+    /// `float_reads.rs`), a pen's stroke across a model paints its texture as on a full GPU, within
+    /// a step of 8 bits here and there: the nearest surface is found in a float's bytes, where in
+    /// floats every surface would seem behind it and the stroke lay nothing. On any backend
+    /// (OpenGL with `WGPU_BACKEND=gl`).
+    #[test]
+    fn a_stroke_paints_a_model_where_full_floats_read_as_nothing() {
+        let (Ok(full), Ok(weak)) = (Gpu::headless(), Gpu::headless()) else { return eprintln!("skipped: no GPU") };
+        weak.settle_float_reads(wgpu::TextureFormat::R32Float, false);
+        let [(on_full, full_n), (on_weak, weak_n)] = [full, weak].map(|gpu| {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 256).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu);
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            s.stroke_begin(PointerKind::Stylus, vec![sample(70.0, 100.0, 0.0)]);
+            frame(&s, 200);
+            s.stroke_add((1..16).map(|i| sample(70.0 + i as f32 * 4.0, 100.0, f64::from(i) * 8.0)).collect());
+            frame(&s, 200);
+            s.stroke_end(vec![sample(134.0, 100.0, 140.0)]);
+            frame(&s, 200);
+            let n = painted(&s);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            assert_eq!(gpu.errors(), 0);
+            (canvas.read_composite(gpu).unwrap(), n)
+        });
+        let most = on_full.iter().zip(&on_weak).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let differ = on_full.iter().zip(&on_weak).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "painted {full_n} texels on a full GPU, {weak_n} on the weak; {most} apart at most, {differ} channels"
+        );
+        assert!(full_n > 100 && weak_n > 100, "{full_n} {weak_n}");
+        assert!(most <= 2, "{most}");
+    }
+
     #[test]
     fn a_finger_on_the_model_turns_it_and_the_pen_paints() {
         let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 128).unwrap();
@@ -4046,6 +4155,50 @@ mod tests {
         assert!(distance(&s) < far, "{} from {far}", distance(&s));
         frame(&s, 200);
         assert_eq!(painted(&s), kept);
+    }
+
+    #[test]
+    fn a_mouse_following_touch_turns_a_model_as_a_finger_does() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 128).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        frame(&s, 200);
+        let orbit = |s: &CanvasSession| s.shared.lock().scene.as_ref().and_then(|c| c.view.as_ref()).map(|v| v.orbit);
+        let drag = |s: &CanvasSession, t: f64| {
+            s.touch_down(1, PointerKind::Mouse, vec![sample(70.0, 100.0, t)]);
+            frame(s, 200);
+            s.touch_move(1, (1..16).map(|i| sample(70.0 + i as f32 * 4.0, 100.0, t + f64::from(i) * 8.0)).collect());
+            frame(s, 200);
+            let out = s.touch_up(1, vec![sample(134.0, 100.0, t + 140.0)]);
+            frame(s, 200);
+            out
+        };
+        // a tablet's: the mouse turns it, painting nothing
+        s.set_touch_settings(crate::TouchSettings { pointer_follows_touch: true, ..Default::default() });
+        let before = orbit(&s);
+        let out = drag(&s, 0.0);
+        assert!(!out.contains(&crate::TouchCommand::StrokeEnded), "{out:?}");
+        assert_ne!(orbit(&s), before);
+        assert_eq!(painted(&s), 0);
+        // set to paint the model with a finger, it paints it as a finger would
+        s.set_touch_settings(crate::TouchSettings {
+            pointer_follows_touch: true,
+            model_finger_paint: true,
+            ..Default::default()
+        });
+        let turned = orbit(&s);
+        drag(&s, 1000.0);
+        assert_eq!(orbit(&s), turned);
+        let kept = painted(&s);
+        assert!(kept > 100, "{kept}");
+        // a desktop's: the mouse paints it as the pen does
+        s.set_touch_settings(crate::TouchSettings::default());
+        let _ = s.undo();
+        assert_eq!(painted(&s), 0);
+        drag(&s, 2000.0);
+        assert_eq!(orbit(&s), turned);
+        assert!(painted(&s) > 100);
     }
 
     /// Two squares facing the camera side by side, Left and Right, one material: Left on the left
@@ -5383,7 +5536,10 @@ f 1/1 2/2",
         let small = 1024 + 1 + 2 * layers;
         let (bytes, _, made) = channel_bytes(&s);
         assert_eq!(made, [true, true]);
-        assert_eq!(bytes, 2 * (side * side * 8 + small) + side * side * 8);
+        // (on a GPU that can't draw into half floats a stroke keeps more: counted for half floats)
+        if s.shared.lock().gpu.as_ref().is_some_and(procraft_gpu::Gpu::draws_half_floats) {
+            assert_eq!(bytes, 2 * (side * side * 8 + small) + side * side * 8);
+        }
         s.stroke_end(vec![sample(110.0, 100.0, 50.0)]);
         frame(&s, 200);
         assert_eq!(channel_bytes(&s).0, bytes);
@@ -5808,9 +5964,324 @@ f 1/1 2/2",
             let _ = std::fs::remove_dir_all(&dir);
             s.save(dir.to_string_lossy().into_owned()).unwrap();
             let opened = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
             assert!(shown(&opened));
+            let _ = std::fs::remove_dir_all(&dir);
             assert!(all(&opened) == end, "seed {seed}: reopened, after {done:?}");
         }
+    }
+
+    /// Models of every awkward shape (no texture coordinates, none of a triangle's area, a flat
+    /// one, ones far too big or small, coordinates that are no numbers, texture coordinates far
+    /// outside the texture, several materials with no file for them) opened and then turned,
+    /// pinched, held, painted with the pen, a finger, the mouse and the eraser, on each channel and
+    /// texture set, undone, redone and saved, a frame drawn after each: on this GPU, and as an old
+    /// GPU's. Each either opens and takes all of it, or is refused as it opens; none fails.
+    #[test]
+    fn models_of_every_shape_take_turning_and_painting_without_failing() {
+        const SQUARE: &str = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n";
+        let models: Vec<(&str, String)> = vec![
+            ("cube", CUBE.to_owned()),
+            ("no texture coordinates", "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3 4\n".to_owned()),
+            ("normals", format!("{SQUARE}vn 0 0 1\nf 1/1/1 2/2/1 3/3/1 4/4/1\n")),
+            ("facing away", format!("{SQUARE}f 4/4 3/3 2/2 1/1\n")),
+            ("one point", "v 0 0 0\nv 0 0 0\nv 0 0 0\nvt 0 0\nvt 0 0\nvt 0 0\nf 1/1 2/2 3/3\n".to_owned()),
+            ("a line", "v 0 0 0\nv 1 0 0\nv 2 0 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n".to_owned()),
+            (
+                "huge",
+                "v -1e30 -1e30 0\nv 1e30 -1e30 0\nv 1e30 1e30 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n".to_owned(),
+            ),
+            ("past f32", "v -1e39 -1 0\nv 1e39 -1 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n".to_owned()),
+            (
+                "tiny",
+                "v -1e-30 -1e-30 0\nv 1e-30 -1e-30 0\nv 1e-30 1e-30 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n"
+                    .to_owned(),
+            ),
+            ("no numbers", format!("{SQUARE}v nan inf 0\nvt nan inf\nf 1/1 2/2 3/3 4/4\nf 5/5 1/1 2/2\n")),
+            (
+                "far texture coordinates",
+                "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt -3 -2\nvt 5 -2\nvt 5 7\nvt -3 7\nf 1/1 2/2 3/3 4/4\n"
+                    .to_owned(),
+            ),
+            (
+                "huge texture coordinates",
+                "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nvt -1e30 0\nvt 1e30 0\nvt 0 1e30\nf 1/1 2/2 3/3\n".to_owned(),
+            ),
+            (
+                "two materials",
+                format!("{SQUARE}v -1 -1 1\nv 1 -1 1\nv 1 1 1\nusemtl a\nf 1/1 2/2 3/3 4/4\nusemtl b\nf 5/1 6/2 7/3\n"),
+            ),
+            ("no faces", "v 0 0 0\nv 1 0 0\nv 0 1 0\n".to_owned()),
+            ("nothing", String::new()),
+        ];
+        let (Ok(_), Ok(_)) = (Gpu::headless(), Gpu::headless_old()) else { return eprintln!("skipped: no GPU") };
+        let mut failed = Vec::new();
+        for old in [false, true] {
+            for (name, text) in &models {
+                for side in [64, 2048].into_iter().filter(|&side| side == 64 || *name == "cube") {
+                    let gpu = if old { Gpu::headless_old() } else { Gpu::headless() }.unwrap();
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work_a_model(text, gpu.clone(), side);
+                    }));
+                    let errors = gpu.errors();
+                    let what = format!("{name} at {side}{}", if old { ", old GPU" } else { "" });
+                    if let Err(panic) = run {
+                        failed.push(format!("{what}: {}", procraft_gpu::panic_message(panic.as_ref())));
+                    } else if errors > 0 {
+                        failed.push(format!("{what}: {errors} GPU errors"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// `text`, an OBJ, opened with `side` texture sets on `gpu` and put through what a hand does
+    /// to a model (see `models_of_every_shape_take_turning_and_painting_without_failing`).
+    fn work_a_model(text: &str, gpu: Gpu, side: u32) {
+        let Ok(s) = CanvasSession::open_model(text.into(), "model.obj".into(), Vec::new(), "Model".into(), side) else {
+            return;
+        };
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 200);
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let draw = |s: &CanvasSession| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let target = st.gpu.as_ref().unwrap().device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("test frame"),
+                size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            st.render_scene(&view, format, (200, 200), None);
+        };
+        let settings =
+            crate::TouchSettings { hold: Some(crate::GestureAction::Eyedropper), ..crate::TouchSettings::default() };
+        s.set_touch_settings(settings.clone());
+        draw(&s);
+        let mut t = 0.0;
+        // a finger turns it, a long way
+        s.touch_down(1, PointerKind::Finger, vec![sample(70.0, 100.0, t)]);
+        for i in 1..12 {
+            t += 16.0;
+            s.touch_move(1, vec![sample(70.0 + i as f32 * 25.0, 100.0 + i as f32 * 9.0, t)]);
+            draw(&s);
+        }
+        t += 16.0;
+        s.touch_up(1, vec![sample(345.0, 199.0, t)]);
+        s.turn_model(5000.0, -3000.0);
+        draw(&s);
+        // two fingers pinch it nearer, then far away, and move it
+        for (from, to) in [(40.0, 5.0), (5.0, 400.0)] {
+            t += 100.0;
+            s.touch_down(2, PointerKind::Finger, vec![sample(100.0 - from, 100.0, t)]);
+            t += 5.0;
+            s.touch_down(3, PointerKind::Finger, vec![sample(100.0 + from, 100.0, t)]);
+            for i in 1..=8 {
+                t += 16.0;
+                let gap = from + (to - from) * i as f32 / 8.0;
+                s.touch_moves(vec![
+                    crate::touch::TouchMove { id: 2, samples: vec![sample(100.0 - gap, 100.0 + i as f32, t)] },
+                    crate::touch::TouchMove { id: 3, samples: vec![sample(100.0 + gap, 100.0 + i as f32, t)] },
+                ]);
+                draw(&s);
+            }
+            t += 16.0;
+            s.touch_up(3, vec![sample(100.0 + to, 108.0, t)]);
+            s.touch_up(2, vec![sample(100.0 - to, 108.0, t)]);
+        }
+        draw(&s);
+        // a finger held still picks a colour off it
+        t += 100.0;
+        s.touch_down(4, PointerKind::Finger, vec![sample(100.0, 100.0, t)]);
+        t += settings.hold_ms + 10.0;
+        for c in s.touch_tick(t) {
+            if let crate::TouchCommand::Pick { x, y } = c {
+                let _ = s.pick(x, y, 11);
+            }
+        }
+        t += 16.0;
+        s.touch_up(4, vec![sample(100.0, 100.0, t)]);
+        draw(&s);
+        // painted across the middle by the pen (pausing long enough to snap a shape), a finger set
+        // to paint the model, the mouse, and the pen's eraser end, on each channel
+        let across = |s: &CanvasSession, id: u64, kind: PointerKind, t: &mut f64| {
+            s.touch_down(id, kind, vec![sample(20.0, 100.0, *t)]);
+            draw(s);
+            for i in 1..20 {
+                *t += 8.0;
+                s.touch_move(id, vec![sample(20.0 + i as f32 * 8.0, 100.0 + (i % 5) as f32 * 4.0, *t)]);
+                if i == 10 {
+                    *t += 1000.0;
+                    let _ = s.touch_tick(*t);
+                }
+                draw(s);
+            }
+            *t += 8.0;
+            s.touch_up(id, vec![sample(180.0, 100.0, *t)]);
+            draw(s);
+        };
+        // (a panel open over half of it, frosted)
+        s.shared.lock().backdrops = vec![[0.0, 0.0, 100.0, 200.0, 0.0, 1.0]];
+        for channel in 0..3 {
+            s.set_model_channel(channel);
+            across(&s, 5, PointerKind::Stylus, &mut t);
+            across(&s, 6, PointerKind::Mouse, &mut t);
+            s.set_touch_settings(crate::TouchSettings { model_finger_paint: true, ..settings.clone() });
+            across(&s, 7, PointerKind::Finger, &mut t);
+            s.set_touch_settings(settings.clone());
+            across(&s, 8, PointerKind::StylusEraser, &mut t);
+            s.set_tool(crate::ToolKind::Smudge);
+            across(&s, 9, PointerKind::Stylus, &mut t);
+            s.set_tool(crate::ToolKind::Paint);
+        }
+        s.set_model_channel(0);
+        // on each texture set
+        let sets = s.model_info().map_or(0, |info| info.texture_sets.len());
+        for set in 0..sets {
+            s.choose_texture_set(set as u32);
+            draw(&s);
+            across(&s, 10, PointerKind::Stylus, &mut t);
+        }
+        for _ in 0..4 {
+            let _ = s.undo();
+            draw(&s);
+        }
+        for _ in 0..2 {
+            let _ = s.redo();
+            draw(&s);
+        }
+        // saved (as the autosave does) and opened again
+        let dir = std::env::temp_dir().join(format!("procraft-awkward-model-{}-{side}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gpu = s.shared.lock().gpu.clone();
+        if s.save(dir.to_string_lossy().into_owned()).is_ok()
+            && let (Ok(opened), Some(gpu)) = (CanvasSession::open(dir.to_string_lossy().into_owned()), gpu)
+        {
+            // and turned and painted there too
+            {
+                let mut st = opened.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu);
+                st.ensure_canvas();
+            }
+            opened.set_touch_settings(settings.clone());
+            draw(&opened);
+            t += 100.0;
+            opened.touch_down(1, PointerKind::Finger, vec![sample(70.0, 100.0, t)]);
+            t += 16.0;
+            opened.touch_move(1, vec![sample(150.0, 130.0, t)]);
+            draw(&opened);
+            t += 16.0;
+            opened.touch_up(1, vec![sample(150.0, 130.0, t)]);
+            across(&opened, 11, PointerKind::Stylus, &mut t);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a model holds on the GPU as it is turned and painted (two texture sets at the default
+    /// size, in a window of a tablet's size): turning it a hundred frames takes nothing more after
+    /// the first few (a frame left anything behind, a tablet would soon run out as a finger turns
+    /// it); the first stroke makes the screen's canvas and the roughness and metalness it paints,
+    /// and later strokes keep only their undo steps. How much each takes is printed.
+    #[test]
+    fn turning_a_model_holds_no_more_gpu_memory_and_painting_it_little() {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let held = || {
+            gpu.flush();
+            gpu.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes)
+        };
+        if held() == 0 {
+            return eprintln!("skipped: the device can't say what it holds");
+        }
+        const TWO_PARTS: &str = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\n\
+                                 vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+                                 usemtl a\nf 1/1 2/2 3/3 4/4\nusemtl b\nf 5/1 6/2 7/3\n";
+        let s = CanvasSession::open_model(TWO_PARTS.into(), "two.obj".into(), Vec::new(), "Two".into(), 0).unwrap();
+        let window = (1600u32, 1000u32);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test window"),
+            size: wgpu::Extent3d { width: window.0, height: window.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut st = s.shared.lock();
+            st.window_size = window;
+            st.gpu = Some(gpu.clone());
+            st.ensure_canvas();
+        }
+        let draw = || s.shared.lock().render_scene(&view, format, window, None);
+        let mut t = 0.0;
+        let turn = |frames: usize, t: &mut f64| {
+            *t += 100.0;
+            s.touch_down(1, PointerKind::Finger, vec![sample(600.0, 500.0, *t)]);
+            for i in 0..frames {
+                *t += 16.0;
+                s.touch_move(1, vec![sample(600.0 + (i % 40) as f32 * 10.0, 500.0 + (i % 7) as f32 * 3.0, *t)]);
+                draw();
+            }
+            s.touch_up(1, vec![sample(600.0, 500.0, *t + 16.0)]);
+        };
+        let stroke = |t: &mut f64| {
+            *t += 100.0;
+            s.touch_down(2, PointerKind::Stylus, vec![sample(500.0, 500.0, *t)]);
+            for i in 1..30 {
+                *t += 8.0;
+                s.touch_move(2, vec![sample(500.0 + i as f32 * 8.0, 500.0, *t)]);
+                if i % 5 == 0 {
+                    draw();
+                }
+            }
+            s.touch_up(2, vec![sample(740.0, 500.0, *t + 8.0)]);
+            draw();
+        };
+        let mb = |b: u64| b as f64 / 1e6;
+        let more = |after: u64, before: u64| (after as f64 - before as f64) / 1e6;
+        draw();
+        let opened = held();
+        turn(10, &mut t);
+        let settled = held();
+        turn(100, &mut t);
+        let turned = held();
+        stroke(&mut t);
+        let first_stroke = held();
+        turn(100, &mut t);
+        let turned_after = held();
+        for _ in 0..5 {
+            stroke(&mut t);
+        }
+        let five_more = held();
+        eprintln!(
+            "model on the GPU: opened {:.1} MB, turned {:+.1}, then 100 frames {:+.1}; first stroke {:+.1}, 100 frames {:+.1}, five strokes {:+.1}",
+            mb(opened),
+            more(settled, opened),
+            more(turned, settled),
+            more(first_stroke, turned),
+            more(turned_after, first_stroke),
+            more(five_more, turned_after),
+        );
+        assert!(turned <= settled, "turning held {:.1} MB more", more(turned, settled));
+        assert!(
+            turned_after <= first_stroke,
+            "turning after a stroke held {:.1} MB more",
+            more(turned_after, first_stroke)
+        );
+        assert_eq!(gpu.errors(), 0);
     }
 }

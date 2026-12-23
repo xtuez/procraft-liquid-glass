@@ -1,6 +1,8 @@
 //! Artworks on disk: new, open (ProCraft packages, PSDs and PNGs), save as .procraft, export,
 //! and asking before unsaved changes are lost.
 
+use procraft_core::tr;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,6 +39,8 @@ pub enum Format {
     ModelTiff,
     ModelTextures,
     ModelArtwork,
+    /// A plugin's artwork, its shapes kept.
+    Svg,
 }
 
 impl Format {
@@ -53,6 +57,7 @@ impl Format {
             Format::Jpeg | Format::ModelJpeg => "JPEG",
             Format::ModelObj => "OBJ",
             Format::ModelUsdz => "USDZ",
+            Format::Svg => "SVG",
         }
     }
 
@@ -73,6 +78,7 @@ impl Format {
             Format::Tiff | Format::ModelTiff => "tiff",
             Format::Jpeg | Format::ModelJpeg => "jpg",
             Format::ModelObj => "zip",
+            Format::Svg => "svg",
             Format::ModelUsdz => "usdz",
         }
     }
@@ -96,14 +102,14 @@ pub fn app_dir() -> PathBuf {
 
 /// Shows a passing message with an OK button.
 pub fn say(text: &str) {
-    MessageDialog::new().set_level(MessageLevel::Info).set_title("ProCraft").set_description(text).show();
+    message().set_level(MessageLevel::Info).set_title(tr("ProCraft")).set_description(text).show();
 }
 
-/// Whether the file at `path` holds brushes, by its name (a zip by what it holds): ours (a brush
-/// or a set) or another app's.
+/// Whether the file at `path` holds brushes, by its name (a zip by what it holds): ours (a brush,
+/// a set or a library) or another app's.
 pub fn is_brush_file(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    ["brush", "brushset"].contains(&extension.as_str())
+    ["brush", "brushset", "brushlibrary"].contains(&extension.as_str())
         || procraft_core::OTHER_BRUSH_EXTENSIONS.contains(&extension.as_str())
         // a brush or a set sent on as a plain zip (told by its names, not read whole)
         || (extension == "zip"
@@ -130,26 +136,24 @@ pub fn keep_pending_brushes(paths: &[PathBuf]) -> bool {
         kept |= std::fs::copy(path, to).is_ok();
     }
     if kept {
-        say("Brushes will be added to the library when a canvas opens.");
+        say(tr("Brushes will be added to the library when a canvas opens."));
     }
     kept
 }
 
-/// The brush files kept while no canvas was open, oldest first, each with its own name; taken
-/// out of the folder.
-pub fn take_pending_brushes() -> Vec<(Vec<u8>, String)> {
+/// The brush files kept while no canvas was open, oldest first, each with its own name, to be
+/// read where they are and then taken out of the folder.
+pub fn take_pending_brushes() -> Vec<crate::library::BrushFileIn> {
     let Ok(read) = std::fs::read_dir(pending_brushes_dir()) else { return Vec::new() };
     let mut paths: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
     paths
         .into_iter()
         .filter_map(|path| {
-            let bytes = std::fs::read(&path).ok();
-            let _ = std::fs::remove_file(&path);
             let kept = path.file_name()?.to_string_lossy().into_owned();
             // the name it came with, after the stamp and the number
             let name = kept.splitn(3, '-').nth(2).unwrap_or(&kept).to_owned();
-            Some((bytes?, name))
+            Some(crate::library::BrushFileIn { path, name, taken: true })
         })
         .collect()
 }
@@ -168,7 +172,7 @@ pub fn tell(title: &str, text: &str) {
             return;
         }
     }
-    MessageDialog::new().set_level(MessageLevel::Error).set_title(title).set_description(text).show();
+    message().set_level(MessageLevel::Error).set_title(title).set_description(text).show();
 }
 
 /// Whether `program` can be run here.
@@ -220,6 +224,25 @@ pub fn exporting_since() -> Option<std::time::Instant> {
     writing.iter().filter(|(_, from_canvas, w)| *from_canvas && !w.is_finished()).map(|(since, ..)| *since).min()
 }
 
+/// Keeps `session`'s brushes on a thread of their own (a library with many brushes brought in is
+/// tens of megabytes), among the writes the app waits for as it ends: closed meanwhile, the
+/// library is written whole, not cut short and left as it was before.
+pub fn keep_brushes_meanwhile(session: &Arc<procraft_core::CanvasSession>) {
+    let kept = Arc::clone(session);
+    let thread = std::thread::Builder::new().name("procraft-keep-brushes".to_owned());
+    match thread.spawn(move || keep_brushes(&kept)) {
+        Ok(started) => {
+            let mut writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            writing.retain(|(.., w)| !w.is_finished());
+            writing.push((std::time::Instant::now(), false, started));
+        }
+        Err(e) => {
+            log::warn!("keeping the brushes on a thread of their own: {e}");
+            keep_brushes(session);
+        }
+    }
+}
+
 /// Waits for the files still being written.
 pub fn finish_writing() {
     let writing = std::mem::take(&mut *WRITING.lock().unwrap_or_else(|e| e.into_inner()));
@@ -232,6 +255,21 @@ pub fn finish_writing() {
 /// ([`tell_what_was_told`]).
 pub fn tell_later(title: &str, text: &str) {
     TOLD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_owned(), text.to_owned()));
+}
+
+/// Keeps `session`'s brushes in their folder. One that can't (the disk full, say) is told once,
+/// from the window's thread, and not again until they are kept once more.
+pub fn keep_brushes(session: &procraft_core::CanvasSession) {
+    static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if session.keep_brushes(brushes_dir()) {
+        FAILING.store(false, std::sync::atomic::Ordering::Relaxed);
+    } else if !FAILING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tell_later(
+            tr("Can't keep the brushes"),
+            tr("The brush library couldn't be kept. The disk may be full: brushes brought in or changed \
+             since are lost when ProCraft closes, unless some room is made."),
+        );
+    }
 }
 
 /// Shows the messages the writing threads left.
@@ -247,8 +285,8 @@ pub fn tell_what_was_told() {
 pub fn save_file(bytes: &[u8], name: &str, extension: &str, kind: &str) {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " _-".contains(c) { c } else { '_' }).collect();
     let safe = if safe.trim().is_empty() { "Brush".to_owned() } else { safe };
-    let Some(path) = FileDialog::new()
-        .set_title(format!("Share {kind}"))
+    let Some(path) = dialog()
+        .set_title(procraft_core::trf("Share {0}", &[("0", &kind)]))
         .add_filter(kind, &[extension])
         .set_file_name(format!("{safe}.{extension}"))
         .save_file()
@@ -257,18 +295,60 @@ pub fn save_file(bytes: &[u8], name: &str, extension: &str, kind: &str) {
     };
     // a file there already is replaced only once this one is written whole
     if let Err(e) = write_whole(&path, bytes) {
-        tell("Can't share", &e.to_string());
+        tell(tr("Can't share"), &e.to_string());
     }
 }
 
-/// A file the user picks (titled `title`), read whole, with its name.
-pub fn pick_file(title: &str) -> Option<(Vec<u8>, String)> {
-    let path = FileDialog::new().set_title(title).pick_file()?;
+/// A sound the user picks (titled `title`): a WAV file, read whole, with its name.
+pub fn pick_sound(title: &str) -> Option<(Vec<u8>, String)> {
+    let path = dialog().set_title(title).add_filter(tr("Sounds"), &["wav", "wave"]).pick_file()?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match std::fs::read(&path) {
         Ok(bytes) => Some((bytes, name)),
         Err(_) => {
-            say("This file could not be read.");
+            say(tr("This file could not be read."));
+            None
+        }
+    }
+}
+
+/// A folder the user picks (titled `title`) for a plugin's folder control: where it is, and its
+/// name.
+pub fn pick_plugin_folder(title: &str) -> Option<(String, String)> {
+    let path = dialog().set_title(title).pick_folder()?;
+    let name =
+        path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+    Some((path.to_string_lossy().into_owned(), name))
+}
+
+/// A picture the user picks (titled `title`), a PNG or a JPEG, read whole, with its name.
+pub fn pick_control_picture(title: &str) -> Option<(Vec<u8>, String)> {
+    let path = dialog().set_title(title).add_filter(tr("Pictures"), &["png", "jpg", "jpeg"]).pick_file()?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match std::fs::read(&path) {
+        Ok(bytes) => Some((bytes, name)),
+        Err(_) => {
+            say(tr("This file could not be read."));
+            None
+        }
+    }
+}
+
+/// A file the user picks (titled `title`), read whole, with its name.
+/// A file the user picks, and its name; none if they pick none.
+pub fn pick_path(title: &str) -> Option<(PathBuf, String)> {
+    let path = dialog().set_title(title).pick_file()?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Some((path, name))
+}
+
+pub fn pick_file(title: &str) -> Option<(Vec<u8>, String)> {
+    let path = dialog().set_title(title).pick_file()?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match std::fs::read(&path) {
+        Ok(bytes) => Some((bytes, name)),
+        Err(_) => {
+            say(tr("This file could not be read."));
             None
         }
     }
@@ -277,7 +357,7 @@ pub fn pick_file(title: &str) -> Option<(Vec<u8>, String)> {
 /// Says the canvas holds no more layers, and how many it holds.
 pub fn no_room(session: &CanvasSession) {
     let most = session.layer_stats().maximum;
-    tell("No room", &format!("This canvas holds at most {most} layers."));
+    tell(tr("No room"), &procraft_core::trf("This canvas holds at most {0} layers.", &[("0", &most)]));
 }
 
 /// Where the brush library, the brushes' choices and their sliders are kept.
@@ -310,29 +390,6 @@ pub fn keep_gestures(kept: &KeptGestures) {
     keep_text("gestures", &(lines.join("\n") + "\n"));
 }
 
-/// The brush colour and the one masks paint with as they were last left (hue, saturation and
-/// brightness, 0..1), if they were kept.
-pub fn kept_colours() -> Option<([f32; 3], [f32; 3])> {
-    let text = std::fs::read_to_string(app_dir().join("colour")).ok()?;
-    let v: Vec<f32> = text
-        .split_whitespace()
-        .filter_map(|t| t.parse::<f32>().ok())
-        .filter(|x| x.is_finite())
-        .map(|x| x.clamp(0.0, 1.0))
-        .collect();
-    match v[..] {
-        [h, s, b, mh, ms, mb] => Some(([h, s, b], [mh, ms, mb])),
-        [h, s, b] => Some(([h, s, b], [0.0; 3])),
-        _ => None,
-    }
-}
-
-pub fn keep_colours(brush: [f32; 3], mask: [f32; 3]) {
-    let [h, s, b] = brush;
-    let [mh, ms, mb] = mask;
-    keep_text("colour", &format!("{h} {s} {b} {mh} {ms} {mb}"));
-}
-
 /// The QuickMenu's buttons kept, as the core writes them.
 pub fn kept_quick_menu() -> Option<String> {
     std::fs::read_to_string(app_dir().join("quick_menu")).ok().map(|s| s.trim().to_owned())
@@ -363,8 +420,20 @@ pub fn keep_text(name: &str, text: &str) {
 /// renamed over it, so a write cut short leaves the last one.
 pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let next = path.with_extension("next");
-    std::fs::write(&next, bytes)?;
-    std::fs::rename(&next, path)
+    // (one cut short, the disk full, goes: it would only take room)
+    std::fs::write(&next, bytes).and_then(|()| std::fs::rename(&next, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&next);
+    })
+}
+
+/// The file `from` copied to `to` whole or not at all: beside it first, then renamed over it, so
+/// a copy cut short (the disk full) leaves nothing (or what was there) rather than a file that
+/// looks made.
+pub fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    let part = PathBuf::from(format!("{}.part", to.to_string_lossy()));
+    std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
 }
 
 /// A new artwork as `preset` says: its size, DPI, background and colour profile.
@@ -376,38 +445,64 @@ pub fn new_from_preset(preset: &CanvasPreset) -> Arc<CanvasSession> {
     session
 }
 
+/// The time-lapse settings `preset` gives a new artwork, kept in its folder `dir` before it opens.
+pub fn keep_preset_time_lapse(preset: &CanvasPreset, dir: &str) {
+    procraft_core::TimeLapse::new(dir.to_owned()).set_settings(procraft_core::TimeLapseSettings {
+        resolution: preset.time_lapse_resolution,
+        quality: preset.time_lapse_quality,
+        hevc: preset.time_lapse_hevc,
+    });
+}
+
+/// A new artwork saved into its gallery folder `dir` at once, on a thread of its own, as the
+/// tablets save one: it is in the gallery from the moment it is made, not only from its first
+/// change (the app may be ended before that is kept). One opened from the gallery is there
+/// already: nothing is done. The thread, if one was started.
+pub fn keep_new_artwork(session: &Arc<CanvasSession>, dir: &str) -> Option<std::thread::JoinHandle<()>> {
+    if Path::new(dir).join("artwork.json").exists() {
+        return None;
+    }
+    let (session, dir) = (Arc::clone(session), dir.to_owned());
+    let started = std::thread::Builder::new().name("first save".into()).spawn(move || {
+        if let Err(e) = session.save(dir) {
+            log::error!("saving a new artwork: {e}");
+        }
+    });
+    started.inspect_err(|e| log::error!("saving a new artwork: {e}")).ok()
+}
+
 /// A colour profile the user picks (an .icc file), added to those a canvas can be in; its name, or
 /// none (said so) if it isn't one.
 pub fn import_profile() -> Option<String> {
-    let path = FileDialog::new().set_title("Import").add_filter("Color profiles", &["icc", "icm"]).pick_file()?;
+    let path = dialog().set_title(tr("Import")).add_filter(tr("Color profiles"), &["icc", "icm"]).pick_file()?;
     let name = std::fs::read(path).ok().and_then(procraft_core::import_profile);
     if name.is_none() {
-        tell("Can't import", "This file isn't a color profile.");
+        tell(tr("Can't import"), tr("This file isn't a color profile."));
     }
     name
 }
 
+/// What a plugin file's name ends with: `.craft-plugin`, the names the other Craft apps gave it
+/// (read as the same), and ProCraft's old one.
+const PLUGIN_EXTENSIONS: [&str; 4] = ["craft-plugin", "procraft-plugin", "tooncraft-plugin", "procraftplugin"];
+
 /// Whether the file at `path` is a plugin, by its name.
 pub fn is_plugin_file(path: &Path) -> bool {
-    // (the old name too, from before the hyphen)
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("procraft-plugin") || e.eq_ignore_ascii_case("procraftplugin"))
+    // (the format's every name, and the old one from before the hyphen)
+    path.extension().is_some_and(|e| PLUGIN_EXTENSIONS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
 }
 
 /// A plugin file the user picks.
 pub fn pick_plugin() -> Option<PathBuf> {
-    FileDialog::new()
-        .set_title("Import")
-        .add_filter("ProCraft plugins", &["procraft-plugin", "procraftplugin"])
-        .pick_file()
+    dialog().set_title(tr("Import")).add_filter(tr("ProCraft plugins"), &PLUGIN_EXTENSIONS).pick_file()
 }
 
 /// A picture the user picks (PNG, JPEG, WebP, GIF, BMP or TIFF), to make a new artwork of
 /// ([`picture_artwork`]).
 pub fn pick_picture() -> Option<PathBuf> {
-    FileDialog::new()
-        .set_title("Photo")
-        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"])
+    dialog()
+        .set_title(tr("Photo"))
+        .add_filter(tr("Pictures"), &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"])
         .pick_file()
 }
 
@@ -445,7 +540,8 @@ pub fn is_palette_file(path: &Path) -> bool {
 /// The files the gallery's Import brings in, as the user picks them: an artwork or a model (as
 /// [`pick_artwork`] takes), palettes and brushes.
 pub fn pick_import() -> Option<Vec<PathBuf>> {
-    let brushes: Vec<&str> = ["brush", "brushset"].into_iter().chain(procraft_core::OTHER_BRUSH_EXTENSIONS).collect();
+    let brushes: Vec<&str> =
+        ["brush", "brushset", "brushlibrary"].into_iter().chain(procraft_core::OTHER_BRUSH_EXTENSIONS).collect();
     let more: Vec<&str> = PALETTE_EXTENSIONS.into_iter().chain(brushes).collect();
     pick_artwork_files(&more)
 }
@@ -475,7 +571,7 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
         "tiff",
     ];
     let all: Vec<&str> = artworks.iter().chain(more).copied().collect();
-    FileDialog::new().set_title("Import").add_filter("Artworks and models", &all).pick_files()
+    dialog().set_title(tr("Import")).add_filter(tr("Artworks and models"), &all).pick_files()
 }
 
 /// The artwork in the files `paths` (picked, or dropped on the gallery): a layered package, a
@@ -484,7 +580,10 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
 pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Option<PathBuf>)> {
     // a model among them takes the rest as the files picked with it
     if let Some(model) = paths.iter().find(|p| is_model_file(p)) {
-        return open_model(model, &paths).map(|s| (s, None)).map_err(|e| tell_later("Can't open the model", &e)).ok();
+        return open_model(model, &paths)
+            .map(|s| (s, None))
+            .map_err(|e| tell_later(tr("Can't open the model"), &e))
+            .ok();
     }
     let path = paths.into_iter().next()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -492,7 +591,7 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     // a model's artwork opens from where it is unpacked, and is kept as any new artwork is
     if procraft_core::zip_file_kind(path.to_string_lossy().into_owned()) == procraft_core::ZipKind::ModelArtwork {
         let opened = open_model_artwork(&path).map(|s| (s, None));
-        return opened.map_err(|e| tell_later("Can't open the model", &e)).ok();
+        return opened.map_err(|e| tell_later(tr("Can't open the model"), &e)).ok();
     }
     let opened = match extension.as_str() {
         "psd" | "psb" => open_psd(&path, &name),
@@ -509,7 +608,7 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     };
     // a package brings its time-lapse too
     let package = matches!(extension.as_str(), "procraft" | "procreate").then_some(path);
-    opened.map(|s| (s, package)).map_err(|e| tell_later("Can't open the file", &e)).ok()
+    opened.map(|s| (s, package)).map_err(|e| tell_later(tr("Can't open the file"), &e)).ok()
 }
 
 /// The model's artwork in file `path`, unpacked beside the other things opened from files.
@@ -518,9 +617,13 @@ fn open_model_artwork(path: &Path) -> Result<Arc<CanvasSession>, String> {
     let _ = std::fs::remove_dir_all(&work);
     let dir = work.to_string_lossy().into_owned();
     if !procraft_core::unpack_model_artwork(path.to_string_lossy().into_owned(), dir.clone()) {
-        return Err("This file can't be opened.".to_owned());
+        return Err(tr("This file can't be opened.").to_owned());
     }
     let opened = CanvasSession::open(dir).map_err(|e| e.to_string());
+    // its layers' files read before their folder goes (they are read as the canvas is made)
+    if let Ok(session) = &opened {
+        session.hold_opened_files();
+    }
     let _ = std::fs::remove_dir_all(&work);
     opened
 }
@@ -532,11 +635,11 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
     let (pages, artwork) = (work.join("pages"), work.join("artwork"));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&pages).map_err(|e| e.to_string())?;
-    let unreadable = || "This PDF can't be opened.".to_owned();
+    let unreadable = || tr("This PDF can't be opened.").to_owned();
     let opened = crate::pdf::draw_pages(path, &pages)
         .map_err(|e| {
             log::error!("drawing a PDF's pages: {e}");
-            if e.to_string() == crate::pdf::NO_POPPLER { crate::pdf::NO_POPPLER.to_owned() } else { unreadable() }
+            if e.to_string() == crate::pdf::NO_POPPLER { tr(crate::pdf::NO_POPPLER).to_owned() } else { unreadable() }
         })
         .and_then(|(count, w, h)| {
             let dir = artwork.to_string_lossy().into_owned();
@@ -549,10 +652,14 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
                 dir.clone(),
                 name.to_owned(),
             ) {
-                PagesOutcome::Imported => CanvasSession::open(dir).map_err(|e| e.to_string()),
-                PagesOutcome::TooManyPages { most } => {
-                    Err(format!("This PDF has more pages than a canvas its size can hold as layers ({most})."))
-                }
+                PagesOutcome::Imported => CanvasSession::open(dir).map_err(|e| e.to_string()).inspect(|s| {
+                    // its layers' files read before their folder goes
+                    s.hold_opened_files();
+                }),
+                PagesOutcome::TooManyPages { most } => Err(procraft_core::trf(
+                    "This PDF has more pages than a canvas its size can hold as layers ({0}).",
+                    &[("0", &most)],
+                )),
                 PagesOutcome::Unreadable => Err(unreadable()),
             }
         });
@@ -572,7 +679,7 @@ fn open_model(path: &Path, picked: &[PathBuf]) -> Result<Arc<CanvasSession>, Str
         .filter_map(|p| std::fs::read(p).ok().map(|bytes| ModelFile { name: file_name(p), bytes }))
         .collect();
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|n| !n.trim().is_empty());
-    let name = name.unwrap_or_else(|| "Untitled Artwork".to_owned());
+    let name = name.unwrap_or_else(|| tr("Untitled Artwork").to_owned());
     let session = CanvasSession::open_model(bytes, file_name(path), files, name, 0).map_err(|e| e.to_string())?;
     session.load_model_textures();
     Ok(session)
@@ -584,12 +691,20 @@ fn open_psd(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
     let _ = std::fs::remove_dir_all(&dir);
     let outcome = import_psd(path.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned(), name.to_owned());
     let opened = match outcome {
-        PsdOutcome::Imported => CanvasSession::open(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string()),
-        PsdOutcome::TooManyLayers { most } => Err(format!("It has more layers than a canvas its size holds ({most}).")),
-        PsdOutcome::Unsupported => {
-            Err("This kind of PSD isn't read (bitmap, indexed, Lab or 32 bits a channel).".into())
+        PsdOutcome::Imported => {
+            CanvasSession::open(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string()).inspect(|s| {
+                // its layers' files read before their folder goes (they are read as the canvas is made)
+                s.hold_opened_files();
+            })
         }
-        PsdOutcome::Unreadable => Err("It isn't a PSD, or it's damaged.".into()),
+        PsdOutcome::TooManyLayers { most } => {
+            Err(procraft_core::trf("It has more layers than a canvas its size holds ({0}).", &[("0", &most)]))
+        }
+        PsdOutcome::TooLarge => Err(tr("Its canvas is larger than this computer can hold.").into()),
+        PsdOutcome::Unsupported => {
+            Err(tr("This kind of PSD isn't read (bitmap, indexed, Lab or 32 bits a channel).").into())
+        }
+        PsdOutcome::Unreadable => Err(tr("It isn't a PSD, or it's damaged.").into()),
     };
     // the opened artwork holds its layers' files by now
     let _ = std::fs::remove_dir_all(&dir);
@@ -639,9 +754,9 @@ pub fn read_png(path: &Path) -> Result<ThumbnailImage, String> {
 
 /// Shows the app's name and version.
 pub fn about() {
-    MessageDialog::new()
+    message()
         .set_level(MessageLevel::Info)
-        .set_title("ProCraft")
+        .set_title(tr("ProCraft"))
         .set_description(format!("Version {}", env!("PROCRAFT_VERSION")))
         .show();
 }
@@ -653,9 +768,9 @@ pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
     let path = match ui.path.clone().filter(|_| !ask) {
         Some(p) => p,
         None => {
-            let Some(p) = FileDialog::new()
-                .set_title("Save")
-                .add_filter("ProCraft artwork", &["procraft"])
+            let Some(p) = dialog()
+                .set_title(tr("Save"))
+                .add_filter(tr("ProCraft artwork"), &["procraft"])
                 .set_file_name(format!("{}.procraft", session.name()))
                 .save_file()
             else {
@@ -676,6 +791,115 @@ pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
 
 /// Writes the artwork as `format` where the user picks, its card showing how far it has come;
 /// cancelled, nothing is left there.
+/// The app's window, which the file dialogs belong to, and the thread that runs it.
+static DIALOG_PARENT: std::sync::OnceLock<(Arc<winit::window::Window>, std::thread::ThreadId)> =
+    std::sync::OnceLock::new();
+
+/// The app's `window`, once it is made (on its own thread): the file dialogs open over it from
+/// then on.
+pub fn dialogs_over(window: &Arc<winit::window::Window>) {
+    let _ = DIALOG_PARENT.set((Arc::clone(window), std::thread::current().id()));
+}
+
+/// The app's window, if this is the thread that runs it: a dialog owned by it from any other
+/// thread could wait on that thread while it waits on the dialog.
+#[cfg(windows)]
+fn dialog_parent() -> Option<&'static winit::window::Window> {
+    let (window, thread) = DIALOG_PARENT.get()?;
+    if *thread != std::thread::current().id() {
+        // unowned, it may open behind the window (full screen most of all): said, to be found
+        log::warn!("a dialog opened off the window's thread belongs to no window");
+        return None;
+    }
+    Some(&**window)
+}
+
+/// The app's window as Windows names it, if this is the thread that runs it: what a shell
+/// operation asks (the Recycle Bin's, see `trash.rs`) opens over it.
+#[cfg(windows)]
+pub fn dialog_window() -> Option<windows::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = dialog_parent()?;
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut core::ffi::c_void))
+}
+
+/// A file dialog. On Windows it belongs to the app's window, so it opens in front of it (full
+/// screen too) and the window waits behind it, never left blocked on a dialog that opened unseen
+/// behind it.
+pub fn dialog() -> FileDialog {
+    let dialog = FileDialog::new();
+    #[cfg(windows)]
+    if let Some(window) = dialog_parent() {
+        return dialog.set_parent(window);
+    }
+    dialog
+}
+
+/// The name the log to share is saved under to begin with.
+const SHARED_LOG: &str = "procraft-log.txt";
+
+/// What is said when the log couldn't be made ready to share (the storage full, say).
+const LOG_NOT_READY: &str = procraft_core::message!("The log couldn't be made ready to share.");
+
+/// Share log, as the tablet's (Help's, and the one in the question about an artwork whose opening
+/// closed the app): this run's log and the run before's, with the GPU start record, saved as one
+/// text file where the person picks in the save dialog (`procraft-log.txt` in the Downloads folder
+/// to begin with), then shown in its folder to send on; said once if it couldn't be saved.
+pub fn share_log() {
+    let app = app_dir();
+    let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
+    let picked = dialog()
+        .set_title(procraft_core::tr("Share Log"))
+        .set_directory(log_share_folder(&app, home.as_deref().map(Path::new)))
+        .set_file_name(SHARED_LOG)
+        .add_filter(procraft_core::tr("Text"), &["txt"])
+        .save_file();
+    let Some(to) = picked else { return };
+    if save_log_to_share(&app, &to) {
+        log::info!("the log to share saved");
+        reveal(&to);
+    } else {
+        say(procraft_core::tr(LOG_NOT_READY));
+    }
+}
+
+/// Where the save dialog of the log to share begins: the Downloads folder in `home`, if there is
+/// one, else `app` (the app's folder, beside the logs).
+fn log_share_folder(app: &Path, home: Option<&Path>) -> PathBuf {
+    home.map(|home| home.join("Downloads")).filter(|d| d.is_dir()).unwrap_or_else(|| app.to_path_buf())
+}
+
+/// Saves the log to share from the logs in `app` (the app's folder) whole at `to`; whether it was.
+fn save_log_to_share(app: &Path, to: &Path) -> bool {
+    procraft_core::write_log_to_share(app.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())
+}
+
+/// Shows the file at `path` in the system's file manager (its folder, on Linux), for the person to
+/// send it on.
+pub fn reveal(path: &Path) {
+    let shown = if cfg!(windows) {
+        std::process::Command::new("explorer").arg("/select,").arg(path).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-R").arg(path).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()
+    };
+    if let Err(e) = shown {
+        log::warn!("showing the log: {e}");
+    }
+}
+
+/// A message box, belonging to the app's window as [`dialog`]s do.
+fn message() -> MessageDialog {
+    let message = MessageDialog::new();
+    #[cfg(windows)]
+    if let Some(window) = dialog_parent() {
+        return message.set_parent(window);
+    }
+    message
+}
+
 pub fn export(
     session: &Arc<CanvasSession>,
     format: Format,
@@ -688,9 +912,12 @@ pub fn export(
     }
     // each layer (or a model's texture set) a PNG file, in a folder the user picks
     if matches!(format, Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelTextures) {
-        let title =
-            if format == Format::ModelTextures { "Share textures as PNG files" } else { "Share layers as PNG files" };
-        let Some(dir) = FileDialog::new().set_title(title).pick_folder() else { return };
+        let title = if format == Format::ModelTextures {
+            tr("Share textures as PNG files")
+        } else {
+            tr("Share layers as PNG files")
+        };
+        let Some(dir) = dialog().set_title(title).pick_folder() else { return };
         let dir = dir.to_string_lossy().into_owned();
         writing(session, card, "Can't share", move |session| {
             match format {
@@ -702,8 +929,8 @@ pub fn export(
         });
         return;
     }
-    let Some(path) = FileDialog::new()
-        .set_title(format!("Export {}", format.name()))
+    let Some(path) = dialog()
+        .set_title(procraft_core::trf("Export {0}", &[("0", &format.name())]))
         .add_filter(format.name(), &[format.extension()])
         .set_file_name(format!("{}.{}", export_file_name(session.name(), format.package()), format.extension()))
         .save_file()
@@ -712,14 +939,16 @@ pub fn export(
     };
     let path = with_extension(path, format.extension());
     let artwork = dir.map(str::to_owned);
-    let time_lapse = dir.map(crate::timelapse::for_package);
     writing(session, card, "Can't export", move |session| {
         // written beside it first, so a cancelled export leaves what was there as it was
         let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
         let at = part.to_string_lossy().into_owned();
         match format {
             Format::ModelArtwork => session.export_model_artwork(artwork.unwrap_or_default(), at),
-            Format::Procraft | Format::Package => session.export_package(at, seed(), time_lapse),
+            Format::Procraft | Format::Package => {
+                let time_lapse = artwork.as_deref().map(crate::timelapse::for_package);
+                session.export_package(at, seed(), time_lapse)
+            }
             Format::Psd => session.export_psd(at),
             Format::Pdf => session.export_pdf(at, false, pdf_quality),
             Format::LayersPdf => session.export_pdf(at, true, pdf_quality),
@@ -731,8 +960,35 @@ pub fn export(
             Format::ModelUsdz => session.export_model_usdz(at),
             Format::ModelRender => session.export_model_render(at, false),
             Format::ModelTiff => session.export_model_tiff(at),
+            Format::Svg => session.export_svg(at),
             Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelTextures => Ok(()),
         }?;
+        Ok(vec![part])
+    });
+}
+
+/// Writes the file plugin export `key` makes of the artwork's layers where the user picks, as
+/// [`export`] writes the app's own.
+pub fn export_plugin(session: &Arc<CanvasSession>, key: &str, card: &mut crate::export_card::ExportCard) {
+    if card.busy() {
+        return;
+    }
+    let Some(export) = session.plugin_exports().into_iter().find(|e| e.key == key) else { return };
+    let extension = export.extension.clone();
+    let Some(path) = dialog()
+        .set_title(procraft_core::trf("Export {0}", &[("0", &export.label)]))
+        .add_filter(export.label.as_str(), &[extension.as_str()])
+        .set_file_name(format!("{}.{extension}", export_file_name(session.name(), false)))
+        .save_file()
+    else {
+        return;
+    };
+    let path = with_extension(path, &extension);
+    let key = key.to_owned();
+    writing(session, card, "Can't export", move |session| {
+        // written beside it first, so a cancelled export leaves what was there as it was
+        let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
+        session.export_plugin(key, part.to_string_lossy().into_owned())?;
         Ok(vec![part])
     });
 }
@@ -749,10 +1005,17 @@ fn writing(
 ) {
     session.reset_export_progress();
     let following = Arc::clone(session);
-    let exporting = card.start(move || following.export_progress());
+    let stopping = Arc::clone(session);
+    let exporting = card.start_stopping(move || following.export_progress(), move || stopping.cancel_export());
     let session = Arc::clone(session);
     write_meanwhile(true, move || {
-        let written = write(&session);
+        // a panic on the way (the GPU's driver, or wgpu on a device lost) is said as any failure,
+        // the card let go, not left turning
+        let written =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&session))).unwrap_or_else(|panic| {
+                let reason = format!("it stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
+                Err(procraft_core::MobileError::File { reason })
+            });
         let placed = written.map_err(|e| e.to_string()).and_then(|files| place_written(&files, exporting.cancelled()));
         match placed {
             Ok(made) => exporting.ended(made),
@@ -801,8 +1064,8 @@ pub fn share_artworks(
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
     let targets: Vec<(procraft_core::GalleryArtwork, PathBuf)> = if let [one] = list {
-        let Some(path) = FileDialog::new()
-            .set_title(format!("Share {}", format.name()))
+        let Some(path) = dialog()
+            .set_title(procraft_core::trf("Share {0}", &[("0", &format.name())]))
             .add_filter(format.name(), &[extension])
             .set_file_name(format!("{}.{extension}", file_name(&one.name)))
             .save_file()
@@ -811,7 +1074,8 @@ pub fn share_artworks(
         };
         vec![(one.clone(), with_extension(path, extension))]
     } else {
-        let Some(dir) = FileDialog::new().set_title(format!("Share as {}", format.name())).pick_folder() else {
+        let Some(dir) = dialog().set_title(procraft_core::trf("Share as {0}", &[("0", &format.name())])).pick_folder()
+        else {
             return;
         };
         let mut used = std::collections::HashSet::new();
@@ -831,7 +1095,12 @@ pub fn share_artworks(
     // window drawing on meanwhile; each beside where it goes until all are made
     let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let following = Arc::clone(&done);
-    let exporting = card.start(move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
+    let open = OpenToExport::default();
+    let stopping = open.clone();
+    let exporting = card.start_stopping(
+        move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)),
+        move || stopping.cancel(),
+    );
     let count = targets.len().max(1);
     write_meanwhile(false, move || {
         let mut written = Vec::new();
@@ -840,11 +1109,19 @@ pub fn share_artworks(
                 break;
             }
             let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
-            if let Err(e) = write_artwork(&a, format, &part.to_string_lossy(), pdf_quality) {
-                // those made before it are kept, as before
-                let _ = place_written(&written, false);
+            if let Err(e) = write_artwork_open(&a, format, &part.to_string_lossy(), pdf_quality, &open) {
+                // those made before it are kept, as before (unless it was Cancel that stopped it)
+                let cancelled = exporting.cancelled();
+                if let Err(placed) = place_written(&written, cancelled) {
+                    log::warn!(
+                        "sharing from the gallery: what was made before {} couldn't be put in place: {placed}",
+                        a.name
+                    );
+                }
                 exporting.ended(false);
-                tell_later("Can't share", &format!("{}: {e}", a.name));
+                if !cancelled {
+                    tell_later(tr("Can't share"), &format!("{}: {e}", a.name));
+                }
                 return;
             }
             written.push(part);
@@ -855,10 +1132,111 @@ pub fn share_artworks(
             Ok(made) => exporting.ended(made),
             Err(e) => {
                 exporting.ended(false);
-                tell_later("Can't share", &e);
+                tell_later(tr("Can't share"), &e);
             }
         }
     });
+}
+
+/// Artworks from the gallery as one PDF where the user picks (first named `group`): a page for
+/// each in their order, each its artwork's picture at its own size, kept at `quality`. One alone
+/// is shared as [`share_artworks`] shares it. `card` shows the pages made, an artwork at a time;
+/// cancelled, nothing is left where it was going.
+pub fn share_pdf(
+    list: &[procraft_core::GalleryArtwork],
+    quality: u8,
+    group: &str,
+    card: &mut crate::export_card::ExportCard,
+) {
+    if list.len() < 2 {
+        share_artworks(list, Format::Pdf, quality, card);
+        return;
+    }
+    if card.busy() {
+        return;
+    }
+    let Some(path) = dialog()
+        .set_title(procraft_core::trf("Share {0}", &[("0", &Format::Pdf.name())]))
+        .add_filter(Format::Pdf.name(), &["pdf"])
+        .set_file_name(format!("{}.pdf", export_file_name(group.to_owned(), false)))
+        .save_file()
+    else {
+        return;
+    };
+    let path = with_extension(path, "pdf").to_string_lossy().into_owned();
+    let list = list.to_vec();
+    // written on a thread of its own (each artwork opened on a device of its own takes seconds),
+    // a page at a time beside where it goes until all are in
+    let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let following = Arc::clone(&done);
+    let open = OpenToExport::default();
+    let stopping = open.clone();
+    let exporting = card.start_stopping(
+        move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)),
+        move || stopping.cancel(),
+    );
+    write_meanwhile(false, move || {
+        let count = list.len() as f32;
+        let written = (|| -> Result<bool, String> {
+            let book = procraft_core::PdfBook::create(path, quality).map_err(|e| e.to_string())?;
+            for (i, a) in list.iter().enumerate() {
+                // left unfinished, the book leaves nothing
+                if exporting.cancelled() {
+                    return Ok(false);
+                }
+                let s = CanvasSession::open(a.dir.clone()).map_err(|e| format!("{}: {e}", a.name))?;
+                open.opened(Some(&s));
+                let added = if s.prepare_offscreen() {
+                    book.add(Arc::clone(&s)).map_err(|e| format!("{}: {e}", a.name))
+                } else {
+                    Err(procraft_core::trf("{0}: There's no GPU device to draw it with.", &[("0", &a.name)]))
+                };
+                open.opened(None);
+                added?;
+                let progress = (i + 1) as f32 / count;
+                done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            book.finish().map_err(|e| e.to_string())?;
+            Ok(true)
+        })();
+        match written {
+            Ok(made) => exporting.ended(made),
+            Err(e) => {
+                exporting.ended(false);
+                if !exporting.cancelled() {
+                    tell_later(tr("Can't share"), &e);
+                }
+            }
+        }
+    });
+}
+
+/// The gallery's artwork being written for a share, opened just for it, so the card's Cancel
+/// reaches it (it stopped only between artworks, the one being written going on to its end).
+#[derive(Clone, Default)]
+struct OpenToExport(Arc<std::sync::Mutex<(Option<Arc<CanvasSession>>, bool)>>);
+
+impl OpenToExport {
+    /// The artwork being written now (none: it is closed); one opened after a Cancel stops at once.
+    fn opened(&self, s: Option<&Arc<CanvasSession>>) {
+        let mut open = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.0 = s.cloned();
+        if let Some(s) = s {
+            // (made ready first: a Cancel from here stops it as it begins)
+            s.reset_export_progress();
+            if open.1 {
+                s.cancel_export();
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        let mut open = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.1 = true;
+        if let Some(s) = &open.0 {
+            s.cancel_export();
+        }
+    }
 }
 
 /// The artwork `a` from the gallery written as `format` at `path` (a PDF's pictures at
@@ -869,22 +1247,38 @@ pub fn write_artwork(
     path: &str,
     pdf_quality: u8,
 ) -> Result<(), String> {
+    write_artwork_open(a, format, path, pdf_quality, &OpenToExport::default())
+}
+
+/// [`write_artwork`], the artwork told to `open` while it is written (for Cancel).
+fn write_artwork_open(
+    a: &procraft_core::GalleryArtwork,
+    format: Format,
+    path: &str,
+    pdf_quality: u8,
+    open: &OpenToExport,
+) -> Result<(), String> {
     let path = path.to_owned();
     let s = CanvasSession::open(a.dir.clone()).map_err(|e| e.to_string())?;
-    if !s.prepare_offscreen() {
-        return Err("There's no GPU device to draw it with.".to_owned());
-    }
-    match format {
-        Format::Procraft | Format::Package => {
-            s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir)))
+    open.opened(Some(&s));
+    let written = (|| {
+        if !s.prepare_offscreen() {
+            return Err(tr("There's no GPU device to draw it with.").to_owned());
         }
-        Format::Psd => s.export_psd(path),
-        Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality),
-        Format::Tiff => s.export_tiff(path),
-        Format::Jpeg => s.export_jpeg(path),
-        _ => s.export_png(path),
-    }
-    .map_err(|e| e.to_string())
+        match format {
+            Format::Procraft | Format::Package => {
+                s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir)))
+            }
+            Format::Psd => s.export_psd(path),
+            Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality),
+            Format::Tiff => s.export_tiff(path),
+            Format::Jpeg => s.export_jpeg(path),
+            _ => s.export_png(path),
+        }
+        .map_err(|e| e.to_string())
+    })();
+    open.opened(None);
+    written
 }
 
 /// What an artwork dragged out of the gallery becomes, by Drag and Drop export's preferred file
@@ -933,12 +1327,184 @@ fn seed() -> u64 {
 mod tests {
     use super::*;
 
+    /// Every file dialog and message box the app opens is made by `dialog()` or `message()`, so
+    /// each belongs to the app's window: opened from anywhere else (an export's Save dialog in
+    /// full screen above all), one could open behind the window, unseen, the app waiting on it.
+    #[test]
+    fn every_dialog_is_made_where_it_is_given_the_window() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut made = Vec::new();
+        while let Some(at) = files.pop() {
+            for entry in std::fs::read_dir(&at).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    files.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                // the app's code, not its tests (this one names them)
+                let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+                for (n, line) in code.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    let names = ["FileDialog::new", "MessageDialog::new", "AsyncFileDialog", "AsyncMessageDialog"];
+                    if names.iter().any(|name| code.contains(name)) {
+                        made.push(format!("{}:{}", path.file_name().unwrap().to_string_lossy(), n + 1));
+                    }
+                }
+            }
+        }
+        made.sort();
+        // the two in this file: `dialog()`'s and `message()`'s
+        assert_eq!(made.len(), 2, "{made:?}");
+        assert!(made.iter().all(|m| m.starts_with("files.rs:")), "{made:?}");
+        let here = include_str!("files.rs").replace("\r\n", "\n");
+        for (made_by, name) in [
+            ("pub fn dialog() -> FileDialog {", "FileDialog::new()"),
+            ("fn message() -> MessageDialog {", "MessageDialog::new()"),
+        ] {
+            let body = here.split(made_by).nth(1).expect(made_by);
+            let body = &body[..body.find("\n}").expect("its end")];
+            assert!(body.contains(name) && body.contains(".set_parent(window)"), "{made_by}");
+        }
+    }
+
+    /// A file made copied where the person picks is there whole, or not at all: a copy that can't
+    /// be put in place leaves nothing begun beside it (it wrote straight over the place before,
+    /// and one cut short looked made).
+    #[test]
+    fn a_copy_is_whole_or_leaves_nothing() {
+        let dir = folder("copy-whole");
+        let from = dir.join("made.mp4");
+        std::fs::write(&from, [1u8, 2, 3]).unwrap();
+        let to = dir.join("picked.mp4");
+        copy_whole(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), [1, 2, 3]);
+        // a place that can't take it (a folder there): nothing left beside it
+        let taken = dir.join("a folder.mp4");
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        assert!(copy_whole(&from, &taken).is_err());
+        let left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left.iter().any(|n| n.ends_with(".part")), "{left:?}");
+    }
+
+    #[test]
+    fn a_new_artwork_records_its_time_lapse_as_its_preset_says() {
+        let dir = folder("preset-time-lapse");
+        let mut preset = procraft_core::standard_presets().remove(0);
+        (preset.time_lapse_resolution, preset.time_lapse_quality, preset.time_lapse_hevc) = (2, 3, true);
+        keep_preset_time_lapse(&preset, &dir.to_string_lossy());
+        let settings = procraft_core::TimeLapse::new(dir.to_string_lossy().into_owned()).settings();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(settings, procraft_core::TimeLapseSettings { resolution: 2, quality: 3, hevc: true });
+    }
+
+    /// A new artwork is in the gallery from the moment it is made, with nothing painted yet (the
+    /// app ended before a change is kept loses nothing of it); one already saved isn't saved again.
+    #[test]
+    fn a_new_artwork_is_in_the_gallery_from_the_start() {
+        let root = folder("new-artwork");
+        let store = procraft_core::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let mut made = Vec::new();
+        for n in 0..5 {
+            let session = CanvasSession::new(64 + n, 48);
+            let dir = store.new_folder(None);
+            keep_new_artwork(&session, &dir).expect("saved on a thread").join().unwrap();
+            assert!(keep_new_artwork(&session, &dir).is_none(), "saved once");
+            made.push(dir);
+        }
+        let shown: Vec<String> = store
+            .list(None)
+            .into_iter()
+            .filter_map(|e| match e {
+                procraft_core::GalleryEntry::Artwork { artwork } => Some(artwork.dir),
+                procraft_core::GalleryEntry::Stack { .. } => None,
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        println!("new artworks made: {}, in the gallery: {}", made.len(), shown.len());
+        made.sort();
+        let mut shown = shown;
+        shown.sort();
+        assert_eq!(shown, made);
+    }
+
     #[test]
     fn a_message_has_other_ways_of_showing_with_its_words_in_each() {
         let ways = other_dialogs("No drawing", "no GPU");
         assert_eq!(ways.map(|(program, _)| program), ["kdialog", "xmessage", "notify-send"]);
         for (_, args) in other_dialogs("No drawing", "no GPU") {
             assert!(args.iter().any(|a| a.contains("no GPU")), "{args:?}");
+        }
+    }
+
+    /// Share log saves both runs' logs and the GPU start record whole into one file, its dialog
+    /// beginning in the Downloads folder (beside the logs when there is none), and it says so when
+    /// it can't be saved.
+    #[test]
+    fn share_log_saves_both_logs_and_the_gpu_start_record_in_one_file() {
+        let app = folder("share-log-app");
+        std::fs::write(
+            app.join("procraft.log"),
+            "this run's line
+",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("procraft-previous.log"),
+            "the run before's line
+",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("gpu-start.txt"),
+            "3 drew
+",
+        )
+        .unwrap();
+        let home = folder("share-log-home");
+        // no Downloads folder: beside the logs; then the Downloads folder
+        assert_eq!(log_share_folder(&app, Some(&home)), app);
+        assert_eq!(log_share_folder(&app, None), app);
+        let downloads = home.join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        assert_eq!(log_share_folder(&app, Some(&home)), downloads);
+        let to = downloads.join(SHARED_LOG);
+        assert!(save_log_to_share(&app, &to));
+        let text = std::fs::read_to_string(&to).unwrap();
+        for part in [
+            "GPU start record (gpu-start.txt): 3 drew",
+            "===== This run (procraft.log) =====
+this run's line
+",
+            "===== The run before (procraft-previous.log) =====
+the run before's line
+",
+        ] {
+            assert!(text.contains(part), "{part:?} not in {text}");
+        }
+        // saved whole: nothing left beside it
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 1);
+        // saved again over the last one
+        std::fs::write(
+            app.join("procraft.log"),
+            "a later line
+",
+        )
+        .unwrap();
+        assert!(save_log_to_share(&app, &to));
+        assert!(std::fs::read_to_string(&to).unwrap().contains("a later line"));
+        // a place it can't be saved (a file where its folder goes): not saved, to be said
+        let blocked = home.join("a file");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(!save_log_to_share(&app, &blocked.join(SHARED_LOG)));
+        for dir in [app, home] {
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
