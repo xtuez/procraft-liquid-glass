@@ -373,21 +373,37 @@ fun AdjustmentsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier 
                 Text(tr("Adjustments"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
+        val adjScroll = rememberScrollState()
         Column(
-            Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp),
+            Modifier.holdDragAutoScroll("panel_adjustments", adjScroll).kineticVerticalScroll(adjScroll).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (showFilters) {
-                if (filters.isNotEmpty()) MenuGroup(filters) { filter -> MenuRow(filter.name) { vm.startPluginFilter(filter) } }
-                if (actions.isNotEmpty()) MenuGroup(actions) { action -> MenuRow(action.label) { vm.runPluginAction(action.key) } }
+                if (filters.isNotEmpty()) MenuGroup(filters) { filter ->
+                    Box(Modifier.fillMaxWidth().holdDragHighlight("adj_f_${filter.name}", "panel_adjustments", 0.dp) { vm.startPluginFilter(filter) }) {
+                        MenuRow(filter.name) { vm.startPluginFilter(filter) }
+                    }
+                }
+                if (actions.isNotEmpty()) MenuGroup(actions) { action ->
+                    Box(Modifier.fillMaxWidth().holdDragHighlight("adj_a_${action.key}", "panel_adjustments", 0.dp) { vm.runPluginAction(action.key) }) {
+                        MenuRow(action.label) { vm.runPluginAction(action.key) }
+                    }
+                }
             } else {
                 for (group in Adjustment.groups) {
-                    MenuGroup(group) { a -> MenuRow(a.label) { vm.startAdjustment(a) } }
+                    MenuGroup(group) { a ->
+                        Box(Modifier.fillMaxWidth().holdDragHighlight("adj_${a.name}", "panel_adjustments", 0.dp) { vm.startAdjustment(a) }) {
+                            MenuRow(a.label) { vm.startAdjustment(a) }
+                        }
+                    }
                 }
                 if (filters.isNotEmpty() || actions.isNotEmpty()) {
-                    MenuGroup(listOf(tr("Plugins"))) { label -> MenuRow(label) { showFilters = true } }
+                    MenuGroup(listOf(tr("Plugins"))) { label ->
+                        Box(Modifier.fillMaxWidth().holdDragHighlight("adj_plugins", "panel_adjustments", 0.dp, closeOnCommit = false) { showFilters = true }) {
+                            MenuRow(label) { showFilters = true }
+                        }
+                    }
                 }
-
             }
         }
     }

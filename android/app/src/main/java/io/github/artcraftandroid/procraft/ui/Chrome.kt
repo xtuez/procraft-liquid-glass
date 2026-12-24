@@ -216,9 +216,9 @@ private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean)
             Text(tr("Gallery"), color = Pc.BarText, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
         }
     }
-    ActionButton(PcIcons.Actions, tr("Actions"), fit.button, selected = vm.panel == Panel.ACTIONS, upright = upright) { vm.toggle(Panel.ACTIONS) }
-    ActionButton(PcIcons.ShapeTool, tr("Shapes"), fit.button, selected = vm.shapeToolActive || vm.panel == Panel.SHAPE_TOOL, glyph = 32.dp, upright = upright, rotation = -45f) { vm.shapeToolPressed() }
-    ActionButton(PcIcons.Adjustments, tr("Adjustments"), fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring, upright = upright) { vm.adjustmentsPressed() }
+    ActionButton(PcIcons.Actions, tr("Actions"), fit.button, selected = vm.panel == Panel.ACTIONS, upright = upright, panelGroup = "panel_actions", dragOpen = { if (vm.panel != Panel.ACTIONS) vm.toggle(Panel.ACTIONS) }, dragDismiss = { if (vm.panel == Panel.ACTIONS) vm.toggle(Panel.ACTIONS) }) { vm.toggle(Panel.ACTIONS) }
+    ActionButton(PcIcons.ShapeTool, tr("Shapes"), fit.button, selected = vm.shapeToolActive || vm.panel == Panel.SHAPE_TOOL, glyph = 32.dp, upright = upright, rotation = -45f, panelGroup = "panel_shapes", dragOpen = { if (vm.panel != Panel.SHAPE_TOOL) vm.shapeToolPressed() }, dragDismiss = { if (vm.panel == Panel.SHAPE_TOOL) vm.toggle(Panel.SHAPE_TOOL) }) { vm.shapeToolPressed() }
+    ActionButton(PcIcons.Adjustments, tr("Adjustments"), fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring, upright = upright, panelGroup = "panel_adjustments", dragOpen = { if (vm.panel != Panel.ADJUSTMENTS) vm.adjustmentsPressed() }, dragDismiss = { if (vm.panel == Panel.ADJUSTMENTS) vm.toggle(Panel.ADJUSTMENTS) }) { vm.adjustmentsPressed() }
     // lit while the selection tool is open, or while something is selected; held, it selects
     // again the selection last made
     ActionButton(
@@ -258,10 +258,10 @@ private fun ToolButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
     ToolButton(PcIcons.Erase, tr("Erase"), fit.button, selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.ERASE, onHold = { vm.toolHeld(ToolKind.ERASE) }, upright = upright) {
         vm.toolPressed(ToolKind.ERASE)
     }
-    ToolButton(PcIcons.SpecialPen, tr("Special Pen"), fit.button, selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN, upright = upright) {
+    ToolButton(PcIcons.SpecialPen, tr("Special Pen"), fit.button, selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN, upright = upright, panelGroup = "panel_special_pen", dragOpen = { if (vm.panel != Panel.SPECIAL_PEN) vm.specialPenPressed() }, dragDismiss = { if (vm.panel == Panel.SPECIAL_PEN) vm.toggle(Panel.SPECIAL_PEN) }) {
         vm.specialPenPressed()
     }
-    ToolButton(PcIcons.Layers, tr("Layers"), fit.button, selected = vm.panel == Panel.LAYERS, upright = upright) { vm.toggle(Panel.LAYERS) }
+    ToolButton(PcIcons.Layers, tr("Layers"), fit.button, selected = vm.panel == Panel.LAYERS, upright = upright, panelGroup = "panel_layers", dragOpen = { if (vm.panel != Panel.LAYERS) vm.toggle(Panel.LAYERS) }, dragDismiss = { if (vm.panel == Panel.LAYERS) vm.toggle(Panel.LAYERS) }) { vm.toggle(Panel.LAYERS) }
     ColorButton(vm, fit.button, upright)
 }
 
@@ -359,11 +359,25 @@ private fun ActionButton(
     upright: Boolean = false,
     rotation: Float = 0f,
     onHold: (() -> Unit)? = null,
+    panelGroup: String? = null,
+    dragOpen: (() -> Unit)? = null,
+    dragDismiss: (() -> Unit)? = null,
     onClick: () -> Unit = {},
 ) {
     val lit = animateHighlight(selected)
     val k = Pc.barGlyphScale(width)
-    val touch = if (onHold != null) Modifier.tapOrHold(onClick, onHold) else Modifier.tap(onClick = onClick)
+    val triggerId = "btn_act_$label"
+    val groupId = panelGroup ?: triggerId
+    val touch = Modifier
+        .jellyButton(triggerId)
+        .holdDragTrigger(
+            triggerId = triggerId,
+            groupId = groupId,
+            onTap = onClick,
+            onDragOpen = dragOpen,
+            onDragDismiss = dragDismiss,
+            onStationaryHold = onHold,
+        )
     Box(Modifier.buttonSize(width, upright).then(touch), contentAlignment = Alignment.Center) {
         // the glyphs are drawn in a 44 frame, shown [glyph] across (most 36)
         Icon(
@@ -384,8 +398,31 @@ private fun Modifier.tapOrHold(onClick: () -> Unit, onHold: () -> Unit): Modifie
 
 /** A tool button: tapped, the tool (or its brushes); held ([onHold]), it takes the current brush. */
 @Composable
-private fun ToolButton(icon: ImageVector, label: String, width: Dp, selected: Boolean, onHold: (() -> Unit)? = null, upright: Boolean = false, rotation: Float = 0f, onClick: () -> Unit) {
-    val touch = if (onHold != null) Modifier.tapOrHold(onClick, onHold) else Modifier.tap(onClick = onClick)
+private fun ToolButton(
+    icon: ImageVector,
+    label: String,
+    width: Dp,
+    selected: Boolean,
+    onHold: (() -> Unit)? = null,
+    upright: Boolean = false,
+    rotation: Float = 0f,
+    panelGroup: String? = null,
+    dragOpen: (() -> Unit)? = null,
+    dragDismiss: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    val triggerId = "btn_tool_$label"
+    val groupId = panelGroup ?: "panel_brushes"
+    val touch = Modifier
+        .jellyButton(triggerId)
+        .holdDragTrigger(
+            triggerId = triggerId,
+            groupId = groupId,
+            onTap = onClick,
+            onDragOpen = dragOpen ?: onClick,
+            onDragDismiss = dragDismiss,
+            onStationaryHold = onHold,
+        )
     Box(Modifier.buttonSize(width, upright).then(touch), contentAlignment = Alignment.Center) {
         Icon(
             icon,
@@ -618,7 +655,9 @@ fun SideBar(
                         which,
                         Modifier
                             .offset(x(SliderLeft + Pc.SliderWidth + SliderPanelGap, SliderPanelSide), top - SliderPanelRise)
-                            .liquidGlassMorph(morph = anchored, corner = 24.dp, solidFallbackFill = if (Pc.disableLiquidGlass) SliderPanelFill else null)
+                            .wrapContentSize(Alignment.TopStart, unbounded = true)
+                            .size(SliderPanelSide)
+                            .liquidGlassMorph(morph = anchored, corner = 22.dp, solidFallbackFill = if (Pc.disableLiquidGlass) SliderPanelFill else null)
                             .then(if (!sliderPanelOpen) Modifier.takingNoTouches() else Modifier),
                         gone = { 0f },
                         right = right,
@@ -692,20 +731,25 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
     val side = (radius * 2f).roundToInt().coerceAtLeast(2)
     val stamp = androidx.compose.runtime.remember(vm.size, side) { vm.brushStamp(side) }
     
+    val morphing = LocalLiquidMorph.current?.let { !it.isSettled } == true
     val panelMod = if (Pc.disableLiquidGlass) {
-        Modifier
-            .shadow(4.dp, RoundedCornerShape(22.dp))
-            .clip(RoundedCornerShape(22.dp))
-            .background(SliderPanelFill)
-            .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp))
+        if (morphing) {
+            Modifier
+        } else {
+            Modifier
+                .shadow(4.dp, RoundedCornerShape(22.dp))
+                .clip(RoundedCornerShape(22.dp))
+                .background(SliderPanelFill)
+                .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp))
+        }
     } else {
         Modifier
             .then(rememberFrost(22.dp, BarGlass(shown = 1f - gone().coerceIn(0f, 1f))))
-            .clip(RoundedCornerShape(22.dp))
+            .then(if (morphing) Modifier else Modifier.clip(RoundedCornerShape(22.dp)))
     }
 
     Box(
-        modifier.wrapContentSize(Alignment.TopStart, unbounded = true).size(SliderPanelSide)
+        modifier
             // fading away: smaller toward the slider's side, and see-through
             .graphicsLayer {
                 val g = gone().coerceIn(0f, 1f)

@@ -97,7 +97,6 @@ import io.github.artcraftandroid.procraft.core.brushBlendModes
 import io.github.artcraftandroid.procraft.core.grainBlendModes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.NonCancellable
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -464,11 +463,17 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     }
 
     fun syncDiskCache(refreshStats: Boolean = true) {
-        val limit = diskCacheLimitBytes()
-        val clamped = diskCacheMaxBytes.coerceIn(0L, limit)
-        if (clamped != diskCacheMaxBytes) {
-            diskCacheMaxBytes = clamped
-            interfacePrefs.edit { putLong("disk_cache_max_bytes", clamped) }
+        if (!refreshStats && diskCacheConfigured) return
+        val clamped = if (refreshStats) {
+            val limit = diskCacheLimitBytes()
+            val c = diskCacheMaxBytes.coerceIn(0L, limit)
+            if (c != diskCacheMaxBytes) {
+                diskCacheMaxBytes = c
+                interfacePrefs.edit { putLong("disk_cache_max_bytes", c) }
+            }
+            c
+        } else {
+            diskCacheMaxBytes.coerceAtLeast(128L * 1024L * 1024L)
         }
         runCatching {
             io.github.artcraftandroid.procraft.core.configureDiskCache(
@@ -477,6 +482,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 diskCacheEnabled,
             )
         }
+        diskCacheConfigured = true
         io.github.artcraftandroid.procraft.ui.PreviewCache.configure(diskCacheDir, diskCacheEnabled)
         if (refreshStats) refreshDiskCacheStats()
     }
@@ -4265,13 +4271,59 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * artwork's cell and where its canvas is (window pixels), and closing, a picture of the canvas;
      * the cell shows the artwork turned by [turns] quarter turns clockwise.
      */
+    /** Exact mid-air visual pose captured when interrupting or reversing a transition flight. */
+    class ZoomPose(
+        val centerX: Float,
+        val centerY: Float,
+        val width: Float,
+        val height: Float,
+        val rotX: Float,
+        val rotY: Float,
+        val rotZ: Float,
+        val cornerPx: Float,
+        val mirrorX: Float,
+    )
+
+    /** Zero-allocation live pose tracker updated on every GPU frame by ZoomOverlay. */
+    class LiveZoomPose {
+        @Volatile var valid = false
+        @Volatile var centerX = 0f
+        @Volatile var centerY = 0f
+        @Volatile var width = 0f
+        @Volatile var height = 0f
+        @Volatile var rotX = 0f
+        @Volatile var rotY = 0f
+        @Volatile var rotZ = 0f
+        @Volatile var cornerPx = 0f
+        @Volatile var mirrorX = 1f
+        @Volatile var bgProgress = 0f
+
+        fun snapshot(): ZoomPose? = if (!valid) null else ZoomPose(
+            centerX, centerY, width, height, rotX, rotY, rotZ, cornerPx, mirrorX,
+        )
+    }
+
     class GalleryZoom(
         val cell: androidx.compose.ui.geometry.Rect,
-        val canvas: CanvasPlace,
+        canvas: CanvasPlace,
         val opening: Boolean,
-        val picture: androidx.compose.ui.graphics.ImageBitmap? = null,
+        picture: androidx.compose.ui.graphics.ImageBitmap? = null,
         val turns: Int = 0,
-    )
+        val folderName: String? = null,
+        val startPose: ZoomPose? = null,
+        val startBgProgress: Float = if (opening) 0f else 1f,
+        val picturePreTurned: Boolean = opening,
+        val id: Long = nextId.incrementAndGet(),
+    ) {
+        var canvas by mutableStateOf(canvas)
+        var picture by mutableStateOf(picture)
+        val livePose = LiveZoomPose()
+        val flightDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val closeCoverDrawn = kotlinx.coroutines.CompletableDeferred<Unit>()
+        companion object {
+            private val nextId = java.util.concurrent.atomic.AtomicLong(0L)
+        }
+    }
 
     /**
      * Where a canvas is on screen: its middle, its size as it is drawn (not turned; window pixels),
@@ -4284,7 +4336,160 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val mirrored: Boolean,
     )
 
-    var galleryZoom by mutableStateOf<GalleryZoom?>(null)
+    private val openGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private var openingFolder: String? = null
+    private val closingTidyLatches = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+
+    private var diskCacheConfigured = false
+    val galleryFlights = androidx.compose.runtime.mutableStateListOf<GalleryZoom>()
+    val galleryZoom: GalleryZoom? get() = galleryFlights.lastOrNull()
+    val activeOpeningFlight: GalleryZoom? get() = galleryFlights.lastOrNull { it.opening }
+    val hasGalleryFlights: Boolean get() = galleryFlights.isNotEmpty()
+    fun isFolderInFlight(name: String): Boolean = galleryFlights.any { it.folderName == name }
+
+    var gallerySnapReq by mutableStateOf<kotlinx.coroutines.CompletableDeferred<Unit>?>(null)
+    var gallerySnapVersion by mutableIntStateOf(0)
+    fun isArtworkOpen(folderName: String?): Boolean = folderName == null || artworkDir?.name == folderName
+    private val lastCanvasPlace = mutableMapOf<String, CanvasPlace>()
+    private var galleryRefreshJob: kotlinx.coroutines.Job? = null
+
+    private fun approxCanvasPlace(a: Artwork): CanvasPlace {
+        lastCanvasPlace[a.dir.name]?.let { return it }
+        val winW = windowPx.width.toFloat().coerceAtLeast(1f)
+        val winH = windowPx.height.toFloat().coerceAtLeast(1f)
+        val cw = a.width.toFloat().coerceAtLeast(1f)
+        val ch = a.height.toFloat().coerceAtLeast(1f)
+        val odd = Math.floorMod(a.turns, 2) == 1
+        val shownW = if (odd) ch else cw
+        val shownH = if (odd) cw else ch
+        val scale = minOf((winW * 0.88f) / shownW, (winH * 0.84f) / shownH).coerceAtLeast(0.01f)
+        val angle = Math.floorMod(a.turns, 4) * (Math.PI / 2.0).toFloat()
+        return CanvasPlace(
+            centre = Offset(winW * 0.5f, winH * 0.52f),
+            size = androidx.compose.ui.geometry.Size(cw * scale, ch * scale),
+            angle = angle,
+            mirrored = false,
+        )
+    }
+
+    private fun scheduleGalleryRefreshAfterFlights() {
+        galleryRefreshJob?.cancel()
+        galleryRefreshJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(180L)
+            while (hasGalleryFlights || opening || session != null) {
+                kotlinx.coroutines.delay(50L)
+            }
+            if (screen == Screen.GALLERY && !hasGalleryFlights && !opening && session == null) {
+                scheduleGalleryRefreshAfterFlights()
+            }
+        }
+    }
+    var canvasUiReveal by mutableFloatStateOf(1f)
+    var zoomBgProgress by mutableFloatStateOf(0f)
+
+    fun updateClosingBgProgress() {
+        var maxBg = 0f
+        for (i in 0 until galleryFlights.size) {
+            val f = galleryFlights[i]
+            if (!f.opening && f.livePose.bgProgress > maxBg) {
+                maxBg = f.livePose.bgProgress
+            }
+        }
+        zoomBgProgress = maxBg
+    }
+
+    fun finishGalleryFlight(z: GalleryZoom) {
+        galleryFlights.remove(z)
+        updateClosingBgProgress()
+        if (activeOpeningFlight == null) {
+            canvasUiReveal = 1f
+        }
+        if (galleryFlights.isEmpty()) {
+            zoomBgProgress = 0f
+            if (screen == Screen.GALLERY) wideColorWindow = false
+        }
+    }
+
+    fun clearWideColorIfGallery() {
+        if (screen == Screen.GALLERY && galleryFlights.isEmpty()) wideColorWindow = false
+    }
+
+    /**
+     * Immediately interrupts an in-progress opening (during IO or mid-flight), capturing the card's
+     * live 3D pose and smoothly reversing it back into its thumbnail slot while unlocking the gallery.
+     */
+    fun interruptOpening(then: (() -> Unit)? = null) {
+        val openFlight = activeOpeningFlight
+        val wasOpeningIo = opening && session == null
+        if (openFlight == null && !wasOpeningIo) {
+            then?.invoke()
+            return
+        }
+        openGeneration.incrementAndGet()
+        opening = false
+        openingFolder = null
+        openingTitle = null
+        openingProgress = 1f
+        gallerySnapReq?.complete(Unit)
+        gallerySnapReq = null
+
+        if (openFlight != null) {
+            val caughtPose = openFlight.livePose.snapshot()
+            val caughtBg = openFlight.livePose.bgProgress.coerceIn(0f, 1f)
+            galleryFlights.remove(openFlight)
+            if (caughtPose != null) {
+                val reverseClose = GalleryZoom(
+                    cell = openFlight.cell,
+                    canvas = openFlight.canvas,
+                    opening = false,
+                    picture = openFlight.picture,
+                    turns = openFlight.turns,
+                    folderName = openFlight.folderName,
+                    startPose = caughtPose,
+                    startBgProgress = caughtBg,
+                    picturePreTurned = openFlight.picturePreTurned,
+                ).apply {
+                    closeCoverDrawn.complete(Unit)
+                    livePose.bgProgress = caughtBg
+                }
+                galleryFlights.add(reverseClose)
+            }
+            updateClosingBgProgress()
+        }
+
+        canvasUiReveal = 1f
+
+        val s = session
+        val dir = artworkDir
+        if (s != null) {
+            strokeSound.follow(null, false)
+            s.detachProjection()
+            closePluginPanel()
+            val lapse = timeLapse
+            session = null
+            artworkDir = null
+            panel = Panel.NONE
+            screen = Screen.GALLERY
+            forgetReference()
+            val key = dir?.path
+            val latch = kotlinx.coroutines.CompletableDeferred<Unit>()
+            if (key != null) closingTidyLatches[key] = latch
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    runCatching { s.stopAutosave() }
+                    runCatching { s.releaseCanvas() }
+                    runCatching { lapse?.close() }
+                } finally {
+                    latch.complete(Unit)
+                    if (key != null) closingTidyLatches.remove(key, latch)
+                }
+            }
+        } else {
+            screen = Screen.GALLERY
+            if (galleryFlights.isEmpty()) wideColorWindow = false
+        }
+        then?.invoke()
+    }
 
     /** Where each artwork's thumbnail was last shown in the gallery (window pixels), by its folder's name. */
     val thumbAt = mutableMapOf<String, androidx.compose.ui.geometry.Rect>()
@@ -4364,52 +4569,171 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * app last time (stopped for memory, or crashed) is asked about first ([openingEndedApp]) unless
      * opened [anyway], so it can't take the app down each time it is picked.
      */
+    /** Fast synchronous estimate of where the canvas will land so opening zoom starts with 0ms lag. */
+    private fun estimateOpeningCanvasPlace(a: Artwork): CanvasPlace {
+        val winW = windowPx.width.coerceAtLeast(1).toFloat()
+        val winH = windowPx.height.coerceAtLeast(1).toFloat()
+        val density = getApplication<Application>().resources.displayMetrics.density
+        val topInset = 56f * density
+        val sideInset = 64f * density
+        val availW = (winW - sideInset * 1.4f).coerceAtLeast(1f)
+        val availH = (winH - topInset * 1.4f).coerceAtLeast(1f)
+        val uprightW = a.width.coerceAtLeast(1).toFloat()
+        val uprightH = a.height.coerceAtLeast(1).toFloat()
+        val odd = Math.floorMod(a.turns, 2) == 1
+        val shownW = if (odd) uprightH else uprightW
+        val shownH = if (odd) uprightW else uprightH
+        val scale = minOf(availW / shownW, availH / shownH) * 0.92f
+        val cx = winW * 0.5f + (if (rightHanded) -sideInset * 0.25f else sideInset * 0.25f)
+        val cy = topInset * 0.5f + (winH - topInset * 0.5f) * 0.5f
+        val angle = Math.floorMod(a.turns, 4) * (Math.PI / 2.0).toFloat()
+        return CanvasPlace(
+            centre = Offset(cx, cy),
+            size = androidx.compose.ui.geometry.Size(uprightW * scale, uprightH * scale),
+            angle = angle,
+            mirrored = false,
+        )
+    }
+
     fun openArtwork(a: Artwork, anyway: Boolean = false, then: (() -> Unit)? = null) {
-        // one artwork open at a time: a second session on it would leave the screen on the first
-        if (opening || session != null) return
+        // Ignore if a canvas is already open or if this exact artwork is already loading
+        if (session != null) return
+        if (opening && openingFolder == a.dir.name) return
+
+        // If another artwork is mid-opening, smoothly reverse it in parallel before launching the new one
+        if (activeOpeningFlight != null) {
+            interruptOpening()
+        }
+
+        galleryRefreshJob?.cancel()
+        val myGen = openGeneration.incrementAndGet()
         val cell = thumbAt[a.dir.name]
         opening = true
+        openingFolder = a.dir.name
         openingTitle = a.name
         openingProgress = 0f
+
+        // Non-blocking 1-frame GPU snapshot of the live gallery (drawn in the very same frame)
+        val snap = if (cell != null) kotlinx.coroutines.CompletableDeferred<Unit>().also { gallerySnapReq = it } else null
+        val quickPic = if (cell != null) {
+            io.github.artcraftandroid.procraft.ui.peekShownThumbnail(a.thumbnail.path)
+                ?: cachedGalleryThumbnail(a)
+                ?: io.github.artcraftandroid.procraft.ui.PreviewCache.peekMem(a)
+        } else {
+            null
+        }
+
+        // Launch the 3D opening flight IMMEDIATELY (0ms) so rapid spam taps never hitch waiting for IO
+        val launchedFlight: GalleryZoom? = if (cell != null) {
+            val caught = galleryFlights.lastOrNull { !it.opening && it.folderName == a.dir.name }
+            val caughtPose = caught?.livePose?.snapshot()
+            val inheritedBg = zoomBgProgress.coerceIn(0f, 1f)
+            if (caught != null) {
+                galleryFlights.remove(caught)
+                updateClosingBgProgress()
+            }
+            val openPic = if (caughtPose != null && caught?.picture != null) caught.picture else quickPic
+            val preTurned = if (caughtPose != null && caught?.picture != null) caught.picturePreTurned else true
+            canvasUiReveal = 0f
+            GalleryZoom(
+                cell = cell,
+                canvas = approxCanvasPlace(a),
+                opening = true,
+                picture = openPic,
+                turns = a.turns,
+                folderName = a.dir.name,
+                startPose = caughtPose,
+                startBgProgress = inheritedBg,
+                picturePreTurned = preTurned,
+            ).apply {
+                livePose.bgProgress = inheritedBg
+                galleryFlights.add(this)
+            }
+        } else {
+            canvasUiReveal = 1f
+            null
+        }
+
         viewModelScope.launch {
             if (!anyway && withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.openingEndedApp(a.dir.path) }) {
+                if (openGeneration.get() != myGen) return@launch
                 val end = withContext(Dispatchers.IO) { howOpeningEnded(a.dir) }
-                opening = false
-            openingTitle = null
-            openingProgress = 1f
+                if (openGeneration.get() != myGen) return@launch
+                interruptOpening()
                 openingEndedApp = OpeningEndedApp(a, then, end)
                 return@launch
             }
-            val s = withContext(Dispatchers.IO) {
+            val opened = withContext(Dispatchers.IO) {
+                // Only wait if this exact same folder is still releasing its prior session
+                closingTidyLatches[a.dir.path]?.await()
+                if (openGeneration.get() != myGen) return@withContext null
                 runCatching {
                     syncDiskCache(refreshStats = false)
-                    CanvasSession.open(a.dir.path).also {
-                        val isPlugin = it.pluginKind() != null
-                        if (!isPlugin) {
-                            viewModelScope.launch(Dispatchers.IO) {
-                                runCatching { it.preloadCanvas() }
-                            }
-                        }
-                        loadBrushes(it)
-                        // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
-                        if (isPlugin) {
-                            it.openPluginArtwork(plugins)
-                            viewModelScope.launch(Dispatchers.IO) {
-                                runCatching { it.preloadCanvas() }
-                            }
-                        }
+                    val sess = CanvasSession.open(a.dir.path)
+                    if (openGeneration.get() != myGen) {
+                        runCatching { sess.stopAutosave() }
+                        runCatching { sess.releaseCanvas() }
+                        return@runCatching null
                     }
+                    val isPlugin = sess.pluginKind() != null
+                    loadBrushes(sess)
+                    if (openGeneration.get() != myGen) {
+                        runCatching { sess.stopAutosave() }
+                        runCatching { sess.releaseCanvas() }
+                        return@runCatching null
+                    }
+                    if (isPlugin) {
+                        sess.openPluginArtwork(plugins)
+                    }
+                    val m = sess.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+                    val pic = quickPic ?: if (cell != null) {
+                        runCatching { android.graphics.BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }.getOrNull()
+                    } else {
+                        null
+                    }
+                    Triple(sess, canvasPlace(sess, m), pic)
                 }
             }
+            if (gallerySnapReq === snap) gallerySnapReq = null
+            if (openGeneration.get() != myGen || opened == null) {
+                opened?.getOrNull()?.first?.let { stray ->
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { stray.stopAutosave() }
+                        runCatching { stray.releaseCanvas() }
+                    }
+                }
+                return@launch
+            }
             opening = false
+            openingFolder = null
             openingTitle = null
             openingProgress = 1f
-            s.onSuccess {
-                val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
-                galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
-                start(it, a.dir, brushesLoaded = true)
+            opened.onSuccess { triple ->
+                if (triple == null) return@onSuccess
+                val (sess, exact, pic) = triple
+                lastCanvasPlace[a.dir.name] = exact
+                if (launchedFlight != null && launchedFlight in galleryFlights) {
+                    launchedFlight.canvas = exact
+                    if (launchedFlight.picture == null && pic != null) {
+                        launchedFlight.picture = pic
+                    }
+                }
+                start(sess, a.dir, brushesLoaded = true)
+                // Defer preloadCanvas briefly so rapid open->Back spam never wastes CPU/RAM
+                viewModelScope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(75L)
+                    if (openGeneration.get() == myGen && session === sess) {
+                        runCatching { sess.preloadCanvas() }
+                    }
+                }
                 then?.invoke()
-            }.onFailure { message = tr("This artwork can't be opened.") }
+            }.onFailure {
+                if (launchedFlight != null) {
+                    finishGalleryFlight(launchedFlight)
+                }
+                canvasUiReveal = 1f
+                message = tr("This artwork can't be opened.")
+            }
         }
     }
 
@@ -4756,6 +5080,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * the desktop app's).
      */
     fun closeArtwork(then: (() -> Unit)? = null) {
+        if (activeOpeningFlight != null || (opening && session == null)) {
+            interruptOpening(then)
+            return
+        }
         if (leaving) return
         endFilling()
         endLayerOpacity()
@@ -4835,61 +5163,102 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
             bitmap.asImageBitmap()
         }
-        galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(s, s.viewMatrix()), opening = false, picture = picture, turns = turns) }
+        val closePlace = canvasPlace(s, s.viewMatrix())
+        if (dir != null) lastCanvasPlace[dir.name] = closePlace
+        val closeZoom = cell?.let { c ->
+            GalleryZoom(
+                cell = c,
+                canvas = closePlace,
+                opening = false,
+                picture = picture,
+                turns = turns,
+                folderName = dir?.name,
+                picturePreTurned = false,
+            ).apply {
+                livePose.bgProgress = 1f
+            }
+        }
+        if (closeZoom != null) {
+            galleryFlights.removeAll { it.opening }
+            galleryFlights.add(closeZoom)
+            updateClosingBgProgress()
+        }
         if (meanwhile && picture != null) io.github.artcraftandroid.procraft.ui.showThumbnailMeanwhile(File(dir, "thumbnail.png").path, picture)
-        // a plugin's panel goes with the artwork it was open over
-        closePluginPanel()
-        val lapse = timeLapse
-        session = null
-        wideColorWindow = false
-        artworkDir = null
-        panel = Panel.NONE
-        screen = Screen.GALLERY
-        forgetReference()
-        closingSaves.incrementAndGet()
-        viewModelScope.launch {
-            try {
-                backInGallery(
-                    saved,
-                    list = {
-                        val entries = withContext(Dispatchers.IO) { store.list(openStack?.dir ?: store.root) }
-                        if (screen == Screen.GALLERY) {
-                            galleryEntries = entries
-                            artworks = entries.filterIsInstance<Artwork>()
-                        }
-                    },
-                    tidy = {
-                        withContext(Dispatchers.IO) {
-                            // (saved: its autosave ended already; left without saving: it ends now)
-                            s.stopAutosave()
-                            // its memory free at once, not when the object is collected
-                            s.releaseCanvas()
-                            if (saved) {
-                                val win = windowPx
-                                viewModelScope.launch(Dispatchers.IO) {
-                                    kotlinx.coroutines.delay(450)
-                                    if (session == null && !opening) {
-                                        dir?.let { io.github.artcraftandroid.procraft.ui.PreviewCache.warmDir(it, maxOf(win.width, win.height)) }
+        fun completeLeave() {
+            // a plugin's panel goes with the artwork it was open over
+            closePluginPanel()
+            val lapse = timeLapse
+            session = null
+            if (closeZoom == null) wideColorWindow = false
+            artworkDir = null
+            panel = Panel.NONE
+            screen = Screen.GALLERY
+            forgetReference()
+            closingSaves.incrementAndGet()
+            viewModelScope.launch {
+                try {
+                    backInGallery(
+                        saved,
+                        list = {
+                            val entries = withContext(Dispatchers.IO) { store.list(openStack?.dir ?: store.root) }
+                            while (hasGalleryFlights || opening || session != null) kotlinx.coroutines.delay(40)
+                            if (screen == Screen.GALLERY && !hasGalleryFlights && !opening && session == null) {
+                                galleryEntries = entries
+                                artworks = entries.filterIsInstance<Artwork>()
+                            }
+                        },
+                        tidy = {
+                            val key = dir?.path
+                            val latch = kotlinx.coroutines.CompletableDeferred<Unit>()
+                            if (key != null) closingTidyLatches[key] = latch
+                            withContext(Dispatchers.IO) {
+                                try {
+                                    // (saved: its autosave ended already; left without saving: it ends now)
+                                    s.stopAutosave()
+                                    // its memory free at once, not when the object is collected
+                                    s.releaseCanvas()
+                                    // the frames it recorded made into one more video, their pictures then gone, as
+                                    // the artwork file keeps a time-lapse
+                                    lapse?.let {
+                                        if (saved) runCatching { it.forPackage() }
+                                        it.close()
+                                    }
+                                } finally {
+                                    latch.complete(Unit)
+                                    if (key != null) closingTidyLatches.remove(key, latch)
+                                }
+                                if (saved) {
+                                    val win = windowPx
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        kotlinx.coroutines.delay(450)
+                                        if (session == null && !opening) {
+                                            dir?.let { io.github.artcraftandroid.procraft.ui.PreviewCache.warmDir(it, maxOf(win.width, win.height)) }
+                                        }
                                     }
                                 }
                             }
-                            // the frames it recorded made into one more video, their pictures then gone, as
-                            // the artwork file keeps a time-lapse
-                            lapse?.let {
-                                if (saved) runCatching { it.forPackage() }
-                                it.close()
-                            }
-                        }
-                    },
-                )
-            } finally {
-                closingSaves.decrementAndGet()
+                        },
+                    )
+                } finally {
+                    closingSaves.decrementAndGet()
+                }
+                galleryVersion++
+                refreshGallery()
+                galleryOpened()
             }
-            galleryVersion++
-            refreshGallery()
-            galleryOpened()
+            then?.invoke()
+
         }
-        then?.invoke()
+        if (closeZoom != null) {
+            leaving = true
+            viewModelScope.launch {
+                kotlinx.coroutines.withTimeoutOrNull(48L) { closeZoom.closeCoverDrawn.await() }
+                leaving = false
+                completeLeave()
+            }
+        } else {
+            completeLeave()
+        }
     }
 
     /** Artworks left that are still being saved. */
@@ -5391,7 +5760,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         logActivity(true)
         failureWatch.poke()
         // a canvas the device's graphics can't draw says so (one opened from its cell, by the zoom)
-        if (galleryZoom == null) viewModelScope.launch { awaitCanvasDrawn() }
+        if (activeOpeningFlight == null) viewModelScope.launch { awaitCanvasDrawn() }
     }
 
     fun select(tool: ToolKind) {

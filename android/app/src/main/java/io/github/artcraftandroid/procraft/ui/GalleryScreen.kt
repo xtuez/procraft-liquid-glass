@@ -239,6 +239,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
     if (vm.openStack != null && !selecting) BackHandler { vm.popStack() }
     // the band kept clear of the status bar and camera in the gallery's own colour
     ClearBandShows(Pc.GalleryBackground)
+    ProvideHoldDragMenu {
     ProvideLiquidMorphHost {
     BoxWithConstraints(Modifier.fillMaxSize().background(Pc.GalleryBackground)) {
         val fullWidth = maxWidth
@@ -709,16 +710,17 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                     Box(
                                         Modifier.padding(top = 39.dp).size(cell.width, cell.thumb)
                                             // the box it is fitted in, for the cell it will be once its canvas is turned
-                                            .onGloballyPositioned { if (vm.galleryZoom == null) vm.thumbBoxAt[a.dir.name] = it.boundsInWindow() }
+                                            .onGloballyPositioned { if (!vm.hasGalleryFlights || a.dir.name !in vm.thumbBoxAt) vm.thumbBoxAt[a.dir.name] = it.boundsInWindow() }
                                             .graphicsLayer {
                                                 scaleX = lift.value
                                                 scaleY = lift.value
+                                                alpha = if (vm.isFolderInFlight(a.dir.name)) 0f else 1f
                                             },
                                         contentAlignment = Alignment.BottomCenter,
                                     ) {
                                         // where it is, for zooming into it, unless the gallery is zooming itself
                                         Thumbnail(a, vm.galleryVersion, if (selecting) chosen else null, wash = dropOnto == a.dir.name) {
-                                            if (vm.galleryZoom == null) vm.thumbAt[a.dir.name] = it
+                                            if (!vm.hasGalleryFlights || a.dir.name !in vm.thumbAt) vm.thumbAt[a.dir.name] = it
                                         }
                                     }
                                     val artTag = tagStore.tagOf(a.dir.name)
@@ -863,6 +865,10 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         onSort = {
                             stackTreeOpen = false
                             sortOpen = !sortOpen
+                        },
+                        onSetSortOpen = { open ->
+                            if (open) stackTreeOpen = false
+                            sortOpen = open
                         },
                         onMore = { moreOpen = !moreOpen },
                         backLit = backLit,
@@ -1137,7 +1143,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 galleryLayer = galleryLayer,
                 galleryOrigin = { galleryOrigin },
                 scrollTick = scrollTick,
-                modifier = Modifier.offset(x = sortLeft, y = headerTop + 60.dp).then(look),
+                modifier = Modifier.offset(x = sortLeft, y = headerTop + 60.dp).jellySkew("gallery_sort", strength = 1.0f, pivotY = 0f).then(look),
                 onPick = { pickedSort ->
                     sortMode = pickedSort
                     sortOpen = false
@@ -1295,14 +1301,14 @@ fun GalleryScreen(vm: CanvasViewModel) {
         ) { CustomCanvasScreen(vm) { newCanvas = false } }
         // only a slow artwork (a big one) shows it is being opened; a quick one just zooms in
         var slowOpening by remember { mutableStateOf(false) }
-        LaunchedEffect(vm.opening) {
+        LaunchedEffect(vm.opening, vm.activeOpeningFlight != null) {
             slowOpening = false
-            if (vm.opening) {
+            if (vm.opening && vm.activeOpeningFlight == null) {
                 delay(kotlin.time.Duration.parse("PT0.25S"))
                 slowOpening = true
             }
         }
-        if (vm.opening && slowOpening) {
+        if (vm.opening && slowOpening && vm.activeOpeningFlight == null) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
                 Text(tr("Opening?"), color = Pc.Text, fontSize = 17.sp)
             }
@@ -1436,6 +1442,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         },
     )
     }
+    }
 }
 
 /**
@@ -1459,6 +1466,7 @@ private fun GalleryHeader(
     showSortAndActions: Boolean = true,
     onToggleSidebar: () -> Unit = {},
     onSort: () -> Unit = {},
+    onSetSortOpen: (Boolean) -> Unit = {},
     onMore: () -> Unit,
     backLit: Boolean,
     onBackPlaced: (androidx.compose.ui.geometry.Rect) -> Unit,
@@ -1634,7 +1642,18 @@ private fun GalleryHeader(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
-                            Modifier.padding(start = 6.dp).width(58.dp).height(45.dp).clickable(onClick = onSort),
+                            Modifier
+                                .padding(start = 6.dp)
+                                .width(58.dp)
+                                .height(45.dp)
+                                .jellyButton("btn_gallery_sort")
+                                .holdDragTrigger(
+                                    triggerId = "btn_gallery_sort",
+                                    groupId = "gallery_sort",
+                                    onTap = onSort,
+                                    onDragOpen = { onSetSortOpen(true) },
+                                    onDragDismiss = { onSetSortOpen(false) },
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1968,10 +1987,6 @@ internal fun GalleryLiquidGlassPill(
     val isLight = Pc.light
     val clickMod = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
     val gAlpha = if (showGlass) glassAlpha.coerceIn(0f, 1f) else 0f
-    if (gAlpha <= 0.005f) {
-        Box(modifier.then(clickMod), contentAlignment = Alignment.Center, content = content)
-        return
-    }
     if (Pc.disableLiquidGlass) {
         Box(
             modifier.clip(CircleShape).background(Pc.Capsule.copy(alpha = Pc.Capsule.alpha * gAlpha))
@@ -1996,44 +2011,46 @@ internal fun GalleryLiquidGlassPill(
             .then(clickMod),
         contentAlignment = Alignment.Center,
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .onGloballyPositioned { boxOrigin = it.positionInWindow() }
-                    .graphicsLayer {
-                        alpha = gAlpha
-                        val w = size.width
-                        val h = size.height
-                        if (w > 1f && h > 1f) {
-                            runtimeShader.setFloatUniform("uSize", w, h)
-                            runtimeShader.setFloatUniform("uRadius", h * 0.5f)
-                            runtimeShader.setFloatUniform("uDensity", density)
-                            runtimeShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
-                            renderEffect = android.graphics.RenderEffect
-                                .createRuntimeShaderEffect(runtimeShader, "content")
-                                .asComposeRenderEffect()
-                        }
-                    }
-                    .drawBehind {
-                        drawRect(galleryBg)
-                        val tick = scrollTick()
-                        if (tick >= Int.MIN_VALUE && galleryLayer.size.width > 0 && galleryLayer.size.height > 0) {
-                            val gOrig = galleryOrigin()
-                            translate(left = -(boxOrigin.x - gOrig.x), top = -(boxOrigin.y - gOrig.y)) {
-                                drawLayer(galleryLayer)
+        if (gAlpha > 0.005f) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .onGloballyPositioned { boxOrigin = it.positionInWindow() }
+                        .graphicsLayer {
+                            alpha = gAlpha
+                            val w = size.width
+                            val h = size.height
+                            if (w > 1f && h > 1f) {
+                                runtimeShader.setFloatUniform("uSize", w, h)
+                                runtimeShader.setFloatUniform("uRadius", h * 0.5f)
+                                runtimeShader.setFloatUniform("uDensity", density)
+                                runtimeShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
+                                renderEffect = android.graphics.RenderEffect
+                                    .createRuntimeShaderEffect(runtimeShader, "content")
+                                    .asComposeRenderEffect()
                             }
                         }
-                    },
-            )
-            Box(Modifier.matchParentSize().border(0.75.dp, specularEdge, CircleShape))
-        } else {
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .background(if (isLight) Color(0xCCFFFFFF) else Color(0x88242428))
-                    .border(0.75.dp, specularEdge, CircleShape),
-            )
+                        .drawBehind {
+                            drawRect(galleryBg)
+                            val tick = scrollTick()
+                            if (tick >= Int.MIN_VALUE && galleryLayer.size.width > 0 && galleryLayer.size.height > 0) {
+                                val gOrig = galleryOrigin()
+                                translate(left = -(boxOrigin.x - gOrig.x), top = -(boxOrigin.y - gOrig.y)) {
+                                    drawLayer(galleryLayer)
+                                }
+                            }
+                        },
+                )
+                Box(Modifier.matchParentSize().border(0.75.dp, specularEdge, CircleShape))
+            } else {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .background(if (isLight) Color(0xCCFFFFFF) else Color(0x88242428))
+                        .border(0.75.dp, specularEdge, CircleShape),
+                )
+            }
         }
         content()
     }
@@ -3835,6 +3852,8 @@ private val ThumbnailsShown = android.util.LruCache<String, ImageBitmap>(64)
 internal fun showThumbnailMeanwhile(path: String, picture: ImageBitmap) {
     ThumbnailsShown.put(path, picture)
 }
+
+internal fun peekShownThumbnail(path: String): ImageBitmap? = ThumbnailsShown.get(path)
 
 /**
  * An artwork's thumbnail, as large as fits in its cell's box, with a soft shadow; while selecting,

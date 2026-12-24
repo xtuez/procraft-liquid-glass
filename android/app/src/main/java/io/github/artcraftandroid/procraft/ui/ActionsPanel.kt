@@ -460,8 +460,9 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                         if (i < tabs.size - 1) Spacer(Modifier.width(10.dp))
                     }
                 }
+                val actionsScroll = rememberScrollState()
                 Column(
-                    Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
+                    Modifier.heightIn(max = 760.dp).holdDragAutoScroll("panel_actions", actionsScroll).kineticVerticalScroll(actionsScroll).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
                         .graphicsLayer { alpha = rowsShown.value },
                 ) {
                     groups.forEachIndexed { g, all ->
@@ -1603,11 +1604,35 @@ private fun ActionRowContent(row: ActionRow) {
     }
     // a button row turns blue while it is held, its text white
     val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    val lit = animateHighlight(heldOf(touch))
+    val holdDrag = LocalHoldDragMenu.current
+    val dragItemId = when (row) {
+        is Act -> if (row.onClick != null) "act_${row.label}" else null
+        is Toggle -> if (row.onChange != null) "tog_${row.label}" else null
+        else -> null
+    }
+    val dragHovered = dragItemId != null && holdDrag?.isHovered(dragItemId) == true
+    val lit = animateHighlight(heldOf(touch) || dragHovered)
     val ink = androidx.compose.ui.graphics.lerp(if (enabled || (row is Toggle && row.fixed)) Pc.ActionsRow else Pc.ActionsDisabled, Color.White, lit)
     Row(
         Modifier.fillMaxWidth().height(44.dp)
             .then(if (lit > 0f) Modifier.background(Pc.Accent.copy(alpha = lit)) else Modifier)
+            .then(
+                when {
+                    row is Act && row.onClick != null && dragItemId != null -> {
+                        val stayOpen = row.opensScaling || row.opensInterface ||
+                            row.label == tr("Pressure & Smoothing") ||
+                            row.label == tr("Advanced cursor") ||
+                            row.label == tr("Plugins") ||
+                            row.label == tr("Pen buttons") ||
+                            row.label == tr("Insert a photo") ||
+                            row.label == tr("Insert a private photo")
+                        Modifier.holdDragItem(dragItemId, "panel_actions", closeOnCommit = !stayOpen, onSelect = row.onClick)
+                    }
+                    row is Toggle && row.onChange != null && dragItemId != null ->
+                        Modifier.holdDragItem(dragItemId, "panel_actions", closeOnCommit = true) { row.onChange.invoke(!row.checked) }
+                    else -> Modifier
+                },
+            )
             .then(if (row is Act && row.onClick != null) Modifier.clickable(touch, indication = null, onClick = row.onClick) else Modifier)
             .then(if (row is Toggle && row.onChange != null) Modifier.clickable { row.onChange.invoke(!row.checked) } else Modifier)
             .padding(start = 16.dp, end = 8.dp),

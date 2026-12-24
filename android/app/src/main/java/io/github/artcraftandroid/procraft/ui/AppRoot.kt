@@ -90,15 +90,25 @@ private fun Screens(vm: CanvasViewModel, keptClear: Clearance) {
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
-    if (vm.screen == Screen.GALLERY) {
-        ZoomingGallery(vm, overlay = false)
-        // a share from the gallery shows its card there, and a file brought in its own
-        ExportProgress(vm.exportShown, vm::cancelExport)
-        ImportProgress(vm.importShown, vm::cancelImport)
-        PluginOfferAlert(vm)
-        WrongBuildAlert(vm)
-        return
+    val gallerySnapLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+    Box(Modifier.fillMaxSize()) {
+        if (vm.screen == Screen.GALLERY) {
+            GalleryHostForZoom(vm, gallerySnapLayer)
+            // a share from the gallery shows its card there, and a file brought in its own
+            ExportProgress(vm.exportShown, vm::cancelExport)
+            ImportProgress(vm.importShown, vm::cancelImport)
+            PluginOfferAlert(vm)
+            WrongBuildAlert(vm)
+        } else {
+            CanvasScreenContent(vm, keptClear)
+        }
+        ZoomOverlay(vm, gallerySnapLayer)
     }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
     // back closes an open panel first, then leaves the artwork for the gallery
     BackHandler {
         if (vm.partsSeparationBusy) return@BackHandler
@@ -137,7 +147,8 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
     // the menus panels draw in this window, over everything (see MenuLayer)
     val menuLayer = androidx.compose.runtime.remember { MenuLayer() }
     val morphHost = androidx.compose.runtime.remember { LiquidMorphHost() }
-    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer, LocalLiquidMorphHost provides morphHost) {
+    val holdDragMenu = androidx.compose.runtime.remember { HoldDragMenuController() }
+    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer, LocalLiquidMorphHost provides morphHost, LocalHoldDragMenu provides holdDragMenu) {
         // files dragged in from another app: pictures as layers, brushes into the library
         val activity = androidx.compose.ui.platform.LocalContext.current.activity()
         val dropped = androidx.compose.runtime.remember(vm) {
@@ -233,10 +244,28 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 }
             }
             if (barsShown > 0f) {
-                // the top bar slides up off the screen and the side bar out to its side as they fade
-                val fade = Modifier.graphicsLayer { alpha = barsShown }
-                val up = Modifier.graphicsLayer { translationY = -size.height * (1f - barsShown) }
-                val aside = Modifier.graphicsLayer { translationX = size.width * (1f - barsShown) * if (vm.rightHanded) 1f else -1f }
+                // TopBar & SideBar emerge smoothly outward from behind the artwork (layer-only read: 0 recompositions)
+                val fade = Modifier.graphicsLayer {
+                    val uiIntro = vm.canvasUiReveal.coerceIn(0f, 1f)
+                    val uiAlpha = (uiIntro / 0.72f).coerceIn(0f, 1f)
+                    val uiScale = 0.90f + 0.10f * uiIntro
+                    alpha = barsShown * uiAlpha
+                    scaleX = uiScale
+                    scaleY = uiScale
+                }
+                val up = Modifier.graphicsLayer {
+                    val uiIntro = vm.canvasUiReveal.coerceIn(0f, 1f)
+                    val hideY = -size.height * (1f - barsShown)
+                    val emergeY = (44.dp.toPx()) * (1f - uiIntro)
+                    translationY = hideY + emergeY
+                }
+                val aside = Modifier.graphicsLayer {
+                    val uiIntro = vm.canvasUiReveal.coerceIn(0f, 1f)
+                    val dir = if (vm.rightHanded) 1f else -1f
+                    val hideX = size.width * (1f - barsShown) * dir
+                    val emergeX = (-56.dp.toPx()) * (1f - uiIntro) * dir
+                    translationX = hideX + emergeX
+                }
                 // the top bar and the side bar each at the size a plugin may give them
                 // the top bar's halves, where they always are, told to Edit layout to move them from
                 val barK = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR)
@@ -565,7 +594,17 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                         transformOrigin = growFrom
                     }
                 }
-                val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.then(above).then(morphMod)
+                val panelGroupId = when (shown) {
+                    Panel.ACTIONS -> "panel_actions"
+                    Panel.SHAPE_TOOL -> "panel_shapes"
+                    Panel.ADJUSTMENTS -> "panel_adjustments"
+                    Panel.SPECIAL_PEN -> "panel_special_pen"
+                    Panel.LAYERS -> "panel_layers"
+                    Panel.BRUSHES -> "panel_brushes"
+                    Panel.COLOR -> "panel_color"
+                    else -> "panel_other"
+                }
+                val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.jellySkew(panelGroupId, strength = 1.0f, pivotY = 0f).then(above).then(morphMod)
                     .then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
                     .onGloballyPositioned { vm.covers(cover, it.boundsInRoot().translate(-keptClear.corner)) }
                 val room = (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
@@ -574,6 +613,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 androidx.compose.runtime.CompositionLocalProvider(
                     LocalHang provides hang?.let { Hang(hangSide, arrowX) },
                     LocalLiquidMorph provides panelMorph,
+                    LocalJellyPanelGroup provides panelGroupId,
                 ) {
                 ProvidePanelLook(panelLook) {
                     when (shown) {
@@ -720,8 +760,6 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 enter = androidx.compose.animation.fadeIn(Motion.replayFade()),
                 exit = androidx.compose.animation.fadeOut(Motion.replayFade()),
             ) { TimeLapseReplay(vm) }
-            // the gallery zooming into the artwork as it opens, over everything
-            ZoomingGallery(vm, overlay = true)
             if (vm.adjustment == Adjustment.CLONE) ClonePuck(vm)
             if (vm.adjustment == Adjustment.PERSPECTIVE_BLUR) PerspectivePuck(vm)
             if (vm.recoloring) RecolorReticle(vm)
@@ -1027,6 +1065,7 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                     .height(40.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (isOff) androidx.compose.ui.graphics.Color(0xFFE53935) else Pc.ActionsGroup)
+                    .holdDragHighlight("shape_off", "panel_shapes", 10.dp) { vm.disableShapeTool() }
                     .clickable { vm.disableShapeTool() },
                 contentAlignment = Alignment.Center,
             ) {
@@ -1064,6 +1103,7 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                                 .height(40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (selected) Pc.Accent else Pc.ActionsGroup)
+                                .holdDragHighlight("shape_${kind.name}", "panel_shapes", 10.dp) { vm.selectShapeTool(kind) }
                                 .clickable { vm.selectShapeTool(kind) },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -1177,6 +1217,7 @@ fun SpecialPenPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                         .height(46.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) Pc.RowSelected else Pc.SetCell)
+                        .holdDragHighlight("spen_${mode.name}", "panel_special_pen", 12.dp) { vm.selectSpecialPenMode(mode) }
                         .clickable { vm.selectSpecialPenMode(mode) }
                         .padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,

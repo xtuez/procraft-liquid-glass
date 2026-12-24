@@ -24,6 +24,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -283,13 +284,47 @@ private fun PopoverBody(
     // it shows
     val look = LocalPanelLook.current
     var body by remember { mutableStateOf<FloatArray?>(null) }
+    var fullBox by remember { mutableStateOf<FloatArray?>(null) }
     var bodyScreenRect by remember { mutableStateOf<Rect?>(null) }
+    val jellyGroup = LocalJellyPanelGroup.current
+    val jellyController = LocalHoldDragMenu.current
+    val jellySpring = remember(jellyController, jellyGroup) {
+        if (jellyController != null && jellyGroup != null) jellyController.springFor(jellyGroup) else null
+    }
+    val baseBackdropRef = remember { arrayOfNulls<FloatArray>(1) }
+    fun applyJellyBackdrop(region: FloatArray): FloatArray {
+        val sp = jellySpring ?: return region
+        val fb = fullBox ?: return region
+        val t = computeJellyTransform(
+            px = sp.animX.value,
+            py = sp.animY.value,
+            density = density.density,
+            strength = sp.strength,
+            pivotY = sp.pivotY,
+        )
+        if (!t.active) return region
+        val pivX = fb[0] + (fb[2] - fb[0]) * t.pivFracX
+        val pivY = fb[1] + (fb[3] - fb[1]) * t.pivFracY
+        val rx0 = pivX + (region[0] - pivX) * t.sx + t.tx
+        val ry0 = pivY + (region[1] - pivY) * t.sy + t.ty
+        val rx1 = pivX + (region[2] - pivX) * t.sx + t.tx
+        val ry1 = pivY + (region[3] - pivY) * t.sy + t.ty
+        val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
+        val nr = (region[4] * minOf(t.sx, t.sy)).coerceIn(0f, maxR)
+        return floatArrayOf(rx0, ry0, rx1, ry1, nr, region[5])
+    }
     if (backdrops != null) {
-        DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
+        DisposableEffect(backdrops) {
+            onDispose {
+                baseBackdropRef[0] = null
+                backdrops.remove(key)
+            }
+        }
         val placed = body
         val sRect = bodyScreenRect
         SideEffect {
             if (look.alpha <= 0.001f) {
+                baseBackdropRef[0] = null
                 backdrops.remove(key)
                 return@SideEffect
             }
@@ -304,7 +339,8 @@ private fun PopoverBody(
                         backdrops = backdrops,
                         alpha = look.alpha,
                     )
-                    backdrops.put(key, region)
+                    baseBackdropRef[0] = region
+                    backdrops.put(key, applyJellyBackdrop(region))
                     return@SideEffect
                 }
             }
@@ -318,7 +354,9 @@ private fun PopoverBody(
                 val rx1 = px + (base[2] - px) * sx + look.shift.x
                 val ry1 = py + (base[3] - py) * sy + look.shift.y
                 val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
-                backdrops.put(key, floatArrayOf(rx0, ry0, rx1, ry1, (base[4] * minOf(sx, sy)).coerceIn(0f, maxR), look.alpha))
+                val region = floatArrayOf(rx0, ry0, rx1, ry1, (base[4] * minOf(sx, sy)).coerceIn(0f, maxR), look.alpha)
+                baseBackdropRef[0] = region
+                backdrops.put(key, applyJellyBackdrop(region))
             }
         }
     }
@@ -337,13 +375,25 @@ private fun PopoverBody(
                 posOnScreen.y + c.size.height - b,
             )
             val at = backdrops.onCanvas(posOnScreen)
+            fullBox = floatArrayOf(at.x, at.y, at.x + c.size.width.toFloat(), at.y + c.size.height.toFloat())
             body = floatArrayOf(at.x + l, at.y + t, at.x + (c.size.width - r), at.y + (c.size.height - b), radius)
         }
+    }
+    val jellySync = if (backdrops != null && jellySpring != null) {
+        Modifier.drawWithContent {
+            val base = baseBackdropRef[0]
+            if (base != null) {
+                backdrops.put(key, applyJellyBackdrop(base))
+            }
+            drawContent()
+        }
+    } else {
+        Modifier
     }
     val sideways = side == ArrowSide.LEFT || side == ArrowSide.RIGHT
     val morphing = look.morph?.let { !it.isSettled } == true
     Box(
-        modifier.width(if (sideways) width + Pc.ArrowHeight else width).then(frost).drawBehind {
+        modifier.width(if (sideways) width + Pc.ArrowHeight else width).then(frost).then(jellySync).drawBehind {
             if (morphing) return@drawBehind
             val arrowH = Pc.ArrowHeight.toPx()
             val at = arrowX.toPx()

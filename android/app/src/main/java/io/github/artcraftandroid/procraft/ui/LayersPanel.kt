@@ -355,6 +355,7 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
         LazyColumn(
             // (floating, it fills its window)
             Modifier.weight(1f, fill = floating != null).padding(horizontal = 12.dp)
+                .holdDragAutoScroll("panel_layers", list)
                 .onGloballyPositioned {
                     listAt = it.positionInWindow()
                     listBox[0] = it.boundsInWindow()
@@ -1032,16 +1033,20 @@ private fun LayerRow(
 ) {
     val mask = l.kind == LayerType.MASK
     val masked = vm.hasMask(l)
+    val holdDrag = LocalHoldDragMenu.current
+    val dragLayerId = "layer_${l.id}"
+    val dragHovered = holdDrag?.isHovered(dragLayerId) == true
     Row(
         Modifier.fillMaxWidth().height(if (mask || masked) MaskedRowHeight else RowHeight).clip(shape)
             // the layer a selected mask belongs to shows a darker blue
-            .background(if (selected) Pc.RowSelected else if (l.picked) PickedRow else if (owner) MaskOwnerRow else Pc.LayerRow)
+            .background(if (selected || dragHovered) Pc.RowSelected else if (l.picked) PickedRow else if (owner) MaskOwnerRow else Pc.LayerRow)
+            .holdDragItem(dragLayerId, "panel_layers", closeOnCommit = true, onSelect = onTap)
             .labelled(l)
             .clickable(onClick = onTap)
             .padding(start = indent + (if (l.clipped) 18.dp else 0.dp) + GroupIndent * l.depth.toInt()),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val ink = if (selected || l.picked) Color.White else Pc.PanelTitle
+        val ink = if (selected || dragHovered || l.picked) Color.White else Pc.PanelTitle
         if (l.clipped) Icon(PcIcons.Clip, contentDescription = tr("Clipped"), tint = ink, modifier = Modifier.size(16.dp))
         // a mask's thumbnail and its layer's join into one, rounded only at the outer corners
         val corner = 4.dp

@@ -1561,22 +1561,29 @@ internal fun GallerySortMenu(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
+            val holdDrag = LocalHoldDragMenu.current
             for (mode in GallerySortMode.entries) {
                 val chosen = mode == current
+                val itemId = "gallery_sort_${mode.name}"
+                val hovered = holdDrag?.isHovered(itemId) == true
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 6.dp)
                         .height(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (hovered) Pc.Accent.copy(alpha = 0.34f) else Color.Transparent)
+                        .holdDragItem(id = itemId, groupId = "gallery_sort", closeOnCommit = true, onSelect = { onPick(mode) })
                         .clickable { onPick(mode) }
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
                         mode.label,
-                        color = if (chosen) Pc.Accent else Pc.GalleryText,
+                        color = if (chosen || hovered) Pc.Accent else Pc.GalleryText,
                         fontSize = 15.sp,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (chosen || hovered) FontWeight.SemiBold else FontWeight.Normal,
                     )
                     if (chosen) {
                         Icon(PcIcons.MenuTick, contentDescription = null, tint = Pc.Accent, modifier = Modifier.size(16.dp))
