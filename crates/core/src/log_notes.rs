@@ -341,6 +341,12 @@ impl Drop for FrameNotes {
     }
 }
 
+/// Removes `notes`'s entry from [`HELD_BY`] immediately when a canvas is released (before GC).
+pub(crate) fn forget_notes(notes: &FrameNotes) {
+    let key = std::ptr::from_ref::<FrameNotes>(notes) as usize;
+    HELD_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|h| h.key != key);
+}
+
 impl FrameNotes {
     /// Notes what the frame just drawn from `st` was drawn with. (Never waits: should a line be
     /// reading the notes just then, this frame goes unnoted, its stamps counted in the next.)

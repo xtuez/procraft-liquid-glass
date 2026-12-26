@@ -756,7 +756,8 @@ private fun restoreSeparateZipInto(
                     (name.startsWith("layers/") && name.endsWith(".png")) ||
                     (name.startsWith("timelapse/") && (name.endsWith(".jpg") || name == "timelapse/off")) ||
                     name == "about/photo.jpg" ||
-                    name == "about/signature.json"
+                    name == "about/signature.json" ||
+                    name == "last_view.json"
                 if (!allowed) continue
 
                 val target = File(destCanon, name).canonicalFile

@@ -58,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -72,7 +73,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -401,6 +402,15 @@ private fun dirBytes(f: File): Long {
     return sum
 }
 
+private fun diskCacheArtworkKey(dir: File): String {
+    var h = 0xcbf29ce484222325UL
+    for (b in dir.path.toByteArray(Charsets.UTF_8)) {
+        h = h xor b.toUByte().toULong()
+        h *= 0x100000001b3UL
+    }
+    return "%016x".format(java.util.Locale.US, h.toLong())
+}
+
 internal fun scanProjectStorage(
     entries: List<GalleryEntry>,
     diskCacheDir: File,
@@ -414,7 +424,9 @@ internal fun scanProjectStorage(
         val totalDir = dirBytes(art.dir)
         val artBytes = (totalDir - tlBytes).coerceAtLeast(0L)
         val key = art.dir.name
-        val matchedCache = cachePool.filter { it.name.contains(key, ignoreCase = true) }
+        val subDir = File(diskCacheDir, diskCacheArtworkKey(art.dir))
+        val subFiles = if (subDir.isDirectory) subDir.listFiles()?.filter { it.isFile } ?: emptyList() else emptyList()
+        val matchedCache = subFiles + cachePool.filter { it.name.contains(key, ignoreCase = true) }
         val cBytes = matchedCache.sumOf { it.length() }
         items.add(
             ProjectStorageItem(
@@ -649,7 +661,7 @@ private fun FakeGlassCapsule(
     val glassSourceBg = if (isLight) Color(0xFFE7E8EC) else Color(0xFF060608)
     val shadowAmbient = if (isLight) Color(0x1C000000) else Color(0x44000000)
     val shadowSpot = if (isLight) Color(0x28000000) else Color(0x66000000)
-    val specularEdge = if (isLight) Color(0xB8FFFFFF) else Color(0x30FFFFFF)
+    val specularEdge = if (isLight) Color(0xB0FFFFFF) else Color(0x42FFFFFF)
 
     Box(
         modifier
@@ -1620,35 +1632,54 @@ internal fun SwipeTagDotsBar(
     tags: List<GalleryTag>,
     currentTag: GalleryTag?,
     onPickTag: (GalleryTag?) -> Unit,
+    backdropLayer: GraphicsLayer? = null,
+    backdropOrigin: () -> Offset = { Offset.Zero },
+    scrollTick: () -> Int = { 0 },
 ) {
-    val bg = if (Pc.light) Color(0xEBFFFFFF) else Color(0xE8242428)
-    val rim = if (Pc.light) Color(0x22000000) else Color(0x26FFFFFF)
-    LazyRow(
-        Modifier
-            .widthIn(max = 264.dp)
-            .clip(CircleShape)
-            .background(bg)
-            .border(0.75.dp, rim, CircleShape),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items(tags, key = { it.id }) { tag ->
-            val active = currentTag?.id == tag.id
-            Box(
-                Modifier
-                    .size(22.dp)
-                    .clip(CircleShape)
-                    .background(tag.color)
-                    .then(
-                        if (active) {
-                            Modifier.border(2.2.dp, if (Pc.light) Color.Black else Color.White, CircleShape)
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .clickable { onPickTag(if (active) null else tag) },
-            )
+    val dotsRow: @Composable () -> Unit = {
+        LazyRow(
+            Modifier.widthIn(max = 264.dp),
+            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items(tags, key = { it.id }) { tag ->
+                val active = currentTag?.id == tag.id
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(tag.color)
+                        .then(
+                            if (active) {
+                                Modifier.border(2.2.dp, if (Pc.light) Color.Black else Color.White, CircleShape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .clickable { onPickTag(if (active) null else tag) },
+                )
+            }
+        }
+    }
+    if (!Pc.disableLiquidGlass && backdropLayer != null) {
+        GalleryLiquidGlassPill(
+            galleryLayer = backdropLayer,
+            galleryOrigin = backdropOrigin,
+            scrollTick = scrollTick,
+        ) {
+            dotsRow()
+        }
+    } else {
+        val bg = if (Pc.light) Color(0xEBFFFFFF) else Color(0xCC1C1C20)
+        val rim = if (Pc.light) Color(0x28000000) else Color(0x36FFFFFF)
+        Box(
+            Modifier
+                .clip(CircleShape)
+                .background(bg)
+                .border(0.75.dp, rim, CircleShape),
+        ) {
+            dotsRow()
         }
     }
 }
@@ -2045,6 +2076,18 @@ internal fun GalleryAppStorageView(
                     onRefreshStorage()
                     inspecting = null
                 },
+                onOptimizeStorage = {
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching { io.github.artcraftandroid.procraft.core.optimizeArtworkStorage(detail.artwork.dir.path).toLong() }.getOrDefault(0L)
+                    }
+                    onRefreshStorage()
+                    if (saved > 0L) {
+                        vm.showNotice("Saved ${formatPro6Bytes(saved)} on ${detail.artwork.name}")
+                    } else {
+                        vm.showNotice("${detail.artwork.name} is already optimized")
+                    }
+                    inspecting = null
+                },
                 onDelete = {
                     inspecting = null
                     onDeleteArtwork(detail.artwork)
@@ -2073,6 +2116,7 @@ private fun StorageProjectDetailDialog(
     onPickTag: (GalleryTag?) -> Unit,
     onOpen: () -> Unit,
     onClearProjectCache: () -> Unit,
+    onOptimizeStorage: suspend () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2113,7 +2157,7 @@ private fun StorageProjectDetailDialog(
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 StorageBreakdownBar("Artwork & Layers", item.artworkBytes, total, Pc.Accent, track)
                 StorageBreakdownBar("Time-lapse Video", item.timelapseBytes, total, Color(0xFFBF5AF2), track)
-                StorageBreakdownBar("Preview Disk Cache", item.cacheBytes, total, Color(0xFFFF9F0A), track)
+                StorageBreakdownBar("Disk Cache", item.cacheBytes, total, Color(0xFFFF9F0A), track)
             }
         }
 
@@ -2131,7 +2175,25 @@ private fun StorageProjectDetailDialog(
             inkOverride = Pc.Accent,
             onClick = onOpen,
         )
+        var optimizing by remember(item.artwork.dir.path) { mutableStateOf(false) }
+        androidx.compose.runtime.LaunchedEffect(optimizing) {
+            if (!optimizing) return@LaunchedEffect
+            try {
+                onOptimizeStorage()
+            } finally {
+                optimizing = false
+            }
+        }
         GlassSheetGroup {
+            GlassSheetRow(
+                label = if (optimizing) "Optimizing Layers..." else "Optimize Storage",
+                chips = if (optimizing) emptyList() else listOf("Lossless"),
+                inkOverride = Color(0xFF34C759),
+                onClick = {
+                    if (!optimizing) optimizing = true
+                },
+            )
+            GlassSheetHairline()
             if (item.cacheBytes > 0L) {
                 GlassSheetRow(
                     label = "Clear Project Cache",

@@ -381,11 +381,20 @@ impl CanvasSession {
         // the guide goes with the picture (undone with it)
         doc.guide.mirror(w, h, horizontal);
         let guide_moved = doc.guide != before.guide;
-        // paint kept off the canvas is cut off as the canvas turns over (undone with it)
+        // mirror off-canvas paint with the canvas when possible (undone with the flip)
         let mut outside_dropped = false;
+        let (dw, dh) = (st.doc.width(), st.doc.height());
         for id in &ids {
-            if doc.layer(*id).is_some_and(|l| l.outside.is_some()) {
-                doc.set_outside(*id, None);
+            if let Some(paint) = doc.layer(*id).and_then(|l| l.outside.clone()) {
+                match paint.mirrored(dw, dh, horizontal) {
+                    Ok(mirrored) => {
+                        doc.set_outside(*id, mirrored.map(std::sync::Arc::new));
+                    }
+                    Err(why) => {
+                        log::warn!("off-canvas paint on layer {} dropped during flip: {why}", id.0);
+                        doc.set_outside(*id, None);
+                    }
+                }
                 outside_dropped = true;
             }
         }

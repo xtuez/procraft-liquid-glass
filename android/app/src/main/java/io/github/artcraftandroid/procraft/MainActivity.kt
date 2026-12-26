@@ -56,6 +56,30 @@ class MainActivity : ComponentActivity() {
         runCatching { brushFilePicker.launch(arrayOf("*/*")) }.onFailure { AppLog.e("ProCraft", "opening the brush file picker", it) }
     }
 
+    private val brushQrPhotosPicker = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.importIbisQrUris(uris)
+    }
+    private val brushQrPhotosOpener: () -> Unit = {
+        runCatching {
+            brushQrPhotosPicker.launch(
+                androidx.activity.result.PickVisualMediaRequest(
+                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly,
+                ),
+            )
+        }.onFailure { AppLog.e("ProCraft", "opening the QR photos picker", it) }
+    }
+    private val brushQrFilesPicker = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.importIbisQrUris(uris)
+    }
+    private val brushQrFilesOpener: () -> Unit = {
+        runCatching { brushQrFilesPicker.launch(arrayOf("image/*", "application/zip", "*/*")) }
+            .onFailure { AppLog.e("ProCraft", "opening the QR files picker", it) }
+    }
+
     // a folder a plugin asked for (files.pick_folder): the system's folder picker, its answer back to the model
     private val pluginFolderPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
         vm.pluginFolderPicked(tree)
@@ -121,6 +145,8 @@ class MainActivity : ComponentActivity() {
         // a colour dragged down from the top bar puts back the bars the drag showed
         vm.hideSystemBars = barsHider
         vm.pickBrushFile = brushPickerOpener
+        vm.pickBrushQrPhotos = brushQrPhotosOpener
+        vm.pickBrushQrFiles = brushQrFilesOpener
         vm.openPluginFolderPicker = pluginFolderOpener
         vm.pluginFiles.opener = pluginFileOpener
         vm.switchToPhone = phoneSwitcher
@@ -383,6 +409,8 @@ class MainActivity : ComponentActivity() {
         if (vm.switchToPhone === phoneSwitcher) vm.switchToPhone = null
         if (vm.hideSystemBars === barsHider) vm.hideSystemBars = null
         if (vm.pickBrushFile === brushPickerOpener) vm.pickBrushFile = null
+        if (vm.pickBrushQrPhotos === brushQrPhotosOpener) vm.pickBrushQrPhotos = null
+        if (vm.pickBrushQrFiles === brushQrFilesOpener) vm.pickBrushQrFiles = null
         if (vm.openPluginFolderPicker === pluginFolderOpener) vm.openPluginFolderPicker = null
         if (vm.pluginFiles.opener === pluginFileOpener) vm.pluginFiles.opener = null
         super.onDestroy()

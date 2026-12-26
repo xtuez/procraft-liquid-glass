@@ -2215,17 +2215,17 @@ impl CanvasSession {
             }
         }
         if loaded {
-            // only with the library back can it be told which grains' and pictures' files nothing
-            // uses any more: those none of the libraries' files names (under their lock: one being
-            // kept meanwhile names its pictures first)
-            let _writing = library_writes();
-            // (and the sets of plugins waiting beside them, whose grains are named there)
-            let mut libraries = self.library_files(&dir);
-            libraries.extend(parked_set_files(&dir));
-            let st = self.shared.lock();
-            st.grain_store.forget_all_but(&st.grains_held(), &libraries);
-            drop(st);
-            crate::brush_pictures::forget_unnamed(&dir.join(crate::brush_pictures::FOLDER), &libraries);
+            // Run orphan grain/picture cleanup once per app launch instead of every artwork open
+            static BRUSH_GC_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !BRUSH_GC_DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let _writing = library_writes();
+                let mut libraries = self.library_files(&dir);
+                libraries.extend(parked_set_files(&dir));
+                let st = self.shared.lock();
+                st.grain_store.forget_all_but(&st.grains_held(), &libraries);
+                drop(st);
+                crate::brush_pictures::forget_unnamed(&dir.join(crate::brush_pictures::FOLDER), &libraries);
+            }
         }
         // the tools' brushes ready by the first stroke, their big pictures too where they are kept
         // (none is made for a brush not chosen)

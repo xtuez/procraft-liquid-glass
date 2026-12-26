@@ -340,11 +340,143 @@ pub struct LiveAdjustment {
     pub ui_state: Option<String>,
 }
 
+fn live_adj_default_true() -> bool {
+    true
+}
+
+fn live_adj_stack_version() -> u32 {
+    1
+}
+
+fn live_adj_first_id() -> u64 {
+    1
+}
+
+/// One filter entry inside a collapsible [`LiveAdjustmentStack`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiveAdjustmentItem {
+    pub id: u64,
+    #[serde(default = "live_adj_default_true")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub adjustment: LiveAdjustment,
+}
+
+/// Ordered stack of non-destructive filters stored in [`Layer::adjustment_data`].
+/// `items` intentionally lacks `#[serde(default)]` so legacy single-filter JSON falls back cleanly.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiveAdjustmentStack {
+    #[serde(default = "live_adj_stack_version")]
+    pub version: u32,
+    #[serde(default = "live_adj_first_id")]
+    pub next_id: u64,
+    pub items: Vec<LiveAdjustmentItem>,
+}
+
+impl LiveAdjustmentStack {
+    pub fn empty() -> Self {
+        Self { version: 1, next_id: 1, items: Vec::new() }
+    }
+
+    pub fn parse(data: &str) -> Self {
+        if let Ok(mut stack) = serde_json::from_str::<LiveAdjustmentStack>(data) {
+            let max_id = stack.items.iter().map(|it| it.id).max().unwrap_or(0);
+            if stack.next_id <= max_id {
+                stack.next_id = max_id.saturating_add(1);
+            }
+            return stack;
+        }
+        if let Ok(single) = serde_json::from_str::<LiveAdjustment>(data) {
+            return Self {
+                version: 1,
+                next_id: 2,
+                items: vec![LiveAdjustmentItem { id: 1, enabled: true, adjustment: single }],
+            };
+        }
+        Self::empty()
+    }
+
+    pub fn get(&self, id: u64) -> Option<&LiveAdjustmentItem> {
+        self.items.iter().find(|it| it.id == id)
+    }
+
+    pub fn push(&mut self, adjustment: LiveAdjustment) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id.saturating_add(1);
+        self.items.push(LiveAdjustmentItem { id, enabled: true, adjustment });
+        id
+    }
+
+    pub fn set_item(&mut self, id: u64, adjustment: LiveAdjustment) -> bool {
+        if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+            it.adjustment = adjustment;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle(&mut self, id: u64) -> bool {
+        if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+            it.enabled = !it.enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        if let Some(idx) = self.items.iter().position(|it| it.id == id) {
+            self.items.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_item(&mut self, id: u64, toward_top: bool) -> bool {
+        let Some(idx) = self.items.iter().position(|it| it.id == id) else { return false };
+        if toward_top {
+            if idx + 1 >= self.items.len() {
+                return false;
+            }
+            self.items.swap(idx, idx + 1);
+            true
+        } else {
+            if idx == 0 {
+                return false;
+            }
+            self.items.swap(idx, idx - 1);
+            true
+        }
+    }
+
+    pub fn to_json(&self) -> Option<String> {
+        if self.items.is_empty() {
+            return None;
+        }
+        serde_json::to_string(self).ok()
+    }
+}
+
 impl Layer {
-    /// Parses this adjustment layer's live filter payload, if present and valid.
+    /// Parses this adjustment layer's ordered live filter stack (legacy single-filter compatible).
+    pub fn live_adjustment_stack(&self) -> LiveAdjustmentStack {
+        self.adjustment_data
+            .as_deref()
+            .map(LiveAdjustmentStack::parse)
+            .unwrap_or_else(LiveAdjustmentStack::empty)
+    }
+
+    /// Parses the primary live filter payload (first enabled, or first item), for compatibility.
     pub fn live_adjustment(&self) -> Option<LiveAdjustment> {
-        let data = self.adjustment_data.as_deref()?;
-        serde_json::from_str(data).ok()
+        let stack = self.live_adjustment_stack();
+        stack
+            .items
+            .iter()
+            .find(|it| it.enabled)
+            .or_else(|| stack.items.first())
+            .map(|it| it.adjustment.clone())
     }
 }
 
@@ -2037,7 +2169,7 @@ impl Document {
     pub fn group_of(&self, id: LayerId) -> Option<LayerId> {
         let l = self.layer(id)?;
         let l = match l.kind {
-            LayerKind::Mask => self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint))?,
+            LayerKind::Mask => self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint | LayerKind::Group | LayerKind::Adjustment))?,
             _ => l,
         };
         l.parent.filter(|p| *p != l.id && self.layer(*p).is_some_and(|g| matches!(g.kind.clone(), LayerKind::Group)))
@@ -2120,7 +2252,7 @@ impl Document {
             }
             LayerKind::Mask => {
                 let owner =
-                    self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint | LayerKind::Adjustment))?.id;
+                    self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint | LayerKind::Group | LayerKind::Adjustment))?.id;
                 self.unit(owner)
             }
             LayerKind::Group => {
@@ -2128,7 +2260,7 @@ impl Document {
                 while start > 0 && self.layers.get(start - 1).is_some_and(|b| self.is_inside(b.id, id)) {
                     start -= 1;
                 }
-                Some(start..at + 1)
+                Some(start..at + 1 + usize::from(self.mask_of(id).is_some()))
             }
         }
     }
@@ -2150,7 +2282,7 @@ impl Document {
     /// white. None if the layer can't take one or has one.
     pub fn add_mask(&mut self, id: LayerId) -> Option<LayerId> {
         let at = self.index_of(id)?;
-        if !matches!(self.layer(id)?.kind, LayerKind::Paint) || self.mask_of(id).is_some() {
+        if !matches!(self.layer(id)?.kind, LayerKind::Paint | LayerKind::Group | LayerKind::Adjustment) || self.mask_of(id).is_some() {
             return None;
         }
         let mask = self.blank(LayerKind::Mask, "Layer Mask".to_owned(), Some(id));
@@ -2237,7 +2369,7 @@ impl Document {
     }
 
     pub fn set_collapsed(&mut self, id: LayerId, collapsed: bool) -> bool {
-        self.layer_mut(id).filter(|l| matches!(l.kind, LayerKind::Group)).map(|l| l.collapsed = collapsed).is_some()
+        self.layer_mut(id).filter(|l| matches!(l.kind, LayerKind::Group | LayerKind::Adjustment)).map(|l| l.collapsed = collapsed).is_some()
     }
 
     /// A copy of `id` just above it (same name and settings), made current. The renderer copies
@@ -2286,7 +2418,11 @@ impl Document {
     pub fn delete_layer(&mut self, id: LayerId) -> bool {
         let Some(layer) = self.layer(id) else { return false };
         let mut gone: Vec<LayerId> = match layer.kind {
-            LayerKind::Group => self.contents(id),
+            LayerKind::Group => {
+                let mut v = self.contents(id);
+                v.extend(self.mask_of(id));
+                v
+            }
             LayerKind::Paint | LayerKind::Adjustment => self.mask_of(id).into_iter().collect(),
             LayerKind::Mask => Vec::new(),
             LayerKind::Text(_) => Vec::new(),
@@ -2430,11 +2566,14 @@ impl Document {
 
     /// Whether paint layer `id` can be clipped: a paint layer is just below it in its group.
     pub fn can_clip(&self, id: LayerId) -> bool {
-        self.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Paint))
+        self.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Paint | LayerKind::Group | LayerKind::Adjustment))
             && self
                 .below(id)
                 .and_then(|b| self.layer(b))
-                .is_some_and(|b| matches!(b.kind, LayerKind::Paint) && (b.filter.is_none() || b.clipped))
+                .is_some_and(|b| {
+                    (matches!(b.kind, LayerKind::Paint | LayerKind::Group) && (b.filter.is_none() || b.clipped))
+                        || (matches!(b.kind, LayerKind::Adjustment) && b.clipped)
+                })
     }
 
     /// The layer `id` is clipped to: the nearest unclipped paint layer below it in its group.
@@ -2445,11 +2584,11 @@ impl Document {
         let mut at = self.below(id);
         for _ in 0..self.layers.len() {
             let l = self.layer(at?)?;
-            if !matches!(l.kind, LayerKind::Paint) {
+            if !matches!(l.kind, LayerKind::Paint | LayerKind::Group | LayerKind::Adjustment) {
                 return None;
             }
             if !l.clipped {
-                return Some(l.id);
+                return matches!(l.kind, LayerKind::Paint | LayerKind::Group).then_some(l.id);
             }
             at = self.below(l.id);
         }

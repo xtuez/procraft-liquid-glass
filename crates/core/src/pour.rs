@@ -249,7 +249,7 @@ impl Pour {
     /// Remembered as shown.
     /// Outgrown, and nothing changed, where its flood comes near the edge of the part of the canvas
     /// read for it.
-    fn pour_region(&mut self, threshold: f32, same_flood: bool, expand_px: f32) -> Result<Option<Poured>, Outgrown> {
+    fn pour_region(&mut self, threshold: f32, same_flood: bool, expand_px: f32, gap_px: u32) -> Result<Option<Poured>, Outgrown> {
         // the mask, and a rectangle it takes nothing outside of where that is known (a small fill
         // on a large canvas is worked on there alone)
         let mut mask = None;
@@ -257,14 +257,23 @@ impl Pour {
             let (mut m, mut within) = match &self.closed {
                 Some(closed) => (closed.clone(), None),
                 None => {
-                    let (m, within) = flood.mask_bounded(threshold);
+                    // Bucket Eraser maps ColorDrop's shared threshold to a line-safe range so thin
+                    // 1px textured/anti-aliased hair outlines always act as solid walls even at
+                    // default 0.50 threshold, while still scaling smoothly with the user's slider.
+                    let effective_threshold = if self.erase && threshold < 0.99 {
+                        (threshold.clamp(0.0, 1.0) * 0.28).clamp(0.0, 0.30)
+                    } else {
+                        threshold
+                    };
+                    let (m, within) = flood.mask_bounded_gap(effective_threshold, gap_px);
                     if within.or_else(|| m.bounds()).is_some_and(|r| self.outgrows(r)) {
                         return Err(Outgrown);
                     }
                     (m, within)
                 }
             };
-            // poured into what is see-through, it goes on under the line it stopped at
+            // poured into what is see-through, it goes on under the line it stopped at;
+            // when bucket-erasing via opaque Canvas composite, hug uphill into dark outline edges.
             if flood.colour[3] == 0 {
                 let pixels = self.elsewhere.as_deref().unwrap_or(&self.before);
                 match within {
@@ -273,6 +282,11 @@ impl Pour {
                         within = Some(grown(bounds, fill::EDGE_MOST as u32, m.width, m.height));
                     }
                     None => fill::under_edges(&mut m, pixels),
+                }
+            } else if self.erase && let Some(pixels) = self.elsewhere.as_deref() {
+                if let Some(bounds) = within.or_else(|| m.bounds()) {
+                    fill::under_contrast_edges_within(&mut m, pixels, flood.colour, bounds);
+                    within = Some(grown(bounds, 4, m.width, m.height));
                 }
             }
             if expand_px > 0.0 {
@@ -417,9 +431,9 @@ impl Pour {
     /// The pour as it now is, put on its layer in `canvas` where it changed (`same_flood`: only
     /// its threshold changed since it was last shown). Outgrown, and nothing shown, where its
     /// flood comes near the edge of the part of the canvas read.
-    fn show(&mut self, canvas: Option<&mut procraft_gpu::Canvas>, same_flood: bool, expand_px: f32) -> Result<(), Outgrown> {
+    fn show(&mut self, canvas: Option<&mut procraft_gpu::Canvas>, same_flood: bool, expand_px: f32, gap_px: u32) -> Result<(), Outgrown> {
         let threshold = self.shown as f32 / 1000.0;
-        let Some(([x, y, w, h], pixels)) = self.pour_region(threshold, same_flood, expand_px)? else { return Ok(()) };
+        let Some(([x, y, w, h], pixels)) = self.pour_region(threshold, same_flood, expand_px, gap_px)? else { return Ok(()) };
         if let Some(canvas) = canvas {
             canvas.put_layer_region(self.layer, x, y, w, h, pixels);
         }
@@ -516,20 +530,37 @@ fn end_pour(shared: &Shared, st: &mut State, keep: bool, name: Option<&str>) {
 impl State {
     /// The open pour shown as it now is (see [`Pour::show`]); measured again on the whole canvas
     /// first if it outgrew the part read for it.
-    fn show_pour(&mut self, same_flood: bool, expand_px: f32) {
+    fn show_pour(&mut self, same_flood: bool, expand_px: f32, gap_px: f32) {
+        let gap = if gap_px.is_finite() && gap_px >= 10.5 { fill::SMART_GAP } else if gap_px.is_finite() { gap_px.clamp(0.0, 10.0).round() as u32 } else { 0 };
         let Some(pour) = self.pour.as_mut() else { return };
-        if pour.show(self.canvas.as_deref_mut(), same_flood, expand_px).is_ok() {
+        if pour.show(self.canvas.as_deref_mut(), same_flood, expand_px, gap).is_ok() {
             return;
         }
         self.widen_pour();
         if let Some(pour) = self.pour.as_mut() {
-            let _ = pour.show(self.canvas.as_deref_mut(), false, expand_px);
+            let _ = pour.show(self.canvas.as_deref_mut(), false, expand_px, gap);
         }
     }
 
     /// The open pour measured on the whole canvas from now on (see [`Pour::widen`]): the whole
     /// layer read, as it was where the pour has poured. Kept to the part it has if the canvas
     /// can't be read.
+    fn read_reference_full(&mut self, r: LayerId) -> Option<Vec<u8>> {
+        if self.doc.layer(r).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Group) {
+            let left_out: Vec<_> = self
+                .doc
+                .layers()
+                .iter()
+                .map(|l| l.id)
+                .filter(|&id| id != r && !self.doc.is_inside(id, r))
+                .collect();
+            let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return None };
+            canvas.read_composite_without(gpu, &mut self.doc, &left_out).ok()
+        } else {
+            self.layer_pixels(r)
+        }
+    }
+
     fn widen_pour(&mut self) {
         let Some((layer, area, measured, (cw, ch))) =
             self.pour.as_ref().map(|p| (p.layer, p.area, p.measured_on, p.canvas))
@@ -547,7 +578,7 @@ impl State {
         };
         let before = read(self, layer);
         let elsewhere = match measured {
-            Measured::Reference(r) => read(self, r).map(Some),
+            Measured::Reference(r) => self.read_reference_full(r).map(Some),
             Measured::Own => Some(None),
             Measured::AllLayers => None,
         };
@@ -831,7 +862,7 @@ impl CanvasSession {
         };
         // moved within what it filled, from the same colour: nothing changes
         if !same {
-            st.show_pour(false, st.pour_expand);
+            st.show_pour(false, st.pour_expand, st.pour_gap);
             self.shared.frame(st);
         }
         true
@@ -849,6 +880,15 @@ impl CanvasSession {
 
     pub fn pour_expand(&self) -> f32 {
         self.shared.lock().pour_expand
+    }
+
+    pub fn set_pour_gap(&self, pixels: f32) {
+        let p = if pixels.is_finite() { pixels.clamp(0.0, 11.0) } else { 0.0 };
+        self.shared.lock().pour_gap = p;
+    }
+
+    pub fn pour_gap(&self) -> f32 {
+        self.shared.lock().pour_gap
     }
 
     pub fn pour_source(&self) -> PourSource {
@@ -973,13 +1013,17 @@ impl CanvasSession {
 
         let width = st.doc.width();
         let height = st.doc.height();
+        let mut commit_step = keep && lasso.points.len() >= 3;
         if keep && lasso.points.len() >= 3 {
             if lasso.mode == SpecialPenMode::LassoFill || lasso.mode == SpecialPenMode::LassoEraser {
+                st.last_overlap = None;
                 apply_lasso_live(st, &mut lasso);
             } else if lasso.mode == SpecialPenMode::LassoBucket {
-                let mut mask = Mask::polygon(width, height, &lasso.points);
+                commit_step = false;
+                let poly = Mask::polygon(width, height, &lasso.points);
                 let source = lasso.composite.as_deref().unwrap_or(&lasso.before);
-                mask = fill::lasso_bucket_mask(&mask, source, width, height, lasso.threshold);
+                let gap_px = if st.pour_gap >= 10.5 { fill::SMART_GAP } else if st.pour_gap > 0.01 { (st.pour_gap.round() as u32).clamp(1, 20) } else { 2 };
+                let (mut mask, bg_color) = fill::lasso_bucket_mask_gap(&poly, source, width, height, lasso.threshold, gap_px);
                 if st.pour_expand > 0.0 {
                     fill::expand_mask(&mut mask.data, width as usize, height as usize, st.pour_expand);
                 }
@@ -1010,20 +1054,131 @@ impl CanvasSession {
                     let part = Mask { width: rw, height: rh, data };
                     let alpha_lock = st.doc.layer(lasso.layer).map_or(false, |l| l.alpha_lock);
                     let color = [lasso.r.clamp(0.0, 1.0), lasso.g.clamp(0.0, 1.0), lasso.b.clamp(0.0, 1.0)];
-                    fill::pour_over(&mut pixels, &part, color, alpha_lock);
+                    if lasso.composite.is_some() {
+                        fill::pour_over(&mut pixels, &part, color, alpha_lock);
+                    } else {
+                        fill::pour(&mut pixels, &part, bg_color, color, alpha_lock);
+                    }
                     if let Some(canvas) = st.canvas.as_mut() {
                         canvas.put_layer_region(lasso.layer, rx, ry, rw, rh, pixels);
                     }
+                    commit_step = true;
+                }
+                st.last_overlap = None;
+            } else if lasso.mode == SpecialPenMode::OverlapFix
+                || lasso.mode == SpecialPenMode::TrimOvershoot
+            {
+                commit_step = false;
+                st.last_overlap = None;
+                let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                    (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for p in &lasso.points {
+                    if p.x.is_finite() && p.y.is_finite() {
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                    }
+                }
+                if min_x <= max_x && min_y <= max_y && width > 0 && height > 0 {
+                    let lasso_w = (max_x.ceil() - min_x.floor()).max(1.0) as u64;
+                    let lasso_h = (max_y.ceil() - min_y.floor()).max(1.0) as u64;
+                    let margin = if (lasso_w + 128).saturating_mul(lasso_h + 128) <= 1_200_000 { 64i64 } else { 20i64 };
+                    let rx = (min_x.floor() as i64 - margin).clamp(0, width as i64) as u32;
+                    let ry = (min_y.floor() as i64 - margin).clamp(0, height as i64) as u32;
+                    let x1 = (max_x.ceil() as i64 + margin).clamp(0, width as i64) as u32;
+                    let y1 = (max_y.ceil() as i64 + margin).clamp(0, height as i64) as u32;
+                    let rw = x1.saturating_sub(rx);
+                    let rh = y1.saturating_sub(ry);
+                    if rw >= 5 && rh >= 5 && (rw as u64).saturating_mul(rh as u64) <= 1_000_000 {
+                        let shifted: Vec<Vec2> = lasso
+                            .points
+                            .iter()
+                            .map(|p| Vec2::new(p.x - rx as f32, p.y - ry as f32))
+                            .collect();
+                        let mut mask = Mask::polygon(rw, rh, &shifted);
+                        if let Some(sel) = st.reach_selection() {
+                            let stride = width as usize;
+                            for y in 0..rh as usize {
+                                let sy = ry as usize + y;
+                                let src_row = &sel.data[sy * stride + rx as usize..sy * stride + rx as usize + rw as usize];
+                                let dst_row = &mut mask.data[y * rw as usize..(y + 1) * rw as usize];
+                                for (m, &s) in dst_row.iter_mut().zip(src_row) {
+                                    *m = ((u16::from(*m) * u16::from(s) + 127) / 255) as u8;
+                                }
+                            }
+                        }
+                        let stride = width as usize;
+                        let expected = rw as usize * rh as usize * 4;
+                        let mut orig_roi = Vec::with_capacity(expected);
+                        for y in ry..ry + rh {
+                            let start = (y as usize * stride + rx as usize) * 4;
+                            let end = start + rw as usize * 4;
+                            if let Some(slice) = lasso.before.get(start..end) {
+                                orig_roi.extend_from_slice(slice);
+                            }
+                        }
+                        if orig_roi.len() == expected {
+                            let mode = if lasso.mode == SpecialPenMode::TrimOvershoot {
+                                procraft_engine::overlap::OverlapMode::TrimOvershoot
+                            } else {
+                                procraft_engine::overlap::OverlapMode::CutOverlap
+                            };
+                            let params = procraft_engine::overlap::OverlapParams {
+                                mode,
+                                gap_px: -1.0,
+                                ..procraft_engine::overlap::OverlapParams::default()
+                            };
+                            let res = procraft_engine::overlap::fix_overlaps(
+                                &orig_roi,
+                                &mask.data,
+                                rw,
+                                rh,
+                                params,
+                            );
+                            if res.crossings_found > 0 && res.primary_erase.iter().any(|&v| v > 0) {
+                                let mut pixels = orig_roi.clone();
+                                procraft_engine::overlap::apply_erase_mask(&mut pixels, &res.primary_erase);
+                                if let Some(canvas) = st.canvas.as_mut() {
+                                    canvas.put_layer_region(lasso.layer, rx, ry, rw, rh, pixels);
+                                }
+                                st.last_overlap = Some(LastOverlapFix {
+                                    layer: lasso.layer,
+                                    revision: 0,
+                                    rx,
+                                    ry,
+                                    rw,
+                                    rh,
+                                    orig_roi,
+                                    primary_erase: res.primary_erase,
+                                    swapped_erase: res.swapped_erase,
+                                    is_swapped: false,
+                                    can_swap: res.can_swap,
+                                    crossings: u32::try_from(res.crossings_found).unwrap_or(u32::MAX),
+                                    anchor: [(min_x + max_x) * 0.5, min_y.max(0.0)],
+                                });
+                                commit_step = true;
+                            }
+                        }
+                    } else if (rw as u64).saturating_mul(rh as u64) > 1_000_000 {
+                        log::warn!("special_pen overlap ROI too large ({rw}x{rh}); skipped");
+                    }
                 }
             }
+        } else if lasso.mode == SpecialPenMode::OverlapFix
+            || lasso.mode == SpecialPenMode::TrimOvershoot
+        {
+            st.last_overlap = None;
         }
         if let Some(canvas) = st.canvas.as_mut() {
-            if keep && lasso.points.len() >= 3 {
+            if commit_step {
                 let name = match lasso.mode {
                     SpecialPenMode::LassoFill => "Lasso Fill",
                     SpecialPenMode::LassoBucket => "Lasso Bucket",
                     SpecialPenMode::LassoEraser => "Lasso Eraser",
                     SpecialPenMode::BucketEraser => "Bucket Eraser",
+                    SpecialPenMode::OverlapFix => "Fix Overlap",
+                    SpecialPenMode::TrimOvershoot => "Trim Overshoot",
                 };
                 canvas.name_next_step(name);
                 canvas.release_layer(true, None);
@@ -1032,6 +1187,13 @@ impl CanvasSession {
             }
         }
         st.revision += 1;
+        if commit_step
+            && (lasso.mode == SpecialPenMode::OverlapFix || lasso.mode == SpecialPenMode::TrimOvershoot)
+        {
+            if let Some(ov) = st.last_overlap.as_mut() {
+                ov.revision = st.revision;
+            }
+        }
         self.shared.frame(st);
     }
 
@@ -1058,7 +1220,7 @@ impl CanvasSession {
             return;
         }
         pour.colour = colour;
-        st.show_pour(false, st.pour_expand);
+        st.show_pour(false, st.pour_expand, st.pour_gap);
         self.shared.frame(st);
     }
 
@@ -1072,7 +1234,7 @@ impl CanvasSession {
             return;
         }
         pour.shown = t;
-        st.show_pour(true, st.pour_expand);
+        st.show_pour(true, st.pour_expand, st.pour_gap);
         self.shared.frame(st);
     }
 
@@ -1132,10 +1294,13 @@ impl CanvasSession {
         // else on the reference layer when another layer is it
         let all_layers = st.pour_source == PourSource::Canvas;
         let reference = if st.pour_source == PourSource::ReferenceLayer { st.doc.reference().filter(|&r| r != current) } else { None };
+        let ref_is_group = reference.is_some_and(|r| {
+            st.doc.layer(r).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Group)
+        });
         // first only the part of the canvas about the point (a fill that comes near its edge reads
         // the rest)
         let full = [0, 0, w, h];
-        let area = if all_layers || whole_at_once() { full } else { pour_area(seed, (w, h)) };
+        let area = if all_layers || ref_is_group || whole_at_once() { full } else { pour_area(seed, (w, h)) };
         let read = |st: &mut State, id: LayerId| {
             if area == full { st.layer_pixels(id) } else { st.layer_part(id, area_rect(area)) }
         };
@@ -1153,7 +1318,7 @@ impl CanvasSession {
         let elsewhere = match (all_layers, elsewhere) {
             (true, _) => st.seen_layers_pixels(),
             (false, Some(read_ahead)) => Some(read_ahead),
-            (false, None) => reference.and_then(|r| read(st, r)),
+            (false, None) => reference.and_then(|r| if ref_is_group { st.read_reference_full(r) } else { read(st, r) }),
         };
         let measured_on = match (&elsewhere, reference) {
             (None, _) => Measured::Own,
@@ -1191,7 +1356,7 @@ impl CanvasSession {
             canvas.hold_layer(current);
         }
         st.pour = Some(pour);
-        st.show_pour(false, st.pour_expand);
+        st.show_pour(false, st.pour_expand, st.pour_gap);
         let region = st.pour.as_ref().and_then(Pour::shown_on_canvas);
         if let Some(region) = region.filter(|_| spread) {
             st.start_reveal(Vec2::new(x, y), region);
@@ -1215,10 +1380,17 @@ impl CanvasSession {
             if layer.plugin.is_some() || st.doc.is_locked(current) || layer.drawn_from_data() {
                 return None;
             }
-            if st.hooks.as_ref().is_some_and(|hooks| hooks.fill_all_layers()) {
+            if st.pour_source == PourSource::Canvas || st.hooks.as_ref().is_some_and(|hooks| hooks.fill_all_layers()) {
                 return None;
             }
-            let reference = st.doc.reference().filter(|&r| r != current);
+            let reference = if st.pour_source == PourSource::ReferenceLayer {
+                st.doc.reference().filter(|&r| r != current)
+            } else {
+                None
+            };
+            if reference.is_some_and(|r| st.doc.layer(r).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Group)) {
+                return None;
+            }
             let area = if whole_at_once() { [0, 0, w, h] } else { pour_area(seed, (w, h)) };
             let before = st.start_layer_part(current, area_rect(area))?;
             let other = match reference {
@@ -1277,7 +1449,8 @@ impl CanvasSession {
             if let (Some(pour), Some(closed)) = (st.pour.as_mut(), closed) {
                 pour.closed = Some(closed);
                 let expand = st.pour_expand;
-                let _ = pour.show(st.canvas.as_deref_mut(), false, expand);
+                let gap_px = if st.pour_gap.is_finite() && st.pour_gap >= 10.5 { fill::SMART_GAP } else if st.pour_gap.is_finite() { st.pour_gap.clamp(0.0, 10.0).round() as u32 } else { 0 };
+                let _ = pour.show(st.canvas.as_deref_mut(), false, expand, gap_px);
             }
             end_pour(&shared, st, true, name.as_deref());
             drop(guard);
@@ -1341,5 +1514,90 @@ pub(crate) mod tests {
         mask.data[0..2].fill(255);
         assert!(closed_by(&hooks, mask, (1, 0)).is_none());
         assert_eq!(hooks.take_said(), None);
+    }
+}
+
+
+pub(crate) struct LastOverlapFix {
+    pub layer: LayerId,
+    pub revision: u64,
+    pub rx: u32,
+    pub ry: u32,
+    pub rw: u32,
+    pub rh: u32,
+    pub orig_roi: Vec<u8>,
+    pub primary_erase: Vec<u8>,
+    pub swapped_erase: Vec<u8>,
+    pub is_swapped: bool,
+    pub can_swap: bool,
+    pub crossings: u32,
+    pub anchor: [f32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct LastOverlapInfo {
+    pub can_swap: bool,
+    pub is_swapped: bool,
+    pub crossings: u32,
+    pub screen_x: f32,
+    pub screen_y: f32,
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// Info about the most recent overlap fix (returns `None` once invalidated by edits/layer switch).
+    pub fn last_overlap_info(&self) -> Option<LastOverlapInfo> {
+        let st = self.shared.lock();
+        let ov = st.last_overlap.as_ref()?;
+        if ov.layer != st.doc.current() || ov.revision != st.revision {
+            return None;
+        }
+        let pos = st
+            .view
+            .map(|v| v.to_screen().apply(Vec2::new(ov.anchor[0], ov.anchor[1])))
+            .unwrap_or(Vec2::new(240.0, 200.0));
+        Some(LastOverlapInfo {
+            can_swap: ov.can_swap,
+            is_swapped: ov.is_swapped,
+            crossings: ov.crossings,
+            screen_x: pos.x,
+            screen_y: pos.y,
+        })
+    }
+
+    /// Swaps winning/losing strands for the most recent overlap fix (undoable).
+    pub fn swap_last_overlap(&self) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let (layer, rx, ry, rw, rh, next_swapped, pixels) = {
+            let Some(ov) = st.last_overlap.as_ref() else { return false };
+            if !ov.can_swap || ov.layer != st.doc.current() || ov.revision != st.revision || st.doc.is_locked(ov.layer) {
+                st.last_overlap = None;
+                return false;
+            }
+            let next_swapped = !ov.is_swapped;
+            let mask = if next_swapped { &ov.swapped_erase } else { &ov.primary_erase };
+            let mut pixels = ov.orig_roi.clone();
+            procraft_engine::overlap::apply_erase_mask(&mut pixels, mask);
+            (ov.layer, ov.rx, ov.ry, ov.rw, ov.rh, next_swapped, pixels)
+        };
+        let Some(canvas) = st.canvas.as_mut() else { return false };
+        canvas.hold_layer(layer);
+        canvas.put_layer_region(layer, rx, ry, rw, rh, pixels);
+        canvas.name_next_step("Swap Overlap");
+        canvas.release_layer(true, None);
+        st.revision += 1;
+        if let Some(ov) = st.last_overlap.as_mut() {
+            ov.is_swapped = next_swapped;
+            ov.revision = st.revision;
+        }
+        self.shared.frame(st);
+        true
+    }
+
+    /// Clears cached swap data for the most recent overlap fix.
+    pub fn clear_last_overlap(&self) {
+        let mut st = self.shared.lock();
+        st.last_overlap = None;
     }
 }

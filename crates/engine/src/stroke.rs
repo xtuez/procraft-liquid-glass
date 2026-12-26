@@ -3190,7 +3190,8 @@ impl StrokeBuilder {
     /// The stamp's size with `by` of it left (0..1, what the pressure and the speed leave): they
     /// take it down to the brush's least, not to nothing.
     fn sized(&self, by: f32) -> f32 {
-        let least = (self.brush.min_size.min(self.brush.biggest()) * self.scale).min(self.diameter);
+        let min_brush = self.brush.min_size.min(self.brush.biggest()) * self.scale;
+        let least = min_brush.min(self.diameter * 0.15).max(0.15 * self.scale).min(self.diameter);
         // pressed past full, it grows towards the brush's most size and no further
         let most = (self.brush.biggest() * self.scale).max(self.diameter);
         (least + (self.diameter - least) * by.max(0.0)).min(most).min(self.scaled_most())
@@ -3894,7 +3895,7 @@ impl StrokeBuilder {
         Stamp {
             center,
             // a shape goes on showing on the quad that reaches past it however small it gets
-            radius: (drawn_diam * 0.5).max(if self.brush.round_tip() { 0.25 } else { 0.01 }),
+            radius: (drawn_diam * 0.5).max(if self.brush.round_tip() { 0.12 } else { 0.01 }),
             alpha: (p.alpha * alpha).clamp(0.0, 1.0),
             angle: p.angle,
             roundness,

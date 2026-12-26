@@ -160,6 +160,60 @@ impl Paint {
     }
 }
 
+impl Paint {
+    /// Returns a mirrored copy of this layer's off-canvas tiles across the `canvas_width` ×
+    /// `canvas_height` canvas (splitting tiles onto the `SIDE` grid as needed).
+    /// Returns `Ok(None)` when empty, or `Err` if mirroring would exceed [`MOST_TILES`].
+    pub fn mirrored(&self, canvas_width: u32, canvas_height: u32, horizontal: bool) -> Result<Option<Self>, &'static str> {
+        let tiles = self.tiles().map_err(|_| "off-canvas paint unreadable")?;
+        if tiles.is_empty() {
+            return Ok(None);
+        }
+        let cw = i32::try_from(canvas_width).map_err(|_| "canvas too wide")?;
+        let ch = i32::try_from(canvas_height).map_err(|_| "canvas too tall")?;
+        let canvas = IRect::new(0, 0, cw, ch);
+        let mut dst_bufs: BTreeMap<At, Vec<u8>> = BTreeMap::new();
+        for (&(tx, ty), tile) in tiles {
+            let Some(src) = tile.pixels() else { continue };
+            for (i, px) in src.as_chunks::<4>().0.iter().enumerate() {
+                if px[3] == 0 {
+                    continue;
+                }
+                let ox = tx + (i % SIDE as usize) as i32;
+                let oy = ty + (i / SIDE as usize) as i32;
+                let (mx, my) = if horizontal { (cw - 1 - ox, oy) } else { (ox, ch - 1 - oy) };
+                if mx >= 0 && mx < cw && my >= 0 && my < ch {
+                    continue;
+                }
+                let dat = (mx.div_euclid(SIDE) * SIDE, my.div_euclid(SIDE) * SIDE);
+                if !dst_bufs.contains_key(&dat) && dst_bufs.len() >= MOST_TILES {
+                    return Err("mirrored off-canvas paint exceeds tile limit");
+                }
+                let lx = (mx - dat.0) as usize;
+                let ly = (my - dat.1) as usize;
+                let buf = dst_bufs.entry(dat).or_insert_with(|| vec![0u8; BYTES]);
+                let di = (ly * SIDE as usize + lx) * 4;
+                buf[di..di + 4].copy_from_slice(px);
+            }
+        }
+        let mut out_tiles = BTreeMap::new();
+        for (at, buf) in dst_bufs {
+            if let Some(t) = Tile::new(at, buf, canvas) {
+                out_tiles.insert(at, t);
+            }
+        }
+        if out_tiles.is_empty() {
+            return Ok(None);
+        }
+        let bytes = packed_bytes(&out_tiles);
+        Ok(Some(Self {
+            tiles: OnceLock::from(Ok(out_tiles)),
+            hash: OnceLock::new(),
+            bytes: AtomicU64::new(bytes),
+        }))
+    }
+}
+
 fn packed_bytes(tiles: &Tiles) -> u64 {
     tiles.values().map(|t| t.packed.len() as u64).sum()
 }

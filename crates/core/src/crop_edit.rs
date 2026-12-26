@@ -230,6 +230,10 @@ pub(crate) struct CropEdit {
     /// device being lost was told.
     pub(crate) failure: Option<String>,
     pub(crate) lost_told: bool,
+    /// Session-scoped undo tracking for Rotate 90° and Flip inside Crop and Resize.
+    has_rotated: bool,
+    flips_on_cur: usize,
+    flips_before_rotate: usize,
 }
 
 impl CropEdit {
@@ -508,8 +512,26 @@ impl CanvasSession {
         e.picture = None;
     }
 
-    /// Reset in Crop and Resize: as it starts, but snapping stays as it is.
+    /// Reset in Crop and Resize: reverts any in-session rotates/flips and resets the frame (snapping stays).
     pub fn crop_reset(&self) {
+        let (has_rotated, flips_cur, flips_before) = {
+            let mut st = self.shared.lock();
+            let e = &mut st.crop_edit;
+            let ops = (e.has_rotated, e.flips_on_cur, e.flips_before_rotate);
+            e.has_rotated = false;
+            e.flips_on_cur = 0;
+            e.flips_before_rotate = 0;
+            ops
+        };
+        for _ in 0..flips_cur {
+            self.undo();
+        }
+        if has_rotated {
+            self.undo();
+        }
+        for _ in 0..flips_before {
+            self.undo();
+        }
         self.fit_canvas_scaled(CROP_SCALE);
         let mut st = self.shared.lock();
         let (w, h, dpi) = (st.doc.width(), st.doc.height(), st.doc.dpi);
@@ -520,6 +542,7 @@ impl CanvasSession {
         e.size = (w, h);
         e.dpi = dpi;
         e.drag = None;
+        e.picture = None;
     }
 
     /// The crop as it stands; none outside Crop and Resize.
@@ -593,6 +616,9 @@ impl CanvasSession {
     pub fn crop_press(&self, x: f32, y: f32) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if st.crop_edit.snapping && st.crop_edit.rect.is_some() && st.crop_edit.picture.is_none() {
+            st.crop_edit.picture = Some(st.painted_bounds());
+        }
         let Some(rect) = st.crop_edit.rect else { return };
         let (Some(view), Some(from)) = (st.view, st.window_to_canvas(x, y)) else { return };
         let reach = REACH * st.interface_scale();
@@ -728,15 +754,125 @@ impl CanvasSession {
     /// Ends Crop and Resize: `keep` crops as set (and sets the DPI), else the canvas goes back as
     /// it was; either way it is fitted to the window again (cancelled, easing back). True if the
     /// canvas changed; false too if it couldn't be cropped ([`CanvasSession::take_failure`]).
+    /// Rotates the entire canvas 90° CW (`clockwise = true`) or CCW, swapping width and height so
+    /// nothing is cropped. Keeps the original pre-crop snapshot in `crop_undo` for Cancel/Reset/Undo.
+    pub fn crop_rotate_quarter(&self, clockwise: bool) -> bool {
+        let (sw, sh, had_rect, preserve_undo) = {
+            let st = self.shared.lock();
+            (st.doc.width(), st.doc.height(), st.crop_edit.rect.is_some(), st.crop_edit.has_rotated)
+        };
+        if !had_rect {
+            return false;
+        }
+        let ok = self.apply_crop_impl(|w, h| procraft_engine::crop::rotate_90(w, h, clockwise), preserve_undo);
+        if !ok {
+            return false;
+        }
+        let (nw, nh) = (sh.max(1), sw.max(1));
+        let (swf, shf) = (sw as f32, sh as f32);
+        let mut st = self.shared.lock();
+        let e = &mut st.crop_edit;
+        if !e.has_rotated {
+            e.flips_before_rotate = e.flips_on_cur;
+            e.has_rotated = true;
+        }
+        e.flips_on_cur = 0;
+        let next = if let Some([l, t, r, b]) = e.rect {
+            if clockwise {
+                [shf - b, l, shf - t, r]
+            } else {
+                [t, swf - r, b, swf - l]
+            }
+        } else {
+            [0.0, 0.0, nw as f32, nh as f32]
+        };
+        e.rect = Some(next);
+        e.size = if e.resample {
+            (e.size.1, e.size.0)
+        } else {
+            ((next[2] - next[0]).round().max(1.0) as u32, (next[3] - next[1]).round().max(1.0) as u32)
+        };
+        e.drag = None;
+        e.picture = None;
+        let angle = e.angle;
+        let (ww, wh) = st.window_size;
+        let fit = procraft_engine::view::View::fit((nw, nh), (ww, wh)).to_screen();
+        let (cx, cy) = (ww as f32 / 2.0, wh as f32 / 2.0);
+        let shrunk = fit
+            .then(procraft_engine::geom::Affine::translate(Vec2::new(-cx, -cy)))
+            .then(procraft_engine::geom::Affine::scale(CROP_SCALE))
+            .then(procraft_engine::geom::Affine::translate(Vec2::new(cx, cy)));
+        st.view = Some(procraft_engine::view::View::from_affine(shrunk));
+        st.view_motion = None;
+        if angle != 0.0 {
+            let mirrored = st.view.is_some_and(|v| v.to_screen().determinant() < 0.0);
+            st.turn_view_about(
+                Vec2::new((next[0] + next[2]) / 2.0, (next[1] + next[3]) / 2.0),
+                if mirrored { angle } else { -angle },
+            );
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.invalidate();
+        }
+        self.shared.frame(&mut st);
+        true
+    }
+
+    /// Mirrors the entire canvas horizontally (`horizontal = true`) or vertically inside Crop and Resize.
+    pub fn crop_flip(&self, horizontal: bool) -> bool {
+        let can_flip = {
+            let st = self.shared.lock();
+            st.crop_edit.rect.is_some() && st.canvas.is_some()
+        };
+        if !can_flip {
+            return false;
+        }
+        self.flip_canvas(horizontal);
+        let mut st = self.shared.lock();
+        let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
+        let e = &mut st.crop_edit;
+        if let Some([l, t, r, b]) = e.rect {
+            e.rect = Some(if horizontal {
+                [w - r, t, w - l, b]
+            } else {
+                [l, h - b, r, h - t]
+            });
+        }
+        if e.angle != 0.0 {
+            e.angle = -e.angle;
+        }
+        e.flips_on_cur += 1;
+        e.drag = None;
+        e.picture = None;
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.invalidate();
+        }
+        self.shared.frame(&mut st);
+        true
+    }
+
     pub fn crop_end(&self, keep: bool) -> bool {
-        let (rect, angle, resample, size, dpi) = {
+        let (rect, angle, resample, size, dpi, has_rotated, flips_cur, flips_before) = {
             let mut st = self.shared.lock();
             let e = &mut st.crop_edit;
             let Some(rect) = e.rect.take() else { return false };
             e.drag = None;
-            (rect, e.angle, e.resample, e.size, e.dpi)
+            let ops = (e.has_rotated, e.flips_on_cur, e.flips_before_rotate);
+            e.has_rotated = false;
+            e.flips_on_cur = 0;
+            e.flips_before_rotate = 0;
+            (rect, e.angle, e.resample, e.size, e.dpi, ops.0, ops.1, ops.2)
         };
         if !keep {
+            for _ in 0..flips_cur {
+                self.undo();
+            }
+            if has_rotated {
+                self.undo();
+            }
+            for _ in 0..flips_before {
+                self.undo();
+            }
             self.ease_to_fit();
             return false;
         }
@@ -758,7 +894,11 @@ impl CanvasSession {
             && h.round() as u32 == ch
             && angle == 0.0
             && size == (cw, ch);
-        let cropped = !same && self.crop_canvas(l, t, w, h, angle, resample, size.0, size.1);
+        let cropped = !same
+            && self.apply_crop_impl(
+                |_sw, _sh| procraft_engine::crop::crop([l, t, w, h], angle, resample.then_some(size)),
+                has_rotated,
+            );
         // the DPI too, unless a crop was wanted and couldn't be made: then nothing changes
         if (same || cropped) && (dpi - canvas_dpi).abs() > 0.01 {
             self.set_dpi(dpi);

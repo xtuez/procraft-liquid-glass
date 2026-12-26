@@ -129,17 +129,88 @@ object TextRenderer {
             letterSpacing = info.tracking + info.kerning
             isUnderlineText = info.underline
             fontFeatureSettings = if (info.font == "sans-serif-smallcaps") "smcp" else null
+            color = android.graphics.Color.rgb(
+                (info.r.coerceIn(0f, 1f) * 255f).roundToInt(),
+                (info.g.coerceIn(0f, 1f) * 255f).roundToInt(),
+                (info.b.coerceIn(0f, 1f) * 255f).roundToInt(),
+            )
         }
-        val displayText = if (info.allCaps) info.text.uppercase() else info.text
+        val rawText = if (info.allCaps) info.text.uppercase() else info.text
+        val displayText = if (info.vertical) {
+            buildString(rawText.length * 2) {
+                var i = 0
+                while (i < rawText.length) {
+                    val ch = rawText[i]
+                    append(ch)
+                    if (ch != '\n' && i + 1 < rawText.length && rawText[i + 1] != '\n') {
+                        append('\n')
+                    }
+                    i++
+                }
+            }
+        } else {
+            rawText
+        }
         
-        val layoutWidth = if (info.width > 0f) {
+        val styledText: CharSequence = if (info.runs.isEmpty()) {
+            displayText
+        } else {
+            android.text.SpannableStringBuilder(displayText).apply {
+                var corePos = 0u
+                for (run in info.runs) {
+                    val nextCorePos = corePos + run.len
+                    val utf16Start = io.github.artcraftandroid.procraft.core.textIndexToUtf16(info.text, corePos).toInt()
+                    val utf16End = io.github.artcraftandroid.procraft.core.textIndexToUtf16(info.text, nextCorePos).toInt()
+                    val spanStart = mapTextOffset(info.text, utf16Start, info.vertical).coerceIn(0, length)
+                    val spanEnd = mapTextOffset(info.text, utf16End, info.vertical).coerceIn(spanStart, length)
+                    if (spanEnd > spanStart) {
+                        val runFace = typeface(run.font, run.style)
+                        val runSize = run.size.coerceAtLeast(1f)
+                        val runSpacing = run.tracking + run.kerning
+                        val runBaselinePx = (run.baseline * runSize).roundToInt()
+                        val runAlpha = (run.opacity.coerceIn(0f, 1f) * 255f).roundToInt()
+                        val runColor = android.graphics.Color.rgb(
+                            (run.r.coerceIn(0f, 1f) * 255f).roundToInt(),
+                            (run.g.coerceIn(0f, 1f) * 255f).roundToInt(),
+                            (run.b.coerceIn(0f, 1f) * 255f).roundToInt(),
+                        )
+                        setSpan(
+                            object : android.text.style.MetricAffectingSpan() {
+                                private fun applyRun(tp: android.text.TextPaint) {
+                                    tp.typeface = runFace
+                                    tp.textSize = runSize
+                                    tp.letterSpacing = runSpacing
+                                    tp.isUnderlineText = run.underline
+                                    tp.fontFeatureSettings = if (run.font == "sans-serif-smallcaps") "smcp" else null
+                                    tp.baselineShift = -runBaselinePx
+                                    tp.color = runColor
+                                    tp.alpha = runAlpha
+                                    if (run.outline) {
+                                        tp.style = android.graphics.Paint.Style.STROKE
+                                        tp.strokeWidth = maxOf(runSize * 0.04f, 1.5f)
+                                    }
+                                }
+                                override fun updateDrawState(tp: android.text.TextPaint) = applyRun(tp)
+                                override fun updateMeasureState(tp: android.text.TextPaint) = applyRun(tp)
+                            },
+                            spanStart,
+                            spanEnd,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                    corePos = nextCorePos
+                }
+            }
+        }
+
+        val layoutWidth = if (info.width > 0f && !info.vertical) {
             info.width.roundToInt().coerceAtLeast(1)
         } else {
-            kotlin.math.ceil(android.text.StaticLayout.getDesiredWidth(displayText, paint)).toInt().coerceAtLeast(1)
+            kotlin.math.ceil(android.text.StaticLayout.getDesiredWidth(styledText, paint)).toInt().coerceAtLeast(1)
         }
 
         val layout = if (android.os.Build.VERSION.SDK_INT >= 23) {
-            android.text.StaticLayout.Builder.obtain(displayText, 0, displayText.length, paint, layoutWidth)
+            android.text.StaticLayout.Builder.obtain(styledText, 0, styledText.length, paint, layoutWidth)
                 .setAlignment(when (info.align) {
                     io.github.artcraftandroid.procraft.core.TextAlignment.CENTER -> android.text.Layout.Alignment.ALIGN_CENTER
                     io.github.artcraftandroid.procraft.core.TextAlignment.RIGHT -> android.text.Layout.Alignment.ALIGN_OPPOSITE
@@ -150,7 +221,7 @@ object TextRenderer {
                 .build()
         } else {
             @Suppress("DEPRECATION")
-            android.text.StaticLayout(displayText, paint, layoutWidth, when (info.align) {
+            android.text.StaticLayout(styledText, paint, layoutWidth, when (info.align) {
                 io.github.artcraftandroid.procraft.core.TextAlignment.CENTER -> android.text.Layout.Alignment.ALIGN_CENTER
                 io.github.artcraftandroid.procraft.core.TextAlignment.RIGHT -> android.text.Layout.Alignment.ALIGN_OPPOSITE
                 else -> android.text.Layout.Alignment.ALIGN_NORMAL
@@ -170,6 +241,58 @@ object TextRenderer {
         val from = io.github.artcraftandroid.procraft.core.textIndexFromUtf16(t.text, start.coerceAtLeast(0).toUInt())
         val to = io.github.artcraftandroid.procraft.core.textIndexFromUtf16(t.text, end.coerceAtLeast(0).toUInt())
         return io.github.artcraftandroid.procraft.core.drawChosenText(t, from, to, ring.toUInt())
+    }
+
+    private fun mapTextOffset(text: String, offset: Int, vertical: Boolean): Int {
+        val clamped = offset.coerceIn(0, text.length)
+        if (!vertical) return clamped
+        var mapped = 0
+        var i = 0
+        while (i < clamped) {
+            val ch = text[i]
+            mapped++
+            if (ch != '\n' && i + 1 < text.length && text[i + 1] != '\n') {
+                mapped++
+            }
+            i++
+        }
+        return mapped
+    }
+    /** Caret (x, top, bottom) in canvas coordinates, pixel-aligned with StaticLayout. */
+    fun caretAligned(info: TextInfo, offset: Int): FloatArray {
+        fonts()
+        val (layout, _, _) = buildStaticLayout(info)
+        val topOffset = info.y - info.baseline * info.size
+        val mapped = mapTextOffset(info.text, offset, info.vertical).coerceIn(0, layout.text.length)
+        val line = layout.getLineForOffset(mapped)
+        val x = info.x + layout.getPrimaryHorizontal(mapped)
+        val top = topOffset + layout.getLineTop(line).toFloat()
+        val bottom = topOffset + layout.getLineBottom(line).toFloat()
+        return floatArrayOf(x, top, bottom)
+    }
+    /** Character index in info.text nearest to canvas coordinates (canvasX, canvasY). */
+    fun offsetAt(info: TextInfo, canvasX: Float, canvasY: Float): Int {
+        fonts()
+        if (info.text.isEmpty()) return 0
+        val (layout, _, _) = buildStaticLayout(info)
+        val topOffset = info.y - info.baseline * info.size
+        val localY = (canvasY - topOffset).roundToInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0))
+        val line = layout.getLineForVertical(localY)
+        val localX = (canvasX - info.x)
+        val mappedOffset = layout.getOffsetForHorizontal(line, localX).coerceIn(0, layout.text.length)
+        if (!info.vertical) return mappedOffset.coerceIn(0, info.text.length)
+        // Map back from vertical displayText (with inserted newlines) to info.text index
+        var origIdx = 0
+        var dispIdx = 0
+        while (origIdx < info.text.length && dispIdx < mappedOffset) {
+            val ch = info.text[origIdx]
+            dispIdx++
+            if (ch != '\n' && origIdx + 1 < info.text.length && info.text[origIdx + 1] != '\n') {
+                dispIdx++
+            }
+            origIdx++
+        }
+        return origIdx.coerceIn(0, info.text.length)
     }
 
     fun bounds(info: TextInfo): RectF {
@@ -202,7 +325,7 @@ object TextRenderer {
         val pxPerPt = maxOf(dpi, 72f) / 72f
         val extraPadPx = kotlin.math.ceil(maxOf(info.fillWeightPt, 0f) * pxPerPt + (if (info.strokeEnabled) info.strokeWidthPt * pxPerPt else 0f) + 6f).toInt()
 
-        val key = listOf(info.text, info.font, info.style, info.size, info.kerning, info.tracking, info.leading, info.baseline, info.opacity, info.align, info.underline, info.outline, info.vertical, info.allCaps, info.r, info.g, info.b, info.width, info.fillEnabled, info.fillWeightPt, info.strokeEnabled, info.strokeWidthPt, info.strokeR, info.strokeG, info.strokeB)
+        val key = listOf(info.text, info.font, info.style, info.size, info.kerning, info.tracking, info.leading, info.baseline, info.opacity, info.align, info.underline, info.outline, info.vertical, info.allCaps, info.r, info.g, info.b, info.width, info.fillEnabled, info.fillWeightPt, info.strokeEnabled, info.strokeWidthPt, info.strokeR, info.strokeG, info.strokeB, info.runs)
 
         val b = bounds(info)
         val boxX = b.left.toInt()
@@ -298,12 +421,13 @@ object TextRenderer {
         if (!info.strokeEnabled && kotlin.math.abs(fillWeightPx) < 0.05f) {
             if (!info.fillEnabled) return outBitmap
             val aMult = info.opacity.coerceIn(0f, 1f)
-            val fr = info.r.coerceIn(0f, 1f)
-            val fg = info.g.coerceIn(0f, 1f)
-            val fb = info.b.coerceIn(0f, 1f)
             for (i in 0 until count) {
                 val fa = alpha[i] * aMult
                 if (fa > 1e-4f) {
+                    val src = rawPixels[i]
+                    val fr = ((src ushr 16) and 0xFF) / 255f
+                    val fg = ((src ushr 8) and 0xFF) / 255f
+                    val fb = (src and 0xFF) / 255f
                     val pa = (fa * 255f).roundToInt().coerceIn(0, 255)
                     val pr = (fr * fa * 255f).roundToInt().coerceIn(0, 255)
                     val pg = (fg * fa * 255f).roundToInt().coerceIn(0, 255)

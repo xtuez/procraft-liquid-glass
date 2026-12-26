@@ -45,7 +45,7 @@ const TAP_SLOP: f32 = 24.0;
 const TAP_REACH: f32 = 6.0;
 /// Each of the fingers tapped together stays short of this (points) from where it landed, and
 /// two of them short of moving the canvas ([`VIEW_SLOP`]).
-const FINGERS_TAP_SLOP: f32 = 15.0;
+const FINGERS_TAP_SLOP: f32 = 11.0;
 /// A touch on the canvas with a panel open moved this far (points) is a drag, not a tap.
 const PANEL_SLOP: f32 = 10.0;
 /// How long the clone source is held on, still, to lock it (or let it go), where the app asks
@@ -83,7 +83,7 @@ const PEN_HOVER_STALE_S: f32 = 0.5;
 const HOVER_TOUCH_GRACE_S: f32 = 0.2;
 /// After the pen leaves (lifts, or stops being held over the canvas), a finger landing alone is
 /// still taken for the hand that held it for this long (seconds).
-const PEN_GONE_S: f32 = 0.5;
+const PEN_GONE_S: f32 = 1.2;
 
 /// Says in the log, once a run each, how a finger landed with Hover's touch on: while the pen was
 /// held over the canvas (`hovering`), or not (`taken` all the same, its hover having ended just
@@ -122,7 +122,7 @@ const PEN_PRESSURE_WAIT_MS: f64 = 150.0;
 /// While the pen is near, fingers landing within this long (milliseconds) of each other make a
 /// gesture, as long as a gesture takes fingers joining it; one landing alone is a hand resting on
 /// the screen. Hands tap two fingers up to 200 apart, so a shorter wait lost taps after the pen.
-const TOGETHER_MS: f64 = 250.0;
+const TOGETHER_MS: f64 = 130.0;
 /// A finger's stroke shows the brush's outline (Brush cursor, while painting) only once it has
 /// been down this long (milliseconds) alone: a pinch's second finger lands sooner, and the
 /// outline flashed under the first as each pinch began (see
@@ -353,6 +353,8 @@ pub enum SpecialPenMode {
     LassoBucket,
     LassoEraser,
     BucketEraser,
+    OverlapFix,
+    TrimOvershoot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]

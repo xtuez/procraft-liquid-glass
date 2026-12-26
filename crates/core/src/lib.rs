@@ -819,7 +819,9 @@ pub(crate) struct State {
     pub(crate) reconfigure: bool,
     pub(crate) pour_source: PourSource,
     pub(crate) pour_expand: f32,
+    pub(crate) pour_gap: f32,
     pub(crate) special_lasso: Option<pour::SpecialLassoState>,
+    pub(crate) last_overlap: Option<pour::LastOverlapFix>,
     pub(crate) shape_tool_run: Option<shape_tool::ShapeToolRun>,
     /// Whether the window's surface may be wide colour (Display P3) at all: the app turns it off
     /// for a screen that shows it wrongly. On until told.
@@ -1154,6 +1156,8 @@ pub(crate) struct State {
     /// How the gallery shows the artwork: turned this many quarter turns clockwise, as its canvas
     /// was left (kept with it).
     pub(crate) turns: u8,
+    /// Navigasi terakhir dari `last_view.json`, dipasang sekali saat ukuran jendela diketahui.
+    pub(crate) pending_view: Option<project::SavedView>,
     /// How far the view has turned with the window as the device turned (radians), the canvas
     /// staying put on the glass: not a turn of the canvas, so the gallery's turn leaves it out.
     pub(crate) screen_follow: f32,
@@ -1368,7 +1372,7 @@ impl State {
         procraft_gpu::SurroundGrid {
             spacing: GRID_SPACING_PT * s,
             origin: [x + by.x, y + by.y],
-            top: GRID_TOP_PT * self.interface_scale() + by.y,
+            top: by.y,
             width: GRID_WIDTH_PT * s,
             color: if self.light { GRID_LINE_LIGHT } else { GRID_LINE },
             // a plugin's picture covering the window in place of the lines
@@ -1398,6 +1402,13 @@ impl State {
     /// zoom and place from before are not kept).
     pub(crate) fn place_view(&mut self) {
         if self.view.is_none() {
+            if let Some(saved) = self.pending_view.take() {
+                if let Some((view, followed)) = saved.to_view((self.doc.width(), self.doc.height()), self.window_size) {
+                    self.screen_follow = followed;
+                    self.view = Some(view);
+                    return;
+                }
+            }
             self.screen_follow = 0.0;
             self.view = Some(self.fitted_view());
         }
@@ -3040,7 +3051,7 @@ impl Shared {
         let mut st = self.lock();
         // (made: one may be made here again below, if this one is stale)
         st.canvas_making = false;
-        if st.canvas.is_some() {
+        if st.canvas.is_some() || st.closed {
             return Ok(());
         }
         let same = st.doc == *doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
@@ -3147,10 +3158,17 @@ fn canvas_of_opened(
         // each file decoded and its compressed copy made on the readers' threads: those below the
         // top layers that fit are parked, those that fit keep it, so letting them go later needs
         // no reading back
-        let first_resident = ids.len().saturating_sub(procraft_gpu::most_resident(budget, w, h));
+        let composite_snap = if ids.len() > 4 {
+            (0..ids.len())
+                .find_map(|i| opened(i).and_then(|l| l.disk_cache_target()).map(|(dir, _, _)| dir))
+                .and_then(|dir| crate::disk_cache::read_composite(&dir, w, h))
+        } else {
+            None
+        };
+        let resident_limit = if composite_snap.is_some() { 0 } else { procraft_gpu::most_resident(budget, w, h) };
         // the copies of layers that go up take an eighth of the textures' budget at most, and
         // only those that pack to a quarter or less are kept
-        let copy_room = budget / 8;
+        let copy_room = budget / 4;
         let mut copies = 0u64;
         // and only when the layers take half the textures' budget or more: far under it,
         // none is likely to be let go (one that is is read back then)
@@ -3175,7 +3193,7 @@ fn canvas_of_opened(
                 if let Some((ref dir, cid, ref src)) = cache_target
                     && let Some((hash, ready)) = crate::disk_cache::read_layer_ready(dir, cid, w, h, src)
                 {
-                    if i >= first_resident {
+                    if i < resident_limit {
                         let rect = ready.rect();
                         if rect.is_none() {
                             let copy = copying.then_some(ready);
@@ -3191,13 +3209,13 @@ fn canvas_of_opened(
                 }
                 layer.pixels(w, h).map(|px| {
                     let hash = project::pixels_hash(&px);
-                    let need_ready = i < first_resident || copying || cache_target.is_some();
+                    let need_ready = i >= resident_limit || copying || cache_target.is_some();
                     if need_ready {
                         let ready = procraft_gpu::ReadyToPark::of(&px, w, h);
                         if let Some((dir, cid, src)) = cache_target {
                             crate::disk_cache::write_layer_ready(&dir, cid, w, h, hash, Some(&src), &ready);
                         }
-                        if i >= first_resident {
+                        if i < resident_limit {
                             let painted = ready.rect();
                             let copy = copying.then_some(ready).filter(|copy| copy.bytes() * 4 <= px.len());
                             (Read::Upload(px, painted, copy), hash)
@@ -3291,6 +3309,17 @@ fn canvas_of_opened(
         c.fill_rest(gpu, doc);
         // as read: not changed
         c.take_changed();
+        // Install composite snapshot AFTER all park_ready() & fill_rest() calls so touched() cannot drop it
+        if let Some(ref snap) = composite_snap {
+            let t_inst = std::time::Instant::now();
+            let applied = c.install_composite_snapshot(gpu, doc, snap);
+            log::info!("open_perf: install_composite_snapshot={applied} in {:?}", t_inst.elapsed());
+            if !applied {
+                log::warn!("open_perf: composite_snap missed after setting resident_limit=0");
+            }
+        } else {
+            log::info!("open_perf: composite_snap=none (resident_limit={resident_limit})");
+        }
         // the buffers the layers went up through let go (two layers' worth, kept to be quicker)
         if budget > 0 {
             c.let_go_of_spares();
@@ -3445,6 +3474,7 @@ impl CanvasSession {
             reconfigure: false,
             pour_source: PourSource::default(),
             pour_expand: 0.0,
+            pour_gap: 0.0,
             wide_colour_allowed: true,
             tool: ToolKind::Paint,
             previous_tool: None,
@@ -3467,6 +3497,7 @@ impl CanvasSession {
             pour: None,
             pour_cache: None,
             special_lasso: None,
+                last_overlap: None,
             shape_tool_run: None,
             reveal: None,
             reduce_motion: false,
@@ -3584,7 +3615,7 @@ impl CanvasSession {
             revision: 0,
             transform: None,
             transform_visible: procraft_engine::geom::IRect::EMPTY,
-            keep_off_canvas: false,
+            keep_off_canvas: true,
             transform_items: None,
             transform_mode: procraft_engine::transform::TransformMode::Freeform,
             interpolation: transform::Interpolation::Bilinear,
@@ -3653,6 +3684,7 @@ impl CanvasSession {
             backdrop_windows: Vec::new(),
             cursor_outline: (Vec::new(), 0.0),
             turns: 0,
+            pending_view: None,
             screen_follow: 0.0,
             turns_follow_view: true,
             reference_window: Default::default(),
@@ -4848,16 +4880,36 @@ impl CanvasSession {
     /// or not, and a model's), once the artwork is saved and left: a large artwork's memory is
     /// free at once rather than whenever this object is collected. Nothing is drawn after.
     pub fn release_canvas(&self) {
-        {
+        let dir = self.shared.saving.lock().ok().map(|s| s.folder().to_path_buf()).filter(|p| !p.as_os_str().is_empty());
+        let (old_canvas, old_pending, old_scene, old_preview, old_pics) = {
             let mut st = self.shared.lock();
+            if let (Some(dir), Some(canvas), Some(gpu)) = (dir.as_deref(), st.canvas.as_ref(), st.gpu.as_ref())
+                && st.doc.pixel_layer_ids().count() > 4
+            {
+                let t_exp = std::time::Instant::now();
+                match canvas.export_composite_snapshot(gpu, &st.doc) {
+                    Some(snap) => {
+                        log::info!(
+                            "open_perf: export_composite_snapshot ok in {:?} (below={}B above={}B)",
+                            t_exp.elapsed(),
+                            snap.below_lz4.len(),
+                            snap.above_lz4.len()
+                        );
+                        crate::disk_cache::write_composite(dir, snap);
+                    }
+                    None => log::warn!("open_perf: export_composite_snapshot returned None for {}", dir.display()),
+                }
+            }
             st.closed = true;
-            st.canvas = None;
-            st.pending_pixels.clear();
-            st.scene = None;
-            // and the canvas the brushes' sample strokes are drawn on, and the pictures they drew
-            st.preview = None;
-            st.preview_pictures.clear();
-        }
+            let old_canvas = st.canvas.take();
+            let old_pending = std::mem::take(&mut st.pending_pixels);
+            let old_scene = st.scene.take();
+            let old_preview = st.preview.take();
+            let old_pics = std::mem::take(&mut st.preview_pictures);
+            (old_canvas, old_pending, old_scene, old_preview, old_pics)
+        };
+        drop((old_canvas, old_pending, old_scene, old_preview, old_pics));
+        log_notes::forget_notes(&self.shared.frame_notes);
         log_notes::canvas_made(None);
         trail::note(trail::Act::CanvasLetGo, [0; 3]);
         log_notes::tell_what_waits("as the artwork is left");

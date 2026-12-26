@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -161,6 +163,7 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
         ),
         onDone = { vm.endCrop(true) },
         modifier = Modifier.align(Alignment.TopCenter),
+        leadingActions = { CropTransformActions(vm, DarkToolHeader) },
     )
     // 9 from the screen's right edge, its arrow up at Settings (183 from that edge)
     if (vm.cropSettingsOpen) CropSettings(vm, Modifier.align(Alignment.TopEnd).offset(x = (-9).dp, y = 66.dp))
@@ -332,5 +335,148 @@ private fun RotationSlider(radians: Float, onChange: (Float) -> Unit) {
                 )
             },
         )
+    }
+}
+
+private enum class CropIconKind { ROTATE_CCW, ROTATE_CW, FLIP_H, FLIP_V }
+
+/** Simplified, minimalist vector icons matching ProCraft's rounded hairline aesthetic. */
+@Composable
+private fun CropTransformActions(vm: CanvasViewModel, colors: ToolHeaderColors) {
+    val ink = if (Pc.light) Color(0xFF3A3A3A) else Color(0xFFD0D0D0)
+    Row(
+        Modifier
+            .height(43.dp)
+            .clip(CircleShape)
+            .background(colors.capsule)
+            .border(1.dp, colors.edge, CircleShape)
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CropIconButton(CropIconKind.ROTATE_CCW, tr("Rotate left 90°"), ink) { vm.cropRotateQuarter(clockwise = false) }
+        CropIconButton(CropIconKind.ROTATE_CW, tr("Rotate right 90°"), ink) { vm.cropRotateQuarter(clockwise = true) }
+        CropIconButton(CropIconKind.FLIP_H, tr("Flip horizontal"), ink) { vm.cropFlip(horizontal = true) }
+        CropIconButton(CropIconKind.FLIP_V, tr("Flip vertical"), ink) { vm.cropFlip(horizontal = false) }
+    }
+}
+
+@Composable
+private fun CropIconButton(kind: CropIconKind, label: String, ink: Color, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(38.dp, 39.dp)
+            .clip(CircleShape)
+            .clickable(onClickLabel = label, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(22.dp)) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val sw = 1.55.dp.toPx()
+            val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            when (kind) {
+                CropIconKind.ROTATE_CCW, CropIconKind.ROTATE_CW -> {
+                    val cw = kind == CropIconKind.ROTATE_CW
+                    val r = 7.0.dp.toPx()
+                    val topLeft = Offset(cx - r, cy - r)
+                    val arcSize = Size(r * 2f, r * 2f)
+                    val startDeg = if (cw) 120f else 60f
+                    val sweepDeg = if (cw) 235f else -235f
+                    drawArc(
+                        color = ink,
+                        startAngle = startDeg,
+                        sweepAngle = sweepDeg,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = stroke,
+                    )
+                    val endDeg = startDeg + sweepDeg
+                    val endRad = Math.toRadians(endDeg.toDouble())
+                    val tip = Offset(cx + r * cos(endRad).toFloat(), cy + r * sin(endRad).toFloat())
+                    val tx = (if (cw) -sin(endRad) else sin(endRad)).toFloat()
+                    val ty = (if (cw) cos(endRad) else -cos(endRad)).toFloat()
+                    val headLen = 3.1.dp.toPx()
+                    val baseAngle = Math.atan2((-ty).toDouble(), (-tx).toDouble())
+                    val spread = Math.toRadians(38.0)
+                    val wingA = Offset(
+                        tip.x + headLen * cos(baseAngle + spread).toFloat(),
+                        tip.y + headLen * sin(baseAngle + spread).toFloat(),
+                    )
+                    val wingB = Offset(
+                        tip.x + headLen * cos(baseAngle - spread).toFloat(),
+                        tip.y + headLen * sin(baseAngle - spread).toFloat(),
+                    )
+                    val arrow = Path().apply {
+                        moveTo(wingA.x, wingA.y)
+                        lineTo(tip.x, tip.y)
+                        lineTo(wingB.x, wingB.y)
+                    }
+                    drawPath(arrow, color = ink, style = stroke)
+                    val boxSide = 5.4.dp.toPx()
+                    drawRoundRect(
+                        color = ink,
+                        topLeft = Offset(cx - boxSide / 2f, cy - boxSide / 2f),
+                        size = Size(boxSide, boxSide),
+                        cornerRadius = CornerRadius(1.25.dp.toPx()),
+                        style = Stroke(width = 1.3.dp.toPx()),
+                    )
+                }
+                CropIconKind.FLIP_H -> {
+                    val axisH = 7.0.dp.toPx()
+                    drawLine(
+                        color = ink.copy(alpha = 0.45f),
+                        start = Offset(cx, cy - axisH),
+                        end = Offset(cx, cy + axisH),
+                        strokeWidth = 1.3.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                    val gap = 2.4.dp.toPx()
+                    val reach = 7.4.dp.toPx()
+                    val half = 4.6.dp.toPx()
+                    val leftWing = Path().apply {
+                        moveTo(cx - gap, cy - half)
+                        lineTo(cx - gap, cy + half)
+                        lineTo(cx - reach, cy)
+                        close()
+                    }
+                    val rightWing = Path().apply {
+                        moveTo(cx + gap, cy - half)
+                        lineTo(cx + gap, cy + half)
+                        lineTo(cx + reach, cy)
+                        close()
+                    }
+                    drawPath(leftWing, color = ink, style = Stroke(width = 1.35.dp.toPx(), join = StrokeJoin.Round))
+                    drawPath(rightWing, color = ink)
+                }
+                CropIconKind.FLIP_V -> {
+                    val axisW = 7.0.dp.toPx()
+                    drawLine(
+                        color = ink.copy(alpha = 0.45f),
+                        start = Offset(cx - axisW, cy),
+                        end = Offset(cx + axisW, cy),
+                        strokeWidth = 1.3.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                    val gap = 2.4.dp.toPx()
+                    val reach = 7.4.dp.toPx()
+                    val half = 4.6.dp.toPx()
+                    val topWing = Path().apply {
+                        moveTo(cx - half, cy - gap)
+                        lineTo(cx + half, cy - gap)
+                        lineTo(cx, cy - reach)
+                        close()
+                    }
+                    val botWing = Path().apply {
+                        moveTo(cx - half, cy + gap)
+                        lineTo(cx + half, cy + gap)
+                        lineTo(cx, cy + reach)
+                        close()
+                    }
+                    drawPath(topWing, color = ink, style = Stroke(width = 1.35.dp.toPx(), join = StrokeJoin.Round))
+                    drawPath(botWing, color = ink)
+                }
+            }
+        }
     }
 }

@@ -8,6 +8,14 @@ use crate::CanvasSession;
 pub(crate) const BLEND_MODE_STEP: &str = crate::message!("blend mode");
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct AdjustmentItemInfo {
+    pub id: u64,
+    pub kind: String,
+    pub label: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct LayerInfo {
     pub id: u64,
     pub name: String,
@@ -57,6 +65,7 @@ pub struct LayerInfo {
     /// it): it has no paint, and shows what is below it through the filter (interface 17).
     #[uniffi(default = None)]
     pub filter: Option<String>,
+    pub adjustment_items: Vec<AdjustmentItemInfo>,
 }
 
 /// A layer's pixels' version: new whenever they may have changed.
@@ -299,6 +308,12 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
                 row(O::Ungroup, crate::message!("Ungroup"), None);
                 row(O::Flatten, crate::message!("Flatten"), None);
             }
+            if !masked {
+                row(O::Mask, crate::message!("Mask"), None);
+            }
+            if l.can_clip {
+                row(O::ClippingMask, crate::message!("Clipping Mask"), Some(l.clipped));
+            }
         }
         LayerType::Mask => {
             if unlocked {
@@ -322,7 +337,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
         }
         LayerType::Adjustment => {
             if unlocked {
-                row(O::FilterSettings, crate::message!("Edit Adjustment"), None);
+                row(O::FilterSettings, crate::message!("Add Adjustment"), None);
             }
             if !masked {
                 row(O::Mask, crate::message!("Mask"), None);
@@ -663,7 +678,7 @@ impl CanvasSession {
             let l = match l.kind {
                 procraft_engine::document::LayerKind::Mask => {
                     layer_fn(l.parent?)
-                        .filter(|o| matches!(o.kind, procraft_engine::document::LayerKind::Paint))?
+                        .filter(|o| matches!(o.kind, procraft_engine::document::LayerKind::Paint | procraft_engine::document::LayerKind::Group | procraft_engine::document::LayerKind::Adjustment))?
                 }
                 _ => l,
             };
@@ -738,9 +753,29 @@ impl CanvasSession {
                 can_combine: l.kind != procraft_engine::document::LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !is_locked_fn(b)),
                 can_clip: st.doc.can_clip(l.id),
                 filter: l.filter.as_ref().map(|f| st.filter_label(f)).or_else(|| {
-                    (l.kind == procraft_engine::document::LayerKind::Adjustment)
-                        .then(|| l.live_adjustment().map(|a| a.label).unwrap_or_else(|| "Adjustment".to_owned()))
+                    (l.kind == procraft_engine::document::LayerKind::Adjustment).then(|| {
+                        let stack = l.live_adjustment_stack();
+                        match stack.items.len() {
+                            0 => "Adjustment".to_owned(),
+                            1 => stack.items[0].adjustment.label.clone(),
+                            n => format!("{n} Adjustments"),
+                        }
+                    })
                 }),
+                adjustment_items: if l.kind == procraft_engine::document::LayerKind::Adjustment {
+                    l.live_adjustment_stack()
+                        .items
+                        .into_iter()
+                        .map(|it| AdjustmentItemInfo {
+                            id: it.id,
+                            kind: it.adjustment.kind,
+                            label: it.adjustment.label,
+                            enabled: it.enabled,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect()
     }

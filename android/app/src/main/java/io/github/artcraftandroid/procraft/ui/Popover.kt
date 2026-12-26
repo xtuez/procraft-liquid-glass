@@ -560,16 +560,17 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // Curved Liquid Glass bezel matching backdrop.wgsl & ReferenceUi
-    float bezel = clamp(min(minHalf * 0.30, 12.0 * uDensity), 10.0, 32.0);
+    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
+    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
     float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractPx = bezel * 1.85 * clamp(bend, 0.0, 3.0);
+    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
+    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
     float2 warpedPos = fragCoord - n2d * refractPx;
 
     // 13-tap Gaussian blur (~4.0 dp) so panel text behind stays diffused while curved refraction pops
-    float s = max(4.0 * uDensity, 2.5);
+    float s = max(0.75 * uDensity, 0.75);
     float r1 = 0.62 * s;
     float r2 = 1.45 * s;
     float r2d = 1.025 * s;
@@ -596,25 +597,40 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
 
+    // Keep underlying colors vivid and clear behind the glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.30, 1.22, uIsLight);
-    rgb = mix(float3(luma), rgb, satBoost);
+    float satBoost = mix(1.28, 1.18, uIsLight);
+    rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    float brightGain = mix(1.04, 0.98, uIsLight);
-    rgb = clamp(rgb * brightGain, float3(0.0), float3(1.0));
+    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
+    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
+    float tintAmt = mix(0.26, 0.23, uIsLight);
+    rgb = mix(rgb, tintRgb, tintAmt);
 
-    float3 glassWash = mix(float3(0.14, 0.14, 0.16), float3(0.95, 0.95, 0.97), uIsLight);
-    float washAmt = mix(0.26, 0.30, uIsLight);
-    rgb = mix(rgb, glassWash, washAmt);
+    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (uIsLight < 0.5) {
+        float glare = smoothstep(0.66, 0.96, postLuma);
+        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+    } else {
+        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+    }
 
-    float softRim = (uEdge > 0.0 ? pow(uEdge, 3.0) : 0.0) * smoothstep(0.0, 2.5, -d);
+    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
+    float rimW = max(2.2 * uDensity, 2.0);
+    float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
+    float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
+    float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
+
     float2 keyDir = normalize(float2(-0.55, -0.83));
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float specMain = dKey * dKey * 0.30;
-    float specBounce = (dBounce > 0.0 ? pow(dBounce, 2.6) : 0.0) * 0.12;
-    float highlight = (specMain + specBounce + 0.020) * softRim * mix(0.95, 0.85, uIsLight);
+    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
+    float fresnelRing = mix(0.14, 0.20, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * finalAlpha), half(finalAlpha));
@@ -635,6 +651,18 @@ private fun findActivity(context: android.content.Context): android.app.Activity
     while (c is android.content.ContextWrapper) {
         if (c is android.app.Activity) return c
         c = c.baseContext
+    }
+    return null
+}
+
+private fun findSurfaceView(v: android.view.View): android.view.SurfaceView? {
+    if (v is android.view.SurfaceView && v.isAttachedToWindow && v.width > 0 && v.height > 0 && v.holder.surface.isValid) {
+        return v
+    }
+    if (v is android.view.ViewGroup) {
+        for (i in 0 until v.childCount) {
+            findSurfaceView(v.getChildAt(i))?.let { return it }
+        }
     }
     return null
 }
@@ -671,6 +699,7 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
     }
 
+    val pendingRect = remember { arrayOfNulls<FloatArray>(1) }
     val captureMod = if (useAgsl && activity != null) {
         androidx.compose.ui.Modifier.onGloballyPositioned { c ->
             if (!c.isAttached) return@onGloballyPositioned
@@ -690,52 +719,155 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
             val h = drawn.height
             menuWinRect = floatArrayOf(left, top, w, h)
 
-            val key = "${(left / 2f).toInt()},${(top / 2f).toInt()},${(w / 2f).toInt()},${(h / 2f).toInt()}"
-            if (key == lastKey[0] || inFlight[0]) return@onGloballyPositioned
-            lastKey[0] = key
+            fun requestComposite(rLeft: Float, rTop: Float, rW: Float, rH: Float) {
+                val key = "${(rLeft / 2f).toInt()},${(rTop / 2f).toInt()},${(rW / 2f).toInt()},${(rH / 2f).toInt()}"
+                if (key == lastKey[0]) return
+                if (inFlight[0]) {
+                    pendingRect[0] = floatArrayOf(rLeft, rTop, rW, rH)
+                    return
+                }
+                lastKey[0] = key
+                val d = decor.resources.displayMetrics.density
+                val pad = (32f * d).toInt()
+                val sx0 = (rLeft.toInt() - pad).coerceIn(0, decor.width - 1)
+                val sy0 = (rTop.toInt() - pad).coerceIn(0, decor.height - 1)
+                val sx1 = ((rLeft + rW).toInt() + pad).coerceIn(sx0 + 1, decor.width)
+                val sy1 = ((rTop + rH).toInt() + pad).coerceIn(sy0 + 1, decor.height)
+                val sw = sx1 - sx0
+                val sh = sy1 - sy0
+                if (sw < 2 || sh < 2) return
 
-            val pad = (24f * decor.resources.displayMetrics.density).toInt()
-            val sx0 = (left.toInt() - pad).coerceIn(0, decor.width - 1)
-            val sy0 = (top.toInt() - pad).coerceIn(0, decor.height - 1)
-            val sx1 = ((left + w).toInt() + pad).coerceIn(sx0 + 1, decor.width)
-            val sy1 = ((top + h).toInt() + pad).coerceIn(sy0 + 1, decor.height)
-            val sw = sx1 - sx0
-            val sh = sy1 - sy0
-            if (sw < 2 || sh < 2) return@onGloballyPositioned
+                val bmpW = (sw * 0.5f).toInt().coerceAtLeast(2)
+                val bmpH = (sh * 0.5f).toInt().coerceAtLeast(2)
+                val blurRadius = if (overPanel) {
+                    (4.4f * d).toInt().coerceIn(5, 13)
+                } else {
+                    (3.0f * d).toInt().coerceIn(3, 9)
+                }
 
-            val bmpW = (sw * 0.5f).toInt().coerceAtLeast(2)
-            val bmpH = (sh * 0.5f).toInt().coerceAtLeast(2)
-            val bmp = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
-            inFlight[0] = true
-            runCatching {
-                android.view.PixelCopy.request(
-                    win,
-                    android.graphics.Rect(sx0, sy0, sx1, sy1),
-                    bmp,
-                    { res ->
-                        inFlight[0] = false
-                        if (res == android.view.PixelCopy.SUCCESS) {
-                            val shdr = android.graphics.BitmapShader(
-                                bmp,
-                                android.graphics.Shader.TileMode.CLAMP,
-                                android.graphics.Shader.TileMode.CLAMP,
-                            )
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                                shdr.filterMode = android.graphics.BitmapShader.FILTER_MODE_LINEAR
-                            }
-                            capture = MenuBackdropCapture(bmp, shdr, sx0, sy0, sw, sh)
+                fun finishCapture(finalBmp: android.graphics.Bitmap?) {
+                    inFlight[0] = false
+                    if (finalBmp != null) {
+                        blurBackdropBitmap(finalBmp, blurRadius)
+                        val shdr = android.graphics.BitmapShader(
+                            finalBmp,
+                            android.graphics.Shader.TileMode.CLAMP,
+                            android.graphics.Shader.TileMode.CLAMP,
+                        )
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            shdr.filterMode = android.graphics.BitmapShader.FILTER_MODE_LINEAR
                         }
-                    },
-                    mainHandler,
-                )
-            }.onFailure {
-                inFlight[0] = false
+                        capture = MenuBackdropCapture(finalBmp, shdr, sx0, sy0, sw, sh)
+                    }
+                    val next = pendingRect[0]
+                    if (next != null) {
+                        pendingRect[0] = null
+                        requestComposite(next[0], next[1], next[2], next[3])
+                    }
+                }
+
+                val sv = findSurfaceView(decor)
+                val bmpUi = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
+                inFlight[0] = true
+
+                if (sv != null) {
+                    val svLoc = IntArray(2)
+                    sv.getLocationOnScreen(svLoc)
+                    val svOffX = svLoc[0] - winLoc[0]
+                    val svOffY = svLoc[1] - winLoc[1]
+                    val svX0 = (sx0 - svOffX).coerceIn(0, sv.width - 1)
+                    val svY0 = (sy0 - svOffY).coerceIn(0, sv.height - 1)
+                    val svX1 = (sx1 - svOffX).coerceIn(svX0 + 1, sv.width)
+                    val svY1 = (sy1 - svOffY).coerceIn(svY0 + 1, sv.height)
+                    val svW = svX1 - svX0
+                    val svH = svY1 - svY0
+                    val bmpSv = android.graphics.Bitmap.createBitmap(
+                        (svW * 0.5f).toInt().coerceAtLeast(1),
+                        (svH * 0.5f).toInt().coerceAtLeast(1),
+                        android.graphics.Bitmap.Config.ARGB_8888,
+                    )
+                    runCatching {
+                        android.view.PixelCopy.request(
+                            sv,
+                            android.graphics.Rect(svX0, svY0, svX1, svY1),
+                            bmpSv,
+                            { svRes ->
+                                runCatching {
+                                    android.view.PixelCopy.request(
+                                        win,
+                                        android.graphics.Rect(sx0, sy0, sx1, sy1),
+                                        bmpUi,
+                                        { winRes ->
+                                            if (svRes == android.view.PixelCopy.SUCCESS && winRes == android.view.PixelCopy.SUCCESS) {
+                                                val bmpFinal = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
+                                                val canvas = android.graphics.Canvas(bmpFinal)
+                                                canvas.drawColor(if (isLight) 0xFFF0F0F0.toInt() else 0xFF141416.toInt())
+                                                val scX = bmpW.toFloat() / sw.coerceAtLeast(1)
+                                                val scY = bmpH.toFloat() / sh.coerceAtLeast(1)
+                                                val dst = android.graphics.RectF(
+                                                    (svX0 + svOffX - sx0) * scX,
+                                                    (svY0 + svOffY - sy0) * scY,
+                                                    (svX1 + svOffX - sx0) * scX,
+                                                    (svY1 + svOffY - sy0) * scY,
+                                                )
+                                                val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                                                canvas.drawBitmap(bmpSv, null, dst, p)
+                                                canvas.drawBitmap(bmpUi, 0f, 0f, null)
+                                                bmpSv.recycle()
+                                                bmpUi.recycle()
+                                                finishCapture(bmpFinal)
+                                            } else if (winRes == android.view.PixelCopy.SUCCESS) {
+                                                bmpSv.recycle()
+                                                finishCapture(bmpUi)
+                                            } else {
+                                                bmpSv.recycle()
+                                                bmpUi.recycle()
+                                                finishCapture(null)
+                                            }
+                                        },
+                                        mainHandler,
+                                    )
+                                }.onFailure {
+                                    bmpSv.recycle()
+                                    bmpUi.recycle()
+                                    finishCapture(null)
+                                }
+                            },
+                            mainHandler,
+                        )
+                    }.onFailure {
+                        bmpSv.recycle()
+                        bmpUi.recycle()
+                        finishCapture(null)
+                    }
+                } else {
+                    runCatching {
+                        android.view.PixelCopy.request(
+                            win,
+                            android.graphics.Rect(sx0, sy0, sx1, sy1),
+                            bmpUi,
+                            { winRes ->
+                                if (winRes == android.view.PixelCopy.SUCCESS) {
+                                    finishCapture(bmpUi)
+                                } else {
+                                    bmpUi.recycle()
+                                    finishCapture(null)
+                                }
+                            },
+                            mainHandler,
+                        )
+                    }.onFailure {
+                        bmpUi.recycle()
+                        finishCapture(null)
+                    }
+                }
             }
+
+            requestComposite(left, top, w, h)
         }
     } else {
         androidx.compose.ui.Modifier
     }
-
     val sheen = androidx.compose.ui.graphics.Brush.linearGradient(
         listOf(
             androidx.compose.ui.graphics.Color.White.copy(alpha = if (isLight) 0.28f else 0.16f),
@@ -745,7 +877,7 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
     )
 
     return this
-        .then(rememberFrost(corner))
+        .then(if (!useAgsl) rememberFrost(corner) else androidx.compose.ui.Modifier)
         .then(captureMod)
         .clip(shape)
         .drawBehind {
@@ -783,4 +915,97 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
                 drawRect(sheen)
             }
         }
+}
+
+/** Fast O(W*H) 3-pass premultiplied ARGB box blur: preserves alpha=0 over the canvas so WGSL frost shows through! */
+private fun blurBackdropBitmap(bmp: android.graphics.Bitmap, radius: Int) {
+    val r = radius.coerceIn(1, 24)
+    val w = bmp.width
+    val h = bmp.height
+    if (w < 3 || h < 3) return
+    val n = w * h
+    val pix = IntArray(n)
+    bmp.getPixels(pix, 0, w, 0, 0, w, h)
+    var a0 = IntArray(n)
+    var r0 = IntArray(n)
+    var g0 = IntArray(n)
+    var b0 = IntArray(n)
+    var a1 = IntArray(n)
+    var r1 = IntArray(n)
+    var g1 = IntArray(n)
+    var b1 = IntArray(n)
+    for (i in 0 until n) {
+        val c = pix[i]
+        val a = (c ushr 24) and 0xFF
+        a0[i] = a
+        if (a > 0) {
+            r0[i] = (((c ushr 16) and 0xFF) * a + 127) / 255
+            g0[i] = (((c ushr 8) and 0xFF) * a + 127) / 255
+            b0[i] = ((c and 0xFF) * a + 127) / 255
+        }
+    }
+    val div = r * 2 + 1
+    val half = div ushr 1
+    repeat(3) {
+        for (y in 0 until h) {
+            val row = y * w
+            var sA = 0
+            var sR = 0
+            var sG = 0
+            var sB = 0
+            for (k in -r..r) {
+                val idx = row + k.coerceIn(0, w - 1)
+                sA += a0[idx]; sR += r0[idx]; sG += g0[idx]; sB += b0[idx]
+            }
+            for (x in 0 until w) {
+                val dst = row + x
+                a1[dst] = (sA + half) / div
+                r1[dst] = (sR + half) / div
+                g1[dst] = (sG + half) / div
+                b1[dst] = (sB + half) / div
+                val add = row + (x + r + 1).coerceAtMost(w - 1)
+                val rem = row + (x - r).coerceAtLeast(0)
+                sA += a0[add] - a0[rem]
+                sR += r0[add] - r0[rem]
+                sG += g0[add] - g0[rem]
+                sB += b0[add] - b0[rem]
+            }
+        }
+        for (x in 0 until w) {
+            var sA = 0
+            var sR = 0
+            var sG = 0
+            var sB = 0
+            for (k in -r..r) {
+                val idx = k.coerceIn(0, h - 1) * w + x
+                sA += a1[idx]; sR += r1[idx]; sG += g1[idx]; sB += b1[idx]
+            }
+            for (y in 0 until h) {
+                val dst = y * w + x
+                a0[dst] = (sA + half) / div
+                r0[dst] = (sR + half) / div
+                g0[dst] = (sG + half) / div
+                b0[dst] = (sB + half) / div
+                val add = (y + r + 1).coerceAtMost(h - 1) * w + x
+                val rem = (y - r).coerceAtLeast(0) * w + x
+                sA += a1[add] - a1[rem]
+                sR += r1[add] - r1[rem]
+                sG += g1[add] - g1[rem]
+                sB += b1[add] - b1[rem]
+            }
+        }
+    }
+    for (i in 0 until n) {
+        val a = a0[i].coerceIn(0, 255)
+        if (a == 0) {
+            pix[i] = 0
+        } else {
+            val hA = a ushr 1
+            val ur = ((r0[i] * 255 + hA) / a).coerceIn(0, 255)
+            val ug = ((g0[i] * 255 + hA) / a).coerceIn(0, 255)
+            val ub = ((b0[i] * 255 + hA) / a).coerceIn(0, 255)
+            pix[i] = (a shl 24) or (ur shl 16) or (ug shl 8) or ub
+        }
+    }
+    bmp.setPixels(pix, 0, w, 0, 0, w, h)
 }

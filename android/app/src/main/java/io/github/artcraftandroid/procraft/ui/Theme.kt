@@ -106,7 +106,7 @@ object Pc {
 
     // Popover Panels (Actions, Adjustments, Layers, Colors, Brushes) -> WAJIB SOLID saat disableLiquidGlass == true
     val PopoverFill: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x45000000, 0x22FFFFFF)
-    val PopoverFrost: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x14808080, 0x12808080)
+    val PopoverFrost: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x03212121, 0x03E6E6E6)
     val GalleryPopover: Color get() = pick(0xFF212121, 0xFFE6E6E6)
     // Pertahankan drop shadow di sekitar panel solid
     val PopoverShadow: Color get() = if (disableLiquidGlass) pick(0x52000000, 0x2C000000) else pick(0x38000000, 0x24000000)

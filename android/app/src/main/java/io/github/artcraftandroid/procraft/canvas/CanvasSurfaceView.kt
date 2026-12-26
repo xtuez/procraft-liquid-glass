@@ -397,9 +397,6 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             is TouchCommand.FillThreshold -> vm.pourThreshold(c.threshold)
             is TouchCommand.PourEnd -> vm.tapFillEnd(c.keep)
             TouchCommand.Filled -> vm.filled()
-            is TouchCommand.BucketEraseBegan -> vm.bucketEraseBegin(Offset(c.x, c.y))
-            TouchCommand.SpecialLassoChanged -> vm.specialLassoChanged()
-            TouchCommand.SpecialLassoEnded -> vm.specialLassoEnded()
             // a transform's touch: its popovers close; the box as it now is; the node held, and let go
             // (a rotate or box-turning node springs back); a node tapped types its numbers beside it
             TouchCommand.TransformTouched -> vm.transformPopup = TransformPopup.NONE

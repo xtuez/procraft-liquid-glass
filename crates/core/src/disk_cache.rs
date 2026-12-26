@@ -26,7 +26,7 @@ pub fn configure_disk_cache(dir: String, max_bytes: u64, enabled: bool) {
         *guard = Some(path);
     }
     if max_bytes > 0 {
-        evict_if_needed();
+        std::thread::spawn(evict_if_needed);
     }
 }
 
@@ -51,6 +51,12 @@ pub fn clear_disk_cache() {
     }
     if let Ok(mut map) = LAST_TOUCH.lock() {
         map.clear();
+    }
+    if let Ok(mut ram) = RAM_LAYERS.lock() {
+        ram.clear();
+    }
+    if let Ok(mut ram) = RAM_COMPOSITES.lock() {
+        ram.clear();
     }
 }
 
@@ -132,6 +138,52 @@ pub(crate) fn write_layer(
     write_layer_ready(artwork_dir, id, width, height, hash, source_path, &ready);
 }
 
+struct PendingCacheWrite {
+    artwork_dir: PathBuf,
+    path: PathBuf,
+    id: LayerId,
+    width: u32,
+    height: u32,
+    hash: u64,
+    source_path: Option<PathBuf>,
+    payload: Vec<u8>,
+}
+
+static CACHE_WRITER: LazyLock<std::sync::mpsc::SyncSender<PendingCacheWrite>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PendingCacheWrite>(128);
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            if let Some(parent) = job.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let (src_len, src_secs, src_nanos) = job.source_path.as_deref().and_then(file_stamp).unwrap_or((0, 0, 0));
+            let mut buf = Vec::with_capacity(HEADER_V2_LEN + job.payload.len());
+            buf.extend_from_slice(MAGIC_V2);
+            buf.extend_from_slice(&job.width.to_le_bytes());
+            buf.extend_from_slice(&job.height.to_le_bytes());
+            buf.extend_from_slice(&job.hash.to_le_bytes());
+            buf.extend_from_slice(&src_len.to_le_bytes());
+            buf.extend_from_slice(&src_secs.to_le_bytes());
+            buf.extend_from_slice(&src_nanos.to_le_bytes());
+            buf.extend_from_slice(&job.payload);
+
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = job.path.with_extension(format!("{seq}.tmp"));
+            if fs::write(&tmp, &buf).is_ok() {
+                if fs::rename(&tmp, &job.path).is_ok() {
+                    if let Some(old_raw) = legacy_raw_path(&job.artwork_dir, job.id) {
+                        let _ = fs::remove_file(old_raw);
+                    }
+                    touch_entry_throttled(&job.artwork_dir);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    });
+    tx
+});
+
 pub(crate) fn write_layer_ready(
     artwork_dir: &Path,
     id: LayerId,
@@ -144,34 +196,22 @@ pub(crate) fn write_layer_ready(
     if !is_active() {
         return;
     }
+    if let Ok(mut ram) = RAM_LAYERS.lock() {
+        let stamp = source_path.and_then(file_stamp).unwrap_or((0, 0, 0));
+        ram.put(artwork_dir, id, width, height, hash, stamp, ready.clone());
+    }
     let Some(path) = layer_cache_path(artwork_dir, id) else { return };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let (src_len, src_secs, src_nanos) = source_path.and_then(file_stamp).unwrap_or((0, 0, 0));
     let payload = ready.encode_cache();
-    let mut buf = Vec::with_capacity(HEADER_V2_LEN + payload.len());
-    buf.extend_from_slice(MAGIC_V2);
-    buf.extend_from_slice(&width.to_le_bytes());
-    buf.extend_from_slice(&height.to_le_bytes());
-    buf.extend_from_slice(&hash.to_le_bytes());
-    buf.extend_from_slice(&src_len.to_le_bytes());
-    buf.extend_from_slice(&src_secs.to_le_bytes());
-    buf.extend_from_slice(&src_nanos.to_le_bytes());
-    buf.extend_from_slice(&payload);
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{seq}.tmp"));
-    if fs::write(&tmp, &buf).is_ok() {
-        if fs::rename(&tmp, &path).is_ok() {
-            if let Some(old_raw) = legacy_raw_path(artwork_dir, id) {
-                let _ = fs::remove_file(old_raw);
-            }
-            touch_entry_throttled(artwork_dir);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
+    let _ = CACHE_WRITER.try_send(PendingCacheWrite {
+        artwork_dir: artwork_dir.to_path_buf(),
+        path,
+        id,
+        width,
+        height,
+        hash,
+        source_path: source_path.map(Path::to_path_buf),
+        payload,
+    });
 }
 
 pub(crate) fn read_layer_ready(
@@ -181,6 +221,12 @@ pub(crate) fn read_layer_ready(
     height: u32,
     source_path: &Path,
 ) -> Option<(u64, procraft_gpu::ReadyToPark)> {
+    let cur_stamp = file_stamp(source_path).unwrap_or((0, 0, 0));
+    if let Ok(mut ram) = RAM_LAYERS.lock()
+        && let Some(hit) = ram.get(artwork_dir, id, width, height, cur_stamp)
+    {
+        return Some(hit);
+    }
     if !is_active() {
         return None;
     }
@@ -211,6 +257,9 @@ pub(crate) fn read_layer_ready(
         }
     }
     let ready = procraft_gpu::ReadyToPark::decode_cache(&bytes[HEADER_V2_LEN..], width, height)?;
+    if let Ok(mut ram) = RAM_LAYERS.lock() {
+        ram.put(artwork_dir, id, width, height, hash, cur_stamp, ready.clone());
+    }
     touch_entry_throttled(artwork_dir);
     Some((hash, ready))
 }
@@ -280,4 +329,248 @@ fn folder_size(dir: &Path) -> u64 {
         }
     }
     sum
+}
+
+
+const RAM_LAYER_BUDGET: usize = 192 * 1024 * 1024;
+const RAM_COMPOSITE_BUDGET: usize = 64 * 1024 * 1024;
+const MAGIC_COMP: &[u8; 4] = b"PCC1";
+
+struct RamLayerEntry {
+    width: u32,
+    height: u32,
+    hash: u64,
+    stamp: (u64, u64, u32),
+    bytes: usize,
+    tick: u64,
+    ready: procraft_gpu::ReadyToPark,
+}
+
+struct RamLayerLru {
+    tick: u64,
+    total_bytes: usize,
+    map: HashMap<(PathBuf, u64), RamLayerEntry>,
+}
+
+impl RamLayerLru {
+    fn new() -> Self {
+        Self { tick: 0, total_bytes: 0, map: HashMap::new() }
+    }
+    fn get(&mut self, dir: &Path, id: LayerId, w: u32, h: u32, stamp: (u64, u64, u32)) -> Option<(u64, procraft_gpu::ReadyToPark)> {
+        let key = (dir.to_path_buf(), id.0);
+        let e = self.map.get_mut(&key)?;
+        if e.width != w || e.height != h || (e.stamp.0 != 0 && stamp.0 != 0 && e.stamp != stamp) {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        e.tick = self.tick;
+        Some((e.hash, e.ready.clone()))
+    }
+    fn put(&mut self, dir: &Path, id: LayerId, w: u32, h: u32, hash: u64, stamp: (u64, u64, u32), ready: procraft_gpu::ReadyToPark) {
+        let bytes = ready.bytes().max(4096);
+        if bytes > RAM_LAYER_BUDGET / 2 {
+            return;
+        }
+        let key = (dir.to_path_buf(), id.0);
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.total_bytes.saturating_add(bytes) > RAM_LAYER_BUDGET && !self.map.is_empty() {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) {
+                if let Some(rem) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(rem.bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.map.insert(key, RamLayerEntry { width: w, height: h, hash, stamp, bytes, tick: self.tick, ready });
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.total_bytes = 0;
+    }
+}
+
+struct RamCompEntry {
+    stamp: (u64, u64, u32),
+    bytes: usize,
+    tick: u64,
+    snap: procraft_gpu::CompositeSnapshot,
+}
+
+struct RamCompLru {
+    tick: u64,
+    total_bytes: usize,
+    map: HashMap<PathBuf, RamCompEntry>,
+}
+
+impl RamCompLru {
+    fn new() -> Self {
+        Self { tick: 0, total_bytes: 0, map: HashMap::new() }
+    }
+    fn get(&mut self, dir: &Path, w: u32, h: u32, stamp: (u64, u64, u32)) -> Option<procraft_gpu::CompositeSnapshot> {
+        let e = self.map.get_mut(dir)?;
+        if e.snap.width != w || e.snap.height != h || e.stamp != stamp {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        e.tick = self.tick;
+        Some(e.snap.clone())
+    }
+    fn put(&mut self, dir: &Path, stamp: (u64, u64, u32), snap: procraft_gpu::CompositeSnapshot) {
+        let bytes = snap.below_lz4.len().saturating_add(snap.above_lz4.len()).max(4096);
+        if bytes > RAM_COMPOSITE_BUDGET {
+            return;
+        }
+        if let Some(old) = self.map.remove(dir) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.total_bytes.saturating_add(bytes) > RAM_COMPOSITE_BUDGET && !self.map.is_empty() {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) {
+                if let Some(rem) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(rem.bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.map.insert(dir.to_path_buf(), RamCompEntry { stamp, bytes, tick: self.tick, snap });
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.total_bytes = 0;
+    }
+}
+
+static RAM_LAYERS: LazyLock<Mutex<RamLayerLru>> = LazyLock::new(|| Mutex::new(RamLayerLru::new()));
+static RAM_COMPOSITES: LazyLock<Mutex<RamCompLru>> = LazyLock::new(|| Mutex::new(RamCompLru::new()));
+
+fn composite_cache_path(artwork_dir: &Path) -> Option<PathBuf> {
+    Some(entry_dir(artwork_dir)?.join("composite.pcc1"))
+}
+
+pub(crate) fn write_composite(artwork_dir: &Path, snap: procraft_gpu::CompositeSnapshot) {
+    let Some(stamp) = file_stamp(&artwork_dir.join("artwork.json")) else {
+        log::warn!("open_perf: write_composite no artwork.json stamp");
+        return;
+    };
+    if let Ok(mut ram) = RAM_COMPOSITES.lock() {
+        ram.put(artwork_dir, stamp, snap.clone());
+    }
+    if !is_active() {
+        return;
+    }
+    let Some(path) = composite_cache_path(artwork_dir) else { return };
+    let dir_owned = artwork_dir.to_path_buf();
+    std::thread::spawn(move || {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut buf = Vec::with_capacity(64 + snap.below_items.len() * 8 + snap.above_items.len() * 8 + snap.below_lz4.len() + snap.above_lz4.len());
+        buf.extend_from_slice(MAGIC_COMP);
+        buf.extend_from_slice(&snap.width.to_le_bytes());
+        buf.extend_from_slice(&snap.height.to_le_bytes());
+        buf.extend_from_slice(&stamp.0.to_le_bytes());
+        buf.extend_from_slice(&stamp.1.to_le_bytes());
+        buf.extend_from_slice(&stamp.2.to_le_bytes());
+        buf.extend_from_slice(&snap.below_key.to_le_bytes());
+        buf.extend_from_slice(&snap.above_key.to_le_bytes());
+        buf.extend_from_slice(&(snap.below_items.len() as u32).to_le_bytes());
+        for id in &snap.below_items {
+            buf.extend_from_slice(&id.0.to_le_bytes());
+        }
+        buf.extend_from_slice(&(snap.above_items.len() as u32).to_le_bytes());
+        for id in &snap.above_items {
+            buf.extend_from_slice(&id.0.to_le_bytes());
+        }
+        buf.extend_from_slice(&(snap.below_lz4.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&snap.below_lz4);
+        buf.extend_from_slice(&(snap.above_lz4.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&snap.above_lz4);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{seq}.tmp"));
+        if fs::write(&tmp, &buf).is_ok() {
+            if fs::rename(&tmp, &path).is_ok() {
+                touch_entry_throttled(&dir_owned);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    });
+}
+
+pub(crate) fn read_composite(artwork_dir: &Path, width: u32, height: u32) -> Option<procraft_gpu::CompositeSnapshot> {
+    let Some(stamp) = file_stamp(&artwork_dir.join("artwork.json")) else {
+        log::info!("open_perf: read_composite miss (no artwork.json stamp)");
+        return None;
+    };
+    if let Ok(mut ram) = RAM_COMPOSITES.lock()
+        && let Some(hit) = ram.get(artwork_dir, width, height, stamp)
+    {
+        log::info!("open_perf: read_composite RAM HIT");
+        return Some(hit);
+    }
+    if !is_active() {
+        log::info!("open_perf: read_composite miss (disk cache inactive)");
+        return None;
+    }
+    let path = composite_cache_path(artwork_dir)?;
+    let Ok(b) = fs::read(&path) else {
+        log::info!("open_perf: read_composite miss (no composite.pcc1 file)");
+        return None;
+    };
+    if b.len() < 56 || &b[0..4] != MAGIC_COMP {
+        return None;
+    }
+    let mut at = 4usize;
+    let take_u32 = |at: &mut usize| -> Option<u32> {
+        let s = b.get(*at..*at + 4)?;
+        *at += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let take_u64 = |at: &mut usize| -> Option<u64> {
+        let s = b.get(*at..*at + 8)?;
+        *at += 8;
+        Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    };
+    let w = take_u32(&mut at)?;
+    let h = take_u32(&mut at)?;
+    if w != width || h != height {
+        return None;
+    }
+    let s_len = take_u64(&mut at)?;
+    let s_secs = take_u64(&mut at)?;
+    let s_nanos = take_u32(&mut at)?;
+    if (s_len, s_secs, s_nanos) != stamp {
+        log::info!("open_perf: read_composite miss (stamp mismatch saved={s_len}:{s_secs}:{s_nanos} cur={}:{}:{})", stamp.0, stamp.1, stamp.2);
+        return None;
+    }
+    let below_key = take_u64(&mut at)?;
+    let above_key = take_u64(&mut at)?;
+    let bn = take_u32(&mut at)? as usize;
+    let mut below_items = Vec::with_capacity(bn);
+    for _ in 0..bn {
+        below_items.push(LayerId(take_u64(&mut at)?));
+    }
+    let an = take_u32(&mut at)? as usize;
+    let mut above_items = Vec::with_capacity(an);
+    for _ in 0..an {
+        above_items.push(LayerId(take_u64(&mut at)?));
+    }
+    let bl = take_u32(&mut at)? as usize;
+    let below_lz4: std::sync::Arc<[u8]> = std::sync::Arc::from(b.get(at..at + bl)?);
+    at += bl;
+    let al = take_u32(&mut at)? as usize;
+    let above_lz4: std::sync::Arc<[u8]> = std::sync::Arc::from(b.get(at..at + al)?);
+    let snap = procraft_gpu::CompositeSnapshot { width: w, height: h, below_key, above_key, below_items, above_items, below_lz4, above_lz4 };
+    if let Ok(mut ram) = RAM_COMPOSITES.lock() {
+        ram.put(artwork_dir, stamp, snap.clone());
+    }
+    touch_entry_throttled(artwork_dir);
+    Some(snap)
 }

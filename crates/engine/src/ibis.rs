@@ -155,45 +155,113 @@ pub fn read_code(bytes: &[u8]) -> Option<IbisBrush> {
 
 /// The most pixels a picture is read at: a larger one is read at half size (as often as it takes;
 /// a code shared in a picture that large is large in it).
-const MOST_PIXELS: usize = 4 << 20;
-/// A picture of up to this many pixels is read at twice its size as well: a code of a few pixels a
-/// module (in a picture made smaller to share it) is found there.
-const MOST_DOUBLED: usize = 5 << 18;
-/// A picture whose shorter side is at least this is read at half its size as well: a code seen
-/// through noise (a photo, a picture sent on and on) may be read where it is smoothed.
+const MOST_PIXELS: usize = 12 << 20;
+/// A full picture of up to this many pixels is also read at twice its size.
+const MOST_DOUBLED: usize = 1_200_000;
+/// Tile limits for 2x upscaling so small QR codes inside packed brush sheets remain readable.
+const TILE_MOST_DOUBLED: usize = 600_000;
+const GRID3_MOST_DOUBLED: usize = 300_000;
+/// A picture whose shorter side is at least this is read at half its size as well.
 const LEAST_HALVED: usize = 600;
 /// The most times a look reads a picture again, the codes it has read covered over.
-const MOST_LOOKS: usize = 16;
+const MOST_LOOKS: usize = 32;
 
-/// The brushes in a picture's QR codes, by rows from the top, a code shown twice once: `grey` is its
-/// pixels' lightness, a row at a time from the top (0 black, 255 white). Codes dark on light and
-/// light on dark are read alike; codes that aren't ibisPaint brushes are passed over.
-pub fn read_picture(width: usize, height: usize, grey: &[u8]) -> Vec<IbisBrush> {
+/// The raw QR payloads found in a picture (ordered by rows top-to-bottom, left-to-right, deduplicated).
+/// Scans full frame, stretched contrast, overlapping strips (for tall/wide sheets), and 2x2 / 3x3 tiles
+/// so multi-brush pack images decode all QR codes instead of only the largest one.
+pub fn read_picture_codes(width: usize, height: usize, grey: &[u8]) -> Vec<Vec<u8>> {
     if width == 0 || height == 0 || width.checked_mul(height).is_none_or(|n| grey.len() < n) {
         return Vec::new();
     }
     let (mut w, mut h, mut pixels) = (width, height, grey.get(..width * height).unwrap_or_default().to_vec());
-    // picture pixels to each read
-    let mut unit = 1.0;
+    let mut unit = 1.0_f32;
     while w.saturating_mul(h) > MOST_PIXELS {
         (w, h, pixels) = halved(w, h, &pixels);
         unit *= 2.0;
     }
+
     let mut found: Vec<Found> = Vec::new();
-    for light_on_dark in [false, true] {
-        let seen = if light_on_dark { pixels.iter().map(|v| 255 - v).collect() } else { pixels.clone() };
-        join(&mut found, look(w, h, seen.clone()), unit);
-        if w * h <= MOST_DOUBLED {
-            let (dw, dh, doubled) = doubled(w, h, &seen);
-            join(&mut found, look(dw, dh, doubled), unit / 2.0);
+    // 1. Full frame pass (both polarities + contrast stretch + optional 2x / 0.5x)
+    scan_region(&mut found, w, h, &pixels, 0.0, 0.0, unit, MOST_DOUBLED, true);
+
+    // 2. Overlapping square-ish strips for tall or wide pack sheets (e.g., Pinterest/IG collages)
+    if h > w.saturating_mul(3) / 2 {
+        let win_h = w.min(h).max(1);
+        let max_y = h.saturating_sub(win_h);
+        let step = (win_h / 2).max(1);
+        let mut ys = Vec::new();
+        let mut y = 0usize;
+        while y < max_y && ys.len() < 7 {
+            ys.push(y);
+            y = y.saturating_add(step);
         }
-        if w.min(h) >= LEAST_HALVED {
-            let (hw, hh, halved) = halved(w, h, &seen);
-            join(&mut found, look(hw, hh, halved), unit * 2.0);
+        ys.push(max_y);
+        for sy in ys {
+            let (cw, ch, tile) = crop_grey(w, h, &pixels, 0, sy, w, win_h);
+            scan_region(&mut found, cw, ch, &tile, 0.0, sy as f32 * unit, unit, TILE_MOST_DOUBLED, false);
+        }
+    } else if w > h.saturating_mul(3) / 2 {
+        let win_w = h.min(w).max(1);
+        let max_x = w.saturating_sub(win_w);
+        let step = (win_w / 2).max(1);
+        let mut xs = Vec::new();
+        let mut x = 0usize;
+        while x < max_x && xs.len() < 7 {
+            xs.push(x);
+            x = x.saturating_add(step);
+        }
+        xs.push(max_x);
+        for sx in xs {
+            let (cw, ch, tile) = crop_grey(w, h, &pixels, sx, 0, win_w, h);
+            scan_region(&mut found, cw, ch, &tile, sx as f32 * unit, 0.0, unit, TILE_MOST_DOUBLED, false);
         }
     }
-    // in rows from the top, each from the left: a code is in the row of the one above it while its
-    // middle is lower by less than half the larger of the two
+
+    // 3. Overlapping 2x2 tiles for images big enough to hold multiple QR codes
+    if w >= 450 && h >= 450 {
+        let tw = (w * 62 / 100).max(1).min(w);
+        let th = (h * 62 / 100).max(1).min(h);
+        for &(tx, ty) in &[(0, 0), (w - tw, 0), (0, h - th), (w - tw, h - th)] {
+            let (cw, ch, tile) = crop_grey(w, h, &pixels, tx, ty, tw, th);
+            scan_region(
+                &mut found,
+                cw,
+                ch,
+                &tile,
+                tx as f32 * unit,
+                ty as f32 * unit,
+                unit,
+                TILE_MOST_DOUBLED,
+                false,
+            );
+        }
+    }
+
+    // 4. Overlapping 3x3 tiles for denser multi-brush sheets (e.g., 6-16+ brushes in one image)
+    if w.min(h) >= 850 {
+        let tw = (w * 46 / 100).max(1).min(w);
+        let th = (h * 46 / 100).max(1).min(h);
+        let xs = [0, (w - tw) / 2, w - tw];
+        let ys = [0, (h - th) / 2, h - th];
+        for &ty in &ys {
+            for &tx in &xs {
+                let (cw, ch, tile) = crop_grey(w, h, &pixels, tx, ty, tw, th);
+                scan_region(
+                    &mut found,
+                    cw,
+                    ch,
+                    &tile,
+                    tx as f32 * unit,
+                    ty as f32 * unit,
+                    unit,
+                    GRID3_MOST_DOUBLED,
+                    false,
+                );
+            }
+        }
+    }
+
+    // Sort in rows from the top, each from the left
     found.sort_by(|a, b| a.y.total_cmp(&b.y));
     let mut rows: Vec<Vec<Found>> = Vec::new();
     for code in found {
@@ -205,10 +273,100 @@ pub fn read_picture(width: usize, height: usize, grey: &[u8]) -> Vec<IbisBrush> 
     rows.into_iter()
         .flat_map(|mut row| {
             row.sort_by(|a, b| a.x.total_cmp(&b.x));
-            row
+            row.into_iter().map(|c| c.bytes)
         })
-        .filter_map(|c| read_code(&c.bytes))
         .collect()
+}
+
+/// The brushes in a picture's QR codes, by rows from the top, a code shown twice once.
+pub fn read_picture(width: usize, height: usize, grey: &[u8]) -> Vec<IbisBrush> {
+    read_picture_codes(width, height, grey).into_iter().filter_map(|c| read_code(&c)).collect()
+}
+
+fn scan_region(
+    found: &mut Vec<Found>,
+    w: usize,
+    h: usize,
+    pixels: &[u8],
+    ox: f32,
+    oy: f32,
+    unit: f32,
+    max_doubled: usize,
+    allow_halved: bool,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    for light_on_dark in [false, true] {
+        let seen: Vec<u8> = if light_on_dark { pixels.iter().map(|v| 255 - v).collect() } else { pixels.to_vec() };
+        join(found, look(w, h, seen.clone()), ox, oy, unit);
+        if let Some(stretched) = contrast_stretch(&seen) {
+            join(found, look(w, h, stretched), ox, oy, unit);
+        }
+        if w.saturating_mul(h) <= max_doubled {
+            let (dw, dh, up) = doubled(w, h, &seen);
+            join(found, look(dw, dh, up), ox, oy, unit / 2.0);
+        }
+        if allow_halved && w.min(h) >= LEAST_HALVED {
+            let (hw, hh, down) = halved(w, h, &seen);
+            join(found, look(hw, hh, down), ox, oy, unit * 2.0);
+        }
+    }
+}
+
+fn crop_grey(w: usize, h: usize, grey: &[u8], x0: usize, y0: usize, cw: usize, ch: usize) -> (usize, usize, Vec<u8>) {
+    let x_end = x0.saturating_add(cw).min(w);
+    let y_end = y0.saturating_add(ch).min(h);
+    let x_start = x0.min(x_end);
+    let y_start = y0.min(y_end);
+    let out_w = x_end - x_start;
+    let out_h = y_end - y_start;
+    let mut out = Vec::with_capacity(out_w.saturating_mul(out_h));
+    for y in y_start..y_end {
+        let start = y * w + x_start;
+        out.extend_from_slice(&grey[start..start + out_w]);
+    }
+    (out_w, out_h, out)
+}
+
+fn contrast_stretch(grey: &[u8]) -> Option<Vec<u8>> {
+    if grey.is_empty() {
+        return None;
+    }
+    let mut hist = [0u32; 256];
+    for &v in grey {
+        hist[usize::from(v)] += 1;
+    }
+    let total = grey.len() as u64;
+    let low_cut = (total / 50).max(1);
+    let high_cut = total.saturating_sub(low_cut);
+    let mut acc = 0u64;
+    let mut lo = 0usize;
+    let mut hi = 255usize;
+    let mut got_lo = false;
+    for (i, &c) in hist.iter().enumerate() {
+        acc += u64::from(c);
+        if !got_lo && acc >= low_cut {
+            lo = i;
+            got_lo = true;
+        }
+        if acc >= high_cut {
+            hi = i;
+            break;
+        }
+    }
+    if hi <= lo || hi - lo < 24 || hi - lo >= 220 {
+        return None;
+    }
+    let span = (hi - lo) as u32;
+    Some(
+        grey.iter()
+            .map(|&v| {
+                let c = usize::from(v).clamp(lo, hi) - lo;
+                ((c as u32 * 255 + span / 2) / span).min(255) as u8
+            })
+            .collect(),
+    )
 }
 
 /// A QR code found in a picture: its middle and its height (picture pixels), and its bytes.
@@ -219,12 +377,11 @@ struct Found {
     bytes: Vec<u8>,
 }
 
-/// Adds to `found` the codes one look read that it doesn't hold, read at `unit` picture pixels a
-/// pixel.
-fn join(found: &mut Vec<Found>, read: Vec<Found>, unit: f32) {
+/// Adds to `found` the codes one look read that it doesn't hold, translated by `(ox, oy)` at `unit`.
+fn join(found: &mut Vec<Found>, read: Vec<Found>, ox: f32, oy: f32, unit: f32) {
     for c in read {
         if !found.iter().any(|f| f.bytes == c.bytes) {
-            found.push(Found { x: c.x * unit, y: c.y * unit, side: c.side * unit, bytes: c.bytes });
+            found.push(Found { x: ox + c.x * unit, y: oy + c.y * unit, side: c.side * unit, bytes: c.bytes });
         }
     }
 }
@@ -253,7 +410,7 @@ fn look(w: usize, h: usize, mut grey: Vec<u8>) -> Vec<Found> {
                 let (top, bottom) =
                     (ys.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(0.0, f32::max));
                 // a little past its corners
-                let pad = (right - left).max(bottom - top) / 16.0;
+                let pad = (right - left).max(bottom - top) / 32.0;
                 let cover = [left - pad, top - pad, right + pad, bottom + pad].map(|v| v.max(0.0) as usize);
                 let middle = (xs.iter().sum::<f32>() / 4.0, ys.iter().sum::<f32>() / 4.0);
                 read.push((Found { x: middle.0, y: middle.1, side: bottom - top, bytes }, cover));

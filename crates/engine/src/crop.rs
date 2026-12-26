@@ -32,6 +32,20 @@ pub fn crop(rect: [f32; 4], angle: f32, size: Option<(u32, u32)>) -> Crop {
     Crop { width, height, to_old }
 }
 
+/// Exact orthogonal 90-degree rotation of the whole `sw` × `sh` canvas, swapping width and height
+/// so nothing is cropped or resampled.
+pub fn rotate_90(sw: u32, sh: u32, clockwise: bool) -> Crop {
+    let (width, height) = (sh.max(1), sw.max(1));
+    let to_old = if clockwise {
+        // new (nx, ny) -> old (ny, sh - nx)
+        Affine { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: 0.0, f: sh as f32 }
+    } else {
+        // new (nx, ny) -> old (sw - ny, nx)
+        Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: sw as f32, f: 0.0 }
+    };
+    Crop { width, height, to_old }
+}
+
 impl Crop {
     /// Where the new canvas's top left is on the old one, when the crop only moves the pixels by
     /// whole pixels (each kept as it is); none when it turns or resizes them.
@@ -40,6 +54,20 @@ impl Crop {
         let whole = |v: f32| (v - v.round()).abs() < 1e-4;
         (m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && whole(m.e) && whole(m.f))
             .then(|| (m.e.round() as i64, m.f.round() as i64))
+    }
+
+    /// `Some(true)` for exact 90° CW, `Some(false)` for exact 90° CCW on an `sw` × `sh` canvas.
+    pub fn quarter_turn(&self, sw: u32, sh: u32) -> Option<bool> {
+        let m = self.to_old;
+        if self.width == sh && self.height == sw {
+            if m.a == 0.0 && m.d == 0.0 && m.b == -1.0 && m.c == 1.0 && m.e == 0.0 && m.f == sh as f32 {
+                return Some(true);
+            }
+            if m.a == 0.0 && m.d == 0.0 && m.b == 1.0 && m.c == -1.0 && m.e == sw as f32 && m.f == 0.0 {
+                return Some(false);
+            }
+        }
+        None
     }
 }
 
@@ -66,6 +94,26 @@ pub fn resample(src: &[u8], sw: u32, sh: u32, crop: &Crop) -> Vec<u8> {
             let n = (x1 - x0) * 4;
             if let (Some(dst), Some(s)) = (out.get_mut(to..to + n), src.get(from..from + n)) {
                 dst.copy_from_slice(s);
+            }
+        }
+        return out;
+    }
+    if let Some(clockwise) = crop.quarter_turn(sw, sh) {
+        let (sw_u, sh_u) = (sw as usize, sh as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (sx, sy) = if clockwise {
+                    (y, sh_u.checked_sub(x + 1).unwrap_or(sh_u))
+                } else {
+                    (sw_u.checked_sub(y + 1).unwrap_or(sw_u), x)
+                };
+                if sx < sw_u && sy < sh_u {
+                    let from = (sy * sw_u + sx) * 4;
+                    let to = (y * w + x) * 4;
+                    if let (Some(dst), Some(s)) = (out.get_mut(to..to + 4), src.get(from..from + 4)) {
+                        dst.copy_from_slice(s);
+                    }
+                }
             }
         }
         return out;

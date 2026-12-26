@@ -433,9 +433,19 @@ private fun <T> MenuGroup(rows: List<T>, row: @Composable (T) -> Unit) {
 @Composable
 fun AdjustmentBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val a = vm.adjustment ?: return
-    Column(modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().height(32.dp).then(if (!Pc.disableLiquidGlass) rememberFrost(0.dp) else Modifier).background(ModeBar).pointerInput(a) {
+    val pillShape = RoundedCornerShape(18.dp)
+    val pillMod = if (Pc.disableLiquidGlass) {
+        Modifier.shadow(6.dp, pillShape).clip(pillShape).background(ModeBar)
+    } else {
+        Modifier
+            .then(rememberFrost(18.dp))
+            .clip(pillShape)
+            .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), pillShape)
+    }
+    Box(modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.TopCenter) {
+        Box(
+            pillMod.pointerInput(a) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
@@ -451,27 +461,34 @@ fun AdjustmentBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                     }
                 }
             },
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(33.dp, 32.dp), contentAlignment = Alignment.Center) {
-                // drawn in a 32 frame, shown as it is
-                Icon(a.icon(), contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(32.dp))
-            }
-            Text(vm.pluginFilter?.name ?: a.label, color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            if (a.swiped) {
-                Spacer(Modifier.width(3.dp))
-                Text("${(vm.adjustAmount * 100).roundToInt()}%", color = ModeText, fontSize = 14.sp, maxLines = 1)
-            }
-            // Layer or Pencil, for the adjustments that can be painted on
-            if (a.paintable) {
-                Box(Modifier.size(33.dp, 32.dp), contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.Disclose, contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(32.dp))
+            Row(
+                Modifier.height(34.dp).padding(start = 8.dp, end = if (a.paintable) 6.dp else 14.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(30.dp, 30.dp), contentAlignment = Alignment.Center) {
+                    Icon(a.icon(), contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(28.dp))
+                }
+                Spacer(Modifier.width(2.dp))
+                Text(vm.pluginFilter?.name ?: a.label, color = ModeText, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                if (a.swiped) {
+                    Spacer(Modifier.width(5.dp))
+                    Text("${(vm.adjustAmount * 100).roundToInt()}%", color = ModeText.copy(alpha = 0.88f), fontSize = 13.5.sp, maxLines = 1)
+                }
+                if (a.paintable) {
+                    Box(Modifier.size(28.dp, 30.dp), contentAlignment = Alignment.Center) {
+                        Icon(PcIcons.Disclose, contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(28.dp))
+                    }
                 }
             }
-        }
-        if (a.swiped) {
-            Box(Modifier.fillMaxWidth(vm.adjustAmount.coerceIn(0f, 1f)).height(4.dp).background(Pc.Accent))
+            if (a.swiped) {
+                androidx.compose.foundation.Canvas(Modifier.matchParentSize()) {
+                    val barH = 3.dp.toPx()
+                    val w = size.width * vm.adjustAmount.coerceIn(0f, 1f)
+                    drawRect(Pc.Accent, Offset(0f, size.height - barH), androidx.compose.ui.geometry.Size(w, barH))
+                }
+            }
         }
     }
 }
@@ -481,14 +498,35 @@ fun AdjustmentBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 
 @Composable
 fun LayerOpacityBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().height(32.dp).then(if (!Pc.disableLiquidGlass) rememberFrost(0.dp) else Modifier).background(ModeBar), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(33.dp, 32.dp), contentAlignment = Alignment.Center) { OpacityGlyph(ModeText) }
-            Text(tr("Opacity"), color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            Spacer(Modifier.width(3.dp))
-            Text("${(vm.opacityValue * 100).roundToInt()}%", color = ModeText, fontSize = 14.sp, maxLines = 1)
+    val pillShape = RoundedCornerShape(18.dp)
+    val pillMod = if (Pc.disableLiquidGlass) {
+        Modifier.shadow(6.dp, pillShape).clip(pillShape).background(ModeBar)
+    } else {
+        Modifier
+            .then(rememberFrost(18.dp))
+            .clip(pillShape)
+            .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), pillShape)
+    }
+    Box(modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.TopCenter) {
+        Box(pillMod) {
+            Row(
+                Modifier.height(34.dp).padding(start = 10.dp, end = 16.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(28.dp, 28.dp), contentAlignment = Alignment.Center) { OpacityGlyph(ModeText) }
+                Spacer(Modifier.width(2.dp))
+                Text(tr("Opacity"), color = ModeText, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Spacer(Modifier.width(5.dp))
+                Text("${(vm.opacityValue * 100).roundToInt()}%", color = ModeText.copy(alpha = 0.88f), fontSize = 13.5.sp, maxLines = 1)
+            }
+            androidx.compose.foundation.Canvas(Modifier.matchParentSize()) {
+                val barH = 3.dp.toPx()
+                val w = size.width * vm.opacityValue.coerceIn(0f, 1f)
+                drawRect(Pc.Accent, Offset(0f, size.height - barH), androidx.compose.ui.geometry.Size(w, barH))
+            }
         }
-        Box(Modifier.fillMaxWidth(vm.opacityValue.coerceIn(0f, 1f)).height(4.dp).background(Pc.Accent))
     }
 }
 
@@ -1132,13 +1170,26 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
                 action()
             }
         }
+        val btnShape = RoundedCornerShape(22.dp)
+        val btnSurface = if (Pc.disableLiquidGlass) {
+            Modifier.shadow(8.dp, btnShape).clip(btnShape).background(MenuButton)
+        } else {
+            Modifier
+                .then(rememberFrost(22.dp))
+                .clip(btnShape)
+                .background(if (Pc.light) Color(0x18FFFFFF) else Color(0x1E000000))
+                .border(0.85.dp, if (Pc.light) Color(0x9CFFFFFF) else Color(0x3EFFFFFF), btnShape)
+        }
         Box(
-            Modifier.offset(centre.x - 40.dp + step * place.x, centre.y - 40.dp + step * place.y).size(80.dp)
-                .clip(RoundedCornerShape(22.dp)).background(MenuButton).then(gesture),
+            Modifier
+                .offset(centre.x - 40.dp + step * place.x, centre.y - 40.dp + step * place.y)
+                .size(80.dp)
+                .then(btnSurface)
+                .then(gesture),
         ) {
             // the icon (a 50 frame) 30 across, centred 33 down; the name from 45 down
             Icon(icon, contentDescription = null, tint = MenuButtonText, modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).requiredSize(30.dp))
-            Text(label, color = MenuButtonText, fontSize = 13.5.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopCenter).padding(top = 44.dp))
+            Text(label, color = MenuButtonText, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, modifier = Modifier.align(Alignment.TopCenter).padding(top = 44.dp))
         }
     }
 }
@@ -1344,8 +1395,18 @@ internal fun modesInk(chosen: Boolean): Color = if (chosen || !Pc.light) Color.W
 @Composable
 fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     if (!vm.adjustModesOpen) return
+    val modesShape = RoundedCornerShape(18.dp)
+    val modesMod = if (Pc.disableLiquidGlass) {
+        Modifier.shadow(6.dp, modesShape).clip(modesShape).background(ModesFill)
+    } else {
+        Modifier
+            .then(rememberFrost(18.dp))
+            .clip(modesShape)
+            .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1E000000))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), modesShape)
+    }
     Row(
-        modifier.size(225.dp, 36.dp).clip(RoundedCornerShape(18.dp)).background(ModesFill).padding(2.dp),
+        modifier.padding(top = 10.dp).size(225.dp, 36.dp).then(modesMod).padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(1.dp),
     ) {
         for ((pencil, item) in listOf(false to (PcIcons.ModeLayer to tr("Layer")), true to (PcIcons.ModePencil to tr("Pencil")))) {
@@ -2100,16 +2161,29 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     )
     for ((item, action) in items) {
         val (icon, label, place) = item
+        val btnShape = RoundedCornerShape(22.dp)
+        val btnSurface = if (Pc.disableLiquidGlass) {
+            Modifier.shadow(8.dp, btnShape).clip(btnShape).background(MenuButton)
+        } else {
+            Modifier
+                .then(rememberFrost(22.dp))
+                .clip(btnShape)
+                .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
+                .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), btnShape)
+        }
         Box(
-            Modifier.offset(centre.x - 40.dp + step * place.x, centre.y - 40.dp + step * place.y).size(80.dp)
-                .clip(RoundedCornerShape(22.dp)).background(MenuButton).tap {
+            Modifier
+                .offset(centre.x - 40.dp + step * place.x, centre.y - 40.dp + step * place.y)
+                .size(80.dp)
+                .then(btnSurface)
+                .tap {
                     vm.adjustMenuAt = null
                     action()
                 },
         ) {
             // the icon (a 50 frame) 30 across, centred 33 down; the name from 45 down
             Icon(icon, contentDescription = null, tint = MenuButtonText, modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).requiredSize(30.dp))
-            Text(label, color = MenuButtonText, fontSize = 13.5.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopCenter).padding(top = 44.dp))
+            Text(label, color = MenuButtonText, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, modifier = Modifier.align(Alignment.TopCenter).padding(top = 44.dp))
         }
     }
 }
@@ -2305,8 +2379,18 @@ private val ModesFill get() = if (Pc.light) Color(0xFFFFFFFF) else Color(0xFF7B7
 @Composable
 fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     if (!vm.adjustModesOpen) return
+    val modesShape = RoundedCornerShape(18.dp)
+    val modesMod = if (Pc.disableLiquidGlass) {
+        Modifier.shadow(6.dp, modesShape).clip(modesShape).background(ModesFill)
+    } else {
+        Modifier
+            .then(rememberFrost(18.dp))
+            .clip(modesShape)
+            .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), modesShape)
+    }
     Row(
-        modifier.size(225.dp, 36.dp).clip(RoundedCornerShape(18.dp)).background(ModesFill).padding(2.dp),
+        modifier.size(225.dp, 36.dp).then(modesMod).padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(1.dp),
     ) {
         for ((pencil, item) in listOf(false to (PcIcons.ModeLayer to "Layer"), true to (PcIcons.ModePencil to "Pencil"))) {
@@ -2318,9 +2402,10 @@ fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // drawn in 27 x 32 (the pencil 24 x 32) frames, shown as they are
-                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.requiredSize(if (pencil) 24.dp else 27.dp, 32.dp))
+                val ink = if (chosen) Color.White else MenuButtonText
+                Icon(icon, contentDescription = null, tint = ink, modifier = Modifier.requiredSize(if (pencil) 24.dp else 27.dp, 32.dp))
                 Spacer(Modifier.width(1.5.dp))
-                Text(label, color = Color.White, fontSize = 14.sp, maxLines = 1)
+                Text(label, color = ink, fontSize = 14.sp, maxLines = 1)
             }
         }
     }
@@ -2926,32 +3011,52 @@ private fun QuickShapeKind.icon() = when (this) {
 @Composable
 fun QuickShapeBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val info = vm.quickShape ?: return
-    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+    val pillShape = RoundedCornerShape(18.dp)
+    val pillMod = if (Pc.disableLiquidGlass) {
+        Modifier.shadow(6.dp, pillShape).clip(pillShape).background(ModeBar)
+    } else {
+        Modifier
+            .then(rememberFrost(18.dp))
+            .clip(pillShape)
+            .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), pillShape)
+    }
+    Column(modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
-            Modifier.fillMaxWidth().height(32.dp).then(if (!Pc.disableLiquidGlass) rememberFrost(0.dp) else Modifier).background(ModeBar).tap { vm.quickShapeEditing = true },
+            pillMod.height(34.dp).tap { vm.quickShapeEditing = true }.padding(start = 8.dp, end = if (info.choices.size > 1) 6.dp else 14.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(29.dp, 28.dp), contentAlignment = Alignment.Center) {
-                // drawn in a 28 frame, shown as it is
-                Icon(info.kind.icon(), contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(28.dp))
+            Box(Modifier.size(28.dp, 28.dp), contentAlignment = Alignment.Center) {
+                Icon(info.kind.icon(), contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(26.dp))
             }
-            Text(if (vm.quickShapeEditing) tr("Editing") else info.kind.label(), color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Spacer(Modifier.width(2.dp))
+            Text(if (vm.quickShapeEditing) tr("Editing") else info.kind.label(), color = ModeText, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             if (vm.quickShapeEditing && info.choices.size > 1) {
-                Spacer(Modifier.width(3.dp))
-                Text(info.kind.label(), color = Color(0xFF9A9A9A), fontSize = 15.sp, maxLines = 1)
+                Spacer(Modifier.width(4.dp))
+                Text(info.kind.label(), color = ModeText.copy(alpha = 0.65f), fontSize = 14.sp, maxLines = 1)
             }
             if (info.choices.size > 1) {
-                Box(Modifier.size(33.dp, 32.dp), contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.Disclose, contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(32.dp))
+                Box(Modifier.size(28.dp, 30.dp), contentAlignment = Alignment.Center) {
+                    Icon(PcIcons.Disclose, contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(28.dp))
                 }
             }
         }
         if (vm.quickShapeEditing && info.choices.size > 1) {
             val each = if (info.choices.size > 2) 154.dp else 116.dp
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(10.dp))
+            val choiceShape = RoundedCornerShape(16.dp)
+            val choiceMod = if (Pc.disableLiquidGlass) {
+                Modifier.clip(choiceShape).background(ModesFill)
+            } else {
+                Modifier
+                    .then(rememberFrost(16.dp))
+                    .clip(choiceShape)
+                    .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1E000000))
+                    .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), choiceShape)
+            }
             Row(
-                Modifier.height(32.dp).clip(RoundedCornerShape(16.dp)).background(ModesFill).padding(2.dp),
+                choiceMod.height(32.dp).padding(2.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 for (kind in info.choices) {

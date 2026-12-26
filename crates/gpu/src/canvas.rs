@@ -1620,7 +1620,7 @@ pub const STROKES_AT_ONCE: u32 = 4;
 /// How many stamps, uniform slots, smudge stamps' slots and wet passes a canvas's buffers for them
 /// hold as it is made: each grows as a render wants more (see [`Canvas::let_go_of_work_past`]).
 const STAMPS_MADE: u64 = 4096;
-const UNIFORM_SLOTS_MADE: u64 = 64;
+const UNIFORM_SLOTS_MADE: u64 = 256;
 const SMUDGE_SLOTS_MADE: u64 = 64;
 const WET_PASSES_MADE: u64 = 4;
 
@@ -8632,7 +8632,11 @@ impl Canvas {
 
     /// Lets the caches go (and any remake of them, with `remake`), their textures kept for the
     /// next.
+    #[track_caller]
     fn let_go_caches(&mut self, remake: bool) {
+        if remake && (self.caches.is_some() || self.remake.is_some()) {
+            log::info!("open_perf: let_go_caches(true) dropped caches at {}", std::panic::Location::caller());
+        }
         let remade = if remake { self.remake.take().map(|r| r.caches) } else { None };
         if let Some(c) = self.caches.take().or(remade) {
             self.spare_caches = Some(c);
@@ -9030,6 +9034,7 @@ impl Canvas {
         }
     }
 
+    #[track_caller]
     pub fn invalidate(&mut self) {
         self.let_go_caches(true);
         self.dirty = self.full();
@@ -9868,7 +9873,8 @@ impl Canvas {
             gpu.queue.submit([encoder.finish()]);
         }
         if added {
-            self.invalidate();
+            log::info!("open_perf: sync_layers added missing GPU texture(s)");
+            self.mark_dirty();
         }
     }
 
@@ -14628,6 +14634,7 @@ impl Canvas {
                     c
                 })
             });
+        let had_caches = self.caches.is_some();
         let mut caches = self.caches.take().or(stale).unwrap_or_else(|| {
             // (on a device of little memory, with no second textures of their own)
             let paired = !self.low_memory();
@@ -14647,6 +14654,15 @@ impl Canvas {
         let full = self.full();
         let remake_below = caches.below_items != below_items || caches.below_key != below_key;
         let remake_above = caches.above_items != above_items || caches.above_key != above_key;
+        if remake_below || remake_above {
+            log::info!(
+                "open_perf: ensure_caches remake (had_caches={had_caches}, below={remake_below} [items_eq={}, key_eq={}], above={remake_above} [items_eq={}, key_eq={}])",
+                caches.below_items == below_items,
+                caches.below_key == below_key,
+                caches.above_items == above_items,
+                caches.above_key == above_key,
+            );
+        }
         // moved up the stack: what the picture below was made of is still below, unchanged, and only
         // the items between are composited onto it (the result as the whole remade, bit for bit)
         let below_from = (remake_below
@@ -14847,8 +14863,15 @@ impl Canvas {
         if uniforms.data.is_empty() {
             return;
         }
-        if uniforms.data.len() as u64 > self.uniform_slots * SLOT {
-            log::error!("uniforms outgrew their buffer ({} bytes, {} slots)", uniforms.data.len(), self.uniform_slots);
+        let max_bytes = (self.uniform_slots * SLOT) as usize;
+        if uniforms.data.len() > max_bytes {
+            log::error!(
+                "uniforms outgrew their buffer ({} bytes, {} slots); clamping write",
+                uniforms.data.len(),
+                self.uniform_slots
+            );
+            gpu.queue.write_buffer(&self.uniform_buffer, 0, &uniforms.data[..max_bytes]);
+            return;
         }
         gpu.queue.write_buffer(&self.uniform_buffer, 0, &uniforms.data);
     }
@@ -15807,21 +15830,42 @@ impl Canvas {
                     }
                 }
                 LayerKind::Group => {
-                    if !layer.visible || layer.opacity <= 0.0 {
+                    let clip = doc.clip_base(layer.id);
+                    let clip_visible = clip.is_none_or(|cid| doc.layer(cid).is_some_and(|l| l.visible));
+                    if !layer.visible || !clip_visible || layer.opacity <= 0.0 {
                         continue;
                     }
-                    // its members straight onto what is below (an onion skin's frame on its own,
-                    // to be faded and tinted whole)
-                    if layer.passes_through() && look.tint[3] == 0.0 && look.opacity >= 1.0 {
+                    if clip.is_none() {
+                        let clipped = clipped_run(doc, items.get(at..).unwrap_or_default(), id);
+                        if !clipped.is_empty() {
+                            at += clipped.len();
+                            let group = ClipGroup { base: layer, look, clipped, looks: &look_of };
+                            self.composite_clip_group(gpu, doc, encoder, uniforms, rect, group, stack, current);
+                            continue;
+                        }
+                    }
+                    let mask = doc.mask_of(layer.id).filter(|m| doc.layer(*m).is_some_and(|l| l.visible));
+                    let mask_view = mask.and_then(|m| self.layers.get(&m)).map(|m| &m.view);
+                    // its members straight onto what is below (only when unmasked, unclipped, normal, opacity 1)
+                    if layer.passes_through() && mask_view.is_none() && clip.is_none() && look.tint[3] == 0.0 && look.opacity >= 1.0 {
                         let members = doc.members(Some(id));
                         self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
                         continue;
                     }
                     let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rect, id) else { continue };
+                    let clip_view = clip.and_then(|cid| self.layers.get(&cid)).map_or(&self.stroke_view, |c| &c.view);
+                    let clip_mask_view = clip
+                        .and_then(|b| doc.mask_of(b))
+                        .filter(|m| doc.layer(*m).is_some_and(|l| l.visible))
+                        .and_then(|m| self.layers.get(&m))
+                        .map(|m| &m.view);
                     let uniform = LayerUniform {
                         opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
                         blend: layer.blend.id(),
                         tint: look.tint,
+                        clipped: if clip.is_some() { CLIP_BY_BASE } else { CLIP_NONE },
+                        clip_masked: if clip_mask_view.is_some() { 1.0 } else { 0.0 },
+                        masked: if mask_view.is_some() { 1.0 } else { 0.0 },
                         ..Default::default()
                     };
                     self.draw_onto(
@@ -15830,8 +15874,8 @@ impl Canvas {
                         uniforms,
                         rect,
                         view,
-                        None,
-                        &self.stroke_view,
+                        Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
+                        mask_view.unwrap_or(&self.stroke_view),
                         uniform,
                         layer.blend,
                         stack,
@@ -15883,7 +15927,7 @@ impl Canvas {
         if !base.visible || opacity <= 0.0 {
             return;
         }
-        if !self.layers.contains_key(&base.id) {
+        if base.kind != LayerKind::Group && !self.layers.contains_key(&base.id) {
             self.left_out(base.id);
             return;
         }
@@ -15892,13 +15936,74 @@ impl Canvas {
         let mut at = 0;
         // the base at full, with the stroke being drawn on it (or its mask), written over what was
         // there
-        self.composite_layer(gpu, doc, encoder, uniforms, rect, base, Look::PLAIN, CLIP_BASE, &inner, &mut at);
+        if base.kind == LayerKind::Group {
+            let base_mask = doc
+                .mask_of(base.id)
+                .filter(|m| doc.layer(*m).is_some_and(|l| l.visible))
+                .and_then(|m| self.layers.get(&m))
+                .map(|m| &m.view);
+            let Some(gview) = self.composite_group(gpu, doc, encoder, uniforms, rect, base.id) else {
+                return;
+            };
+            let bu = LayerUniform {
+                opacity: 1.0,
+                blend: BlendMode::Normal.id(),
+                clipped: CLIP_BASE,
+                masked: if base_mask.is_some() { 1.0 } else { 0.0 },
+                ..Default::default()
+            };
+            self.draw_onto(
+                gpu,
+                encoder,
+                uniforms,
+                rect,
+                gview,
+                None,
+                base_mask.unwrap_or(&self.stroke_view),
+                bu,
+                BlendMode::Normal,
+                &inner,
+                &mut at,
+            );
+        } else {
+            self.composite_layer(gpu, doc, encoder, uniforms, rect, base, Look::PLAIN, CLIP_BASE, &inner, &mut at);
+        }
         for &id in clipped {
             let Some(layer) = doc.layer(id) else { continue };
             if doc.soloed_out(id) {
                 continue;
             }
             let Some(look) = looks(id) else { continue };
+            if layer.kind == LayerKind::Group {
+                let group_mask = doc
+                    .mask_of(layer.id)
+                    .filter(|m| doc.layer(*m).is_some_and(|l| l.visible))
+                    .and_then(|m| self.layers.get(&m))
+                    .map(|m| &m.view);
+                let Some(gview) = self.composite_group(gpu, doc, encoder, uniforms, rect, layer.id) else { continue };
+                let gu = LayerUniform {
+                    opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
+                    blend: layer.blend.id(),
+                    tint: look.tint,
+                    clipped: CLIP_ATOP,
+                    masked: if group_mask.is_some() { 1.0 } else { 0.0 },
+                    ..Default::default()
+                };
+                self.draw_onto(
+                    gpu,
+                    encoder,
+                    uniforms,
+                    rect,
+                    gview,
+                    None,
+                    group_mask.unwrap_or(&self.stroke_view),
+                    gu,
+                    layer.blend,
+                    &inner,
+                    &mut at,
+                );
+                continue;
+            }
             if layer.kind == LayerKind::Adjustment {
                 self.composite_adjustment_layer(
                     gpu, doc, encoder, uniforms, rect, layer, look, CLIP_ATOP, &inner, &mut at,
@@ -17268,10 +17373,10 @@ impl Canvas {
         for &id in left_out {
             shown.set_visible(id, false);
         }
-        self.invalidate();
+        self.mark_dirty();
         self.render_finished(gpu, &mut shown);
         let thumbnail = self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
-        self.invalidate();
+        self.mark_dirty();
         self.render_finished(gpu, doc);
         thumbnail.pixels()
     }
@@ -17303,10 +17408,10 @@ impl Canvas {
         for &id in left_out {
             shown.set_visible(id, false);
         }
-        self.invalidate();
+        self.mark_dirty();
         self.render_finished(gpu, &mut shown);
         let thumbnail = self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
-        self.invalidate();
+        self.mark_dirty();
         self.render_finished(gpu, doc);
         thumbnail
     }
@@ -17645,6 +17750,156 @@ impl Canvas {
     /// [`Canvas::render_finished`], the picture as it is. Waits for the GPU.
     pub fn read_composite(&self, gpu: &Gpu) -> Result<Vec<u8>, GpuError> {
         read_texture(gpu, &self.composite, self.width, self.height)
+    }
+
+    /// Exports below/above composite caches (skipping empty `above`), or the full flattened
+    /// `composite` texture when caches are unused (`alone = true`, e.g., ec4088e7).
+    pub fn export_composite_snapshot(&self, gpu: &Gpu, doc: &Document) -> Option<CompositeSnapshot> {
+        if let Some(caches) = self.caches.as_ref() {
+            let below_rgba = read_texture(gpu, &caches.below.texture, self.width, self.height).ok()?;
+            let below_lz4: std::sync::Arc<[u8]> = std::sync::Arc::from(procraft_engine::applz4::encode(&below_rgba));
+            let above_lz4: std::sync::Arc<[u8]> = if caches.above_items.is_empty() {
+                std::sync::Arc::from(Vec::<u8>::new())
+            } else {
+                let above_rgba = read_texture(gpu, &caches.above.texture, self.width, self.height).ok()?;
+                std::sync::Arc::from(procraft_engine::applz4::encode(&above_rgba))
+            };
+            return Some(CompositeSnapshot {
+                width: self.width,
+                height: self.height,
+                below_key: caches.below_key,
+                above_key: caches.above_key,
+                below_items: caches.below_items.clone(),
+                above_items: caches.above_items.clone(),
+                below_lz4,
+                above_lz4,
+            });
+        }
+        let editing = self.active.is_some()
+            || self.smudge.is_some()
+            || self.transforming.is_some()
+            || self.liquify.is_some()
+            || self.held.is_some()
+            || self.fill_preview.is_some()
+            || self.play_frame.is_some();
+        if !self.ops.is_empty()
+            || self.busy()
+            || !self.dirty.is_empty()
+            || editing
+            || doc.animation.is_some()
+            || self.dim_others > 0.0
+        {
+            log::info!(
+                "open_perf: export_full skipped (ops={}, busy={}, dirty_empty={}, editing={}, anim={}, dim={})",
+                self.ops.len(),
+                self.busy(),
+                self.dirty.is_empty(),
+                editing,
+                doc.animation.is_some(),
+                self.dim_others > 0.0,
+            );
+            return None;
+        }
+        let tops = doc.members(None);
+        if tops.is_empty() {
+            return None;
+        }
+        let below_rgba = read_texture(gpu, &self.composite, self.width, self.height).ok()?;
+        let below_lz4: std::sync::Arc<[u8]> = std::sync::Arc::from(procraft_engine::applz4::encode(&below_rgba));
+        let below_key = items_key(doc, &tops, true);
+        Some(CompositeSnapshot {
+            width: self.width,
+            height: self.height,
+            below_key,
+            above_key: 0,
+            below_items: tops,
+            above_items: Vec::new(),
+            below_lz4,
+            above_lz4: std::sync::Arc::from(Vec::<u8>::new()),
+        })
+    }
+
+    /// Installs either a full flattened composite snapshot (straight into `self.composite`, keeping
+    /// all layers parked) or a below/above split cache snapshot (skipping empty `above`).
+    pub fn install_composite_snapshot(&mut self, gpu: &Gpu, doc: &Document, snap: &CompositeSnapshot) -> bool {
+        if snap.width != self.width || snap.height != self.height {
+            return false;
+        }
+        let tops_all = doc.members(None);
+        if snap.above_items.is_empty()
+            && !snap.below_items.is_empty()
+            && snap.below_items == tops_all
+            && doc.animation.is_none()
+            && self.dim_others <= 0.0
+            && self.ops.is_empty()
+        {
+            let full_key = items_key(doc, &tops_all, true);
+            if full_key != snap.below_key {
+                return false;
+            }
+            let expected = self.width as usize * self.height as usize * 4;
+            let Some(below_rgba) = procraft_engine::applz4::decode(&snap.below_lz4, expected).filter(|v| v.len() == expected) else {
+                return false;
+            };
+            let full = self.full();
+            let comp = self.composite.clone();
+            self.upload_now(gpu, &comp, full, &below_rgba, 0, self.width as usize * 4);
+            self.caches = None;
+            self.remake = None;
+            self.dirty = IRect::new(0, 0, 0, 0);
+            return true;
+        }
+        let Some((tops, live)) = self.live_items(doc).filter(|_| self.cache_composites) else {
+            return false;
+        };
+        let below_items = tops.get(..live.start).unwrap_or_default().to_vec();
+        let above_items = tops.get(live.end..).unwrap_or_default().to_vec();
+        if below_items != snap.below_items || above_items != snap.above_items {
+            return false;
+        }
+        let below_key = items_key(doc, &below_items, true);
+        let above_key = items_key(doc, &above_items, false);
+        if below_key != snap.below_key || above_key != snap.above_key {
+            return false;
+        }
+        let expected = self.width as usize * self.height as usize * 4;
+        let Some(below_rgba) = procraft_engine::applz4::decode(&snap.below_lz4, expected).filter(|v| v.len() == expected) else {
+            return false;
+        };
+        let above_rgba: Option<Vec<u8>> = if above_items.is_empty() {
+            None
+        } else if snap.above_lz4.is_empty() {
+            return false;
+        } else {
+            let Some(px) = procraft_engine::applz4::decode(&snap.above_lz4, expected).filter(|v| v.len() == expected) else {
+                return false;
+            };
+            Some(px)
+        };
+        let paired = !self.low_memory();
+        let (width, height) = (self.width, self.height);
+        let below = CachePicture::new(gpu, "below", width, height, paired);
+        let above = CachePicture::new(gpu, "above", width, height, paired);
+        let full = self.full();
+        self.upload_now(gpu, &below.texture, full, &below_rgba, 0, width as usize * 4);
+        if let Some(ref above_px) = above_rgba {
+            self.upload_now(gpu, &above.texture, full, above_px, 0, width as usize * 4);
+        }
+        let live_vec = tops.get(live).unwrap_or_default().to_vec();
+        let live_layers = live_vec.iter().flat_map(|t| item_layers(doc, *t)).collect();
+        self.caches = Some(Caches {
+            live: live_vec,
+            live_layers,
+            below,
+            below_items,
+            below_key,
+            above,
+            above_items,
+            above_key,
+        });
+        self.remake = None;
+        self.dirty = full;
+        true
     }
 
     /// The composite's pixel at canvas pixel (`x`, `y`) as last rendered (premultiplied RGBA8);
@@ -19830,6 +20085,7 @@ pub struct RemakeStats {
 
 /// A layer's pixels made ready to park: compressed, with its small pictures. Made on any thread
 /// (the slow part of [`Canvas::park_pixels`]), then given to [`Canvas::park_ready`].
+#[derive(Clone)]
 pub struct ReadyToPark {
     parked: Parked,
     pictures: Pictures,
@@ -20045,6 +20301,7 @@ impl Parked {
 
 /// A parked layer's small pictures: the whole layer, and what is drawn on it (none if nothing);
 /// and where it is drawn (none if nowhere).
+#[derive(Clone)]
 struct Pictures {
     whole: Thumbnail,
     drawn: Option<Thumbnail>,
@@ -20392,7 +20649,13 @@ fn group_levels(doc: &Document) -> usize {
     if doc.animation.is_some() {
         return doc.max_depth();
     }
-    let alone = doc.layers().iter().filter(|l| l.kind == LayerKind::Group && !l.passes_through());
+    let alone = doc.layers().iter().filter(|l| {
+        l.kind == LayerKind::Group
+            && (!l.passes_through()
+                || l.clipped
+                || doc.mask_of(l.id).is_some()
+                || doc.layers().iter().any(|o| doc.clip_base(o.id) == Some(l.id)))
+    });
     alone.map(|l| doc.depth(l.id) + 1).max().unwrap_or(0)
 }
 
@@ -20405,7 +20668,7 @@ fn plain(doc: &Document, id: LayerId) -> bool {
         // a filter layer runs its filter over what is below it
         Some(l) if l.filter.is_some() => false,
         Some(l) if l.kind == LayerKind::Adjustment => false,
-        Some(l) if l.passes_through() => doc.members(Some(id)).iter().all(|m| plain(doc, *m)),
+        Some(l) if l.passes_through() => doc.mask_of(id).is_none() && doc.members(Some(id)).iter().all(|m| plain(doc, *m)),
         _ => true,
     }
 }
@@ -20435,7 +20698,10 @@ fn shown_item_layers(doc: &Document, item: LayerId) -> Vec<LayerId> {
 fn item_layers(doc: &Document, item: LayerId) -> Vec<LayerId> {
     let mut layers = vec![item];
     match doc.layer(item).map(|l| &l.kind) {
-        Some(&LayerKind::Group) => layers.extend(doc.contents(item)),
+        Some(&LayerKind::Group) => {
+            layers.extend(doc.contents(item));
+            layers.extend(doc.mask_of(item));
+        }
         Some(&LayerKind::Paint | &LayerKind::Adjustment | &LayerKind::Text(_)) => layers.extend(doc.mask_of(item)),
         _ => {}
     }
@@ -20575,8 +20841,10 @@ fn clip_base_and_mask(doc: &Document, first: LayerId) -> impl Iterator<Item = La
 /// The layers at the start of `rest` (items of a level, bottom up, from just above `base`)
 /// clipped to `base`: with it, a clipping group.
 fn clipped_run<'a>(doc: &Document, rest: &'a [LayerId], base: LayerId) -> &'a [LayerId] {
-    let clipped =
-        |id: LayerId| doc.layer(id).is_some_and(|l| l.kind == LayerKind::Paint) && doc.clip_base(id) == Some(base);
+    let clipped = |id: LayerId| {
+        doc.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Paint | LayerKind::Adjustment | LayerKind::Group))
+            && doc.clip_base(id) == Some(base)
+    };
     let n = rest.iter().take_while(|id| clipped(**id)).count();
     rest.get(..n).unwrap_or_default()
 }
@@ -24460,7 +24728,11 @@ impl Canvas {
         current: &mut usize,
     ) {
         use procraft_engine::document::LiveFilter;
-        let Some(live) = layer.live_adjustment() else { return };
+        let stack_data = layer.live_adjustment_stack();
+        let enabled: Vec<_> = stack_data.items.into_iter().filter(|it| it.enabled).collect();
+        if enabled.is_empty() {
+            return;
+        }
         let clip = doc.clip_base(layer.id).filter(|_| role == CLIP_NONE);
         let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
         let opacity = layer.opacity.clamp(0.0, 1.0) * look.opacity;
@@ -24469,12 +24741,14 @@ impl Canvas {
         }
         let device = &gpu.device;
         let below = if *current == 0 { stack.first.1 } else { stack.second().1 };
-        let (_, out) = self.filter_out.get(gpu);
+        let (_, out_tex) = self.filter_out.get(gpu);
+        let (_, keep_tex) = self.filter_keep.get(gpu);
         let (w, h) = (self.width as f32, self.height as f32);
         let full = [w, h, 0.0, 0.0];
         let values = |a: [f32; 4], b: [f32; 4]| FilterUniform { a, b, size: full, c: [0.0; 4] };
 
-        let (pass_name, uniform, blur_sigma): (&str, FilterUniform, Option<f32>) = match live.filter {
+        let filter_spec = |filter: &LiveFilter| -> (&str, FilterUniform, Option<f32>) {
+            match *filter {
             LiveFilter::Hsb { hue, saturation, brightness } => {
                 ("fs_hsb", values([hue, saturation, brightness, 0.0], [0.0; 4]), None)
             }
@@ -24598,35 +24872,48 @@ impl Canvas {
                 let burn = (falloff - 1.0).clamp(-0.3, 1.0);
                 ("fs_bloom", values([amount, threshold, soft_knee, burn], [sigma, 0.0, 0.0, 0.0]), Some(sigma))
             }
-        };
-
-        let Some(pipeline) = self.pipelines.filters.get(pass_name) else { return };
-        let lut_view = self.adj_tables.get(&layer.id).map_or(&self.table_view, |(_, _, v)| v);
-        let before_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("live adj before"),
-            layout: &self.pipelines.before_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(below) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lut_view) },
-            ],
-        });
-        let raw_source = self.adjustment_bind(device, below, false);
-        let blurred = blur_sigma.and_then(|sigma| {
-            self.blur_view_for_live(gpu, encoder, uniforms, &raw_source, &before_bind, sigma)
-        });
-        let source_bind = blurred.as_ref().map(|v| self.adjustment_bind(device, v, false));
-        let offset = uniforms.push(&uniform);
-        {
-            let mut pass = render_pass(encoder, "live adj pass", out, wgpu::LoadOp::Load);
-            scissor(&mut pass, rect);
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, source_bind.as_ref().unwrap_or(&raw_source), &[]);
-            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.set_bind_group(2, &before_bind, &[]);
-            pass.draw(0..3, 0..1);
         }
 
-        // Blend filtered result back onto stack with opacity, blend mode, clipping mask & layer mask
+        };
+
+        let lut_view = self.adj_tables.get(&layer.id).map_or(&self.table_view, |(_, _, v)| v);
+        let mut cur_src: &wgpu::TextureView = below;
+        let mut last_out: Option<&wgpu::TextureView> = None;
+        let mut next_is_out = true;
+        for item in &enabled {
+            let (pass_name, uniform, blur_sigma) = filter_spec(&item.adjustment.filter);
+            let Some(pipeline) = self.pipelines.filters.get(pass_name) else { continue };
+            let dst_view = if next_is_out { out_tex } else { keep_tex };
+            let before_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("live adj before"),
+                layout: &self.pipelines.before_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(cur_src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lut_view) },
+                ],
+            });
+            let raw_source = self.adjustment_bind(device, cur_src, false);
+            let blurred = blur_sigma.and_then(|sigma| {
+                self.blur_view_for_live(gpu, encoder, uniforms, &raw_source, &before_bind, sigma)
+            });
+            let source_bind = blurred.as_ref().map(|v| self.adjustment_bind(device, v, false));
+            let offset = uniforms.push(&uniform);
+            {
+                let mut pass = render_pass(encoder, "live adj pass", dst_view, wgpu::LoadOp::Load);
+                scissor(&mut pass, rect);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, source_bind.as_ref().unwrap_or(&raw_source), &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+                pass.set_bind_group(2, &before_bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            cur_src = dst_view;
+            last_out = Some(dst_view);
+            next_is_out = !next_is_out;
+        }
+        let Some(final_out) = last_out else { return };
+
+        // Blend filtered stack result back onto stack with opacity, blend mode, clipping mask & layer mask
         let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
         let clip_mask_view = clip
             .and_then(|b| doc.mask_of(b))
@@ -24649,7 +24936,7 @@ impl Canvas {
         let (backdrop, target) = if *current == 0 { (first, second) } else { (second, first) };
         let bind = self.quad_masked(
             gpu,
-            [out, &self.stroke_view, clip_view, backdrop],
+            [final_out, &self.stroke_view, clip_view, backdrop],
             mask_view.unwrap_or(&self.stroke_view),
             clip_mask_view.unwrap_or(&self.stroke_view),
         );
@@ -24798,4 +25085,18 @@ impl PendingGroupThumbnail {
 
         Ok(Thumbnail { width: tw, height: th, rgba: out })
     }
+}
+
+
+/// Compressed below/above composite cache snapshot for instant artwork reopen.
+#[derive(Clone)]
+pub struct CompositeSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub below_key: u64,
+    pub above_key: u64,
+    pub below_items: Vec<LayerId>,
+    pub above_items: Vec<LayerId>,
+    pub below_lz4: std::sync::Arc<[u8]>,
+    pub above_lz4: std::sync::Arc<[u8]>,
 }

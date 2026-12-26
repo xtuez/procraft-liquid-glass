@@ -642,6 +642,37 @@ fun Modifier.flyOut(to: androidx.compose.ui.geometry.Rect?, leaving: Boolean, sp
         }
 }
 
+/**
+ * Flies an exiting stack item straight back into [to] (window pixels), driven directly by
+ * AnimatedContent's own transition [progress] (0..1) so it starts on Frame 0 and never cuts early.
+ */
+fun Modifier.flyOutProgress(
+    to: androidx.compose.ui.geometry.Rect?,
+    canMeasure: Boolean,
+    progress: () -> Float,
+): Modifier = composed {
+    var from by remember { mutableStateOf<Offset?>(null) }
+    this
+        .onGloballyPositioned { coords ->
+            if (canMeasure || from == null) {
+                from = coords.positionInWindow()
+            }
+        }
+        .graphicsLayer {
+            val p = progress().coerceIn(0f, 1f)
+            if (p <= 0.001f) return@graphicsLayer
+            val f = from
+            if (to != null && f != null) {
+                translationX = (to.left - f.x) * p
+                translationY = (to.top - f.y) * p
+            }
+            val s = 1f - 0.14f * p
+            scaleX = s
+            scaleY = s
+            alpha = 1f - ((p - 0.68f) / 0.32f).coerceIn(0f, 1f)
+        }
+}
+
 /** Shrinks what it is on while it is pressed and springs it back when let go, as swatches do. */
 fun Modifier.pressScale(): Modifier = composed {
     val p = rememberPressScale(Motion.SWATCH_PRESSED, Motion.swatchPress(), Motion.swatchRelease())

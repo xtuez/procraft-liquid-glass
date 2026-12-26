@@ -111,7 +111,7 @@ private val Groups: List<Pair<String, List<Setting>>> get() = listOf(
     "" to listOf(
         Toggle(CanvasViewModel.NO_TIME_LAPSE, tr("Disable Time-lapse"), tr("New artworks don't record their time-lapse."), false),
         Toggle(CanvasViewModel.SIMPLIFIED_UNDOS, tr("Simplified Undos"), tr("Strokes made in an adjustment undo together once it is left."), true),
-        Toggle(CanvasViewModel.KEEP_OFF_CANVAS, tr("Keep Paint Moved Off Canvas"), tr("Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off."), false),
+        Toggle(CanvasViewModel.KEEP_OFF_CANVAS, tr("Keep Paint Moved Off Canvas"), tr("Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off."), true),
     ),
     tr("Maximum Speed Distance") to listOf(
         Amount(CanvasViewModel.SPEED_DISTANCE, tr("How far the pen moves before a brush's speed dynamics count it as fast."), 0.25f, 1f, 1f),

@@ -94,6 +94,7 @@ fn package() -> Vec<u8> {
         reference: None,
         reference_picture: None,
         turns: 0,
+        history_json: None,
     })
 }
 

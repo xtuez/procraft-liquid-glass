@@ -9,6 +9,270 @@ use crate::selection::Mask;
 /// How far past the threshold (as a colour distance, 0..1) the fill fades out.
 pub const FADE: f32 = 0.09;
 
+/// Sentinel `gap_px` value enabling Smart Gap Closing (endpoint-tangent bridging without wall dilation).
+pub const SMART_GAP: u32 = u32::MAX;
+
+/// Builds a smart barrier mask from raw obstacle pixels (`obs`):
+/// 1. Seals 1px diagonal staircase leaks and 1px pinholes without thickening walls.
+/// 2. Detects true stroke endpoints and bridges forward along each endpoint's tangent cone
+///    (up to 14 px) to other walls/endpoints, so intact narrow hair corridors stay open.
+fn build_smart_barrier(obs: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let n = w * h;
+    let mut barrier = obs.to_vec();
+    if w < 5 || h < 5 || obs.len() < n {
+        return barrier;
+    }
+
+    // Step 1: Seal 1px diagonal checkerboard leaks & 1px pinholes.
+    for y in 0..h - 1 {
+        let r0 = y * w;
+        let r1 = r0 + w;
+        for x in 0..w - 1 {
+            let a = obs[r0 + x];
+            let b = obs[r0 + x + 1];
+            let c = obs[r1 + x];
+            let d = obs[r1 + x + 1];
+            if a && d && !b && !c {
+                barrier[r0 + x + 1] = true;
+            } else if !a && !d && b && c {
+                barrier[r0 + x] = true;
+            }
+        }
+    }
+    for y in 1..h - 1 {
+        let row = y * w;
+        for x in 1..w - 1 {
+            let i = row + x;
+            if !obs[i] {
+                let cnt = u8::from(obs[i - 1])
+                    + u8::from(obs[i + 1])
+                    + u8::from(obs[i - w])
+                    + u8::from(obs[i + w]);
+                if cnt >= 3 {
+                    barrier[i] = true;
+                }
+            }
+        }
+    }
+
+    // Step 2: Detect true line endpoints (pixels whose local ink in a 7x7 window lies strictly behind).
+    let mut is_tip = vec![false; n];
+    let mut tip_dir = vec![(0.0f32, 0.0f32); n];
+    let mut tip_pixels: Vec<usize> = Vec::new();
+
+    for y in 3..h - 3 {
+        let row = y * w;
+        for x in 3..w - 3 {
+            let i = row + x;
+            if !obs[i] {
+                continue;
+            }
+            let h_both = obs[i - 1] && obs[i + 1];
+            let v_both = obs[i - w] && obs[i + w];
+            if h_both && v_both {
+                continue;
+            }
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            let mut cnt = 0usize;
+            for dy in -3isize..=3 {
+                let ny = (y as isize + dy) as usize;
+                let nrow = ny * w;
+                for dx in -3isize..=3 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x as isize + dx) as usize;
+                    if obs[nrow + nx] {
+                        sx += dx as f32;
+                        sy += dy as f32;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt < 3 || cnt > 22 {
+                continue;
+            }
+            let clen = sx.hypot(sy);
+            if clen < 1.2 {
+                continue;
+            }
+            let ox = -sx / clen;
+            let oy = -sy / clen;
+            // True endpoint check: in the outer ring (r^2 in 4..=10), ink MUST exist strictly
+            // behind the tip (dot <= -0.72 * r) and NEVER forward or sideways (rejects walls & 90-deg corners).
+            let mut bad_ink = false;
+            let mut back_ring = 0usize;
+            'fwd: for dy in -3isize..=3 {
+                let ny = (y as isize + dy) as usize;
+                let nrow = ny * w;
+                for dx in -3isize..=3 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let r2 = dx * dx + dy * dy;
+                    if r2 > 10 {
+                        continue;
+                    }
+                    if obs[nrow + (x as isize + dx) as usize] {
+                        let r = (r2 as f32).sqrt();
+                        let dot = dx as f32 * ox + dy as f32 * oy;
+                        if dot > 0.35 * r || (r2 >= 4 && dot > -0.72 * r) {
+                            bad_ink = true;
+                            break 'fwd;
+                        }
+                        if r2 >= 4 {
+                            back_ring += 1;
+                        }
+                    }
+                }
+            }
+            if !bad_ink && back_ring >= 1 {
+                is_tip[i] = true;
+                tip_dir[i] = (ox, oy);
+                tip_pixels.push(i);
+            }
+        }
+    }
+
+    if tip_pixels.is_empty() {
+        return barrier;
+    }
+
+    // Step 3: Cluster adjacent tip pixels into single representative endpoints.
+    let mut visited_tip = vec![false; n];
+    let mut endpoints: Vec<(f32, f32, f32, f32, usize)> = Vec::new();
+    let mut q = std::collections::VecDeque::new();
+    for &start in &tip_pixels {
+        if visited_tip[start] {
+            continue;
+        }
+        visited_tip[start] = true;
+        q.push_back(start);
+        let (mut cx, mut cy, mut dx, mut dy, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize);
+        while let Some(p) = q.pop_front() {
+            let px = p % w;
+            let py = p / w;
+            cx += px as f32;
+            cy += py as f32;
+            dx += tip_dir[p].0;
+            dy += tip_dir[p].1;
+            cnt += 1;
+            for ny in py.saturating_sub(1)..=(py + 1).min(h - 1) {
+                for nx in px.saturating_sub(1)..=(px + 1).min(w - 1) {
+                    let ni = ny * w + nx;
+                    if is_tip[ni] && !visited_tip[ni] {
+                        visited_tip[ni] = true;
+                        q.push_back(ni);
+                    }
+                }
+            }
+        }
+        let dl = dx.hypot(dy);
+        if dl > 0.25 {
+            endpoints.push((cx / cnt as f32, cy / cnt as f32, dx / dl, dy / dl, start));
+        }
+    }
+
+    // Step 4: For each endpoint, cast rays in a +-28 deg forward cone (up to 14 px)
+    // and bridge to the closest non-self obstacle pixel.
+    const ANGLES: [f32; 5] = [0.0, 0.24, -0.24, 0.48, -0.48];
+    const MAX_BRIDGE: f32 = 14.0;
+    let mut geo_mark = vec![0u32; n];
+    let mut geo_gen = 0u32;
+    let mut geo_q = std::collections::VecDeque::new();
+
+    for &(tx, ty, odx, ody, rep_idx) in &endpoints {
+        geo_gen = geo_gen.wrapping_add(1);
+        if geo_gen == 0 {
+            geo_mark.fill(0);
+            geo_gen = 1;
+        }
+        geo_q.clear();
+        geo_mark[rep_idx] = geo_gen;
+        geo_q.push_back((rep_idx, 0u8));
+        while let Some((p, d)) = geo_q.pop_front() {
+            if d >= 20 {
+                continue;
+            }
+            let px = p % w;
+            let py = p / w;
+            for ny in py.saturating_sub(1)..=(py + 1).min(h - 1) {
+                let nrow = ny * w;
+                for nx in px.saturating_sub(1)..=(px + 1).min(w - 1) {
+                    let ni = nrow + nx;
+                    if obs[ni] && geo_mark[ni] != geo_gen {
+                        geo_mark[ni] = geo_gen;
+                        geo_q.push_back((ni, d + 1));
+                    }
+                }
+            }
+        }
+
+        let base_ang = ody.atan2(odx);
+        let mut best: Option<(f32, isize, isize)> = None;
+        for &da in &ANGLES {
+            let ang = base_ang + da;
+            let (rx, ry) = (ang.cos(), ang.sin());
+            let mut left_ink = false;
+            let mut step = 1.0f32;
+            while step <= MAX_BRIDGE {
+                let qx = (tx + rx * step).round() as isize;
+                let qy = (ty + ry * step).round() as isize;
+                if qx < 0 || qy < 0 || qx >= w as isize || qy >= h as isize {
+                    break;
+                }
+                let qi = qy as usize * w + qx as usize;
+                if !obs[qi] {
+                    left_ink = true;
+                } else if left_ink {
+                    if geo_mark[qi] != geo_gen {
+                        let score = step * (1.0 + 0.18 * da.abs());
+                        if best.is_none_or(|b| score < b.0) {
+                            best = Some((score, qx, qy));
+                        }
+                    }
+                    break;
+                }
+                step += 0.75;
+            }
+        }
+
+        if let Some((_, hx, hy)) = best {
+            let (mut x0, mut y0) = (tx.round() as isize, ty.round() as isize);
+            let dx = (hx - x0).abs();
+            let sx = if x0 < hx { 1 } else { -1 };
+            let dy = -(hy - y0).abs();
+            let sy = if y0 < hy { 1 } else { -1 };
+            let mut err = dx + dy;
+            loop {
+                if x0 >= 0 && y0 >= 0 && x0 < w as isize && y0 < h as isize {
+                    barrier[y0 as usize * w + x0 as usize] = true;
+                }
+                if x0 == hx && y0 == hy {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy && e2 <= dx && y0 >= 0 && y0 < h as isize {
+                    let nx = (x0 + sx).clamp(0, w as isize - 1) as usize;
+                    barrier[y0 as usize * w + nx] = true;
+                }
+                if e2 >= dy {
+                    err += dy;
+                    x0 += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    y0 += sy;
+                }
+            }
+        }
+    }
+
+    barrier
+}
+
+
 /// A flood is first worked out on its own thread, quickest when it fills little; past this share
 /// of the picture (one in so many pixels) it is worked out again on every core, quicker then.
 pub(crate) const FLOOD_HERE_MOST: usize = 8;
@@ -156,6 +420,281 @@ impl Flood {
     }
 
     /// [`Flood::mask`] by each pixel's reach: one pass.
+    /// [`Flood::mask_bounded`] with Smart Gap Closing (endpoint-tangent bridging, zero wall dilation).
+    fn mask_bounded_smart(&self, threshold: f32) -> (Mask, Option<[u32; 4]>) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let n = w.saturating_mul(h);
+        let cut = farthest(threshold);
+        let seed_x = self.seed.0 as usize;
+        let seed_y = self.seed.1 as usize;
+        if w == 0 || h == 0 || seed_x >= w || seed_y >= h || self.distance.len() < n {
+            return (Mask::empty(self.width, self.height), Some([0, 0, 0, 0]));
+        }
+        if cut == 255 {
+            return self.mask_bounded(threshold);
+        }
+        let seed_idx = seed_y * w + seed_x;
+        if self.distance[seed_idx] > cut {
+            return (Mask::empty(self.width, self.height), Some([0, 0, 0, 0]));
+        }
+        let obs: Vec<bool> = self.distance[..n].iter().map(|&d| d > cut).collect();
+        let barrier = build_smart_barrier(&obs, w, h);
+        if barrier[seed_idx] {
+            return self.mask_bounded(threshold);
+        }
+        let weights = weights(threshold);
+        let mut m = Mask::empty(self.width, self.height);
+        let mut stack = vec![(seed_x, seed_y)];
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        let mut any = false;
+        while let Some((sx, sy)) = stack.pop() {
+            let row = sy * w;
+            if m.data[row + sx] != 0 || barrier[row + sx] {
+                continue;
+            }
+            let mut l = sx;
+            while l > 0 && m.data[row + l - 1] == 0 && !barrier[row + l - 1] {
+                l -= 1;
+            }
+            let mut rr = sx;
+            while rr + 1 < w && m.data[row + rr + 1] == 0 && !barrier[row + rr + 1] {
+                rr += 1;
+            }
+            for x in l..=rr {
+                let wt = weights.get(usize::from(self.distance[row + x])).copied().unwrap_or(0).max(1);
+                m.data[row + x] = wt;
+            }
+            x0 = x0.min(l);
+            x1 = x1.max(rr);
+            y0 = y0.min(sy);
+            y1 = y1.max(sy);
+            any = true;
+            for ny in [sy.wrapping_sub(1), sy + 1] {
+                if ny >= h {
+                    continue;
+                }
+                let nrow = ny * w;
+                let mut xi = l;
+                while xi <= rr {
+                    if m.data[nrow + xi] == 0 && !barrier[nrow + xi] {
+                        stack.push((xi, ny));
+                        while xi <= rr && m.data[nrow + xi] == 0 && !barrier[nrow + xi] {
+                            xi += 1;
+                        }
+                    } else {
+                        xi += 1;
+                    }
+                }
+            }
+        }
+        let u = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let bounds = if any { [u(x0), u(y0), u(x1 + 1 - x0), u(y1 + 1 - y0)] } else { [0, 0, 0, 0] };
+        (m, Some(bounds))
+    }
+
+    /// [`Flood::mask_bounded`] with morphological gap closing (or Smart Gap Closing when `gap_px == SMART_GAP`).
+    pub fn mask_bounded_gap(&self, threshold: f32, gap_px: u32) -> (Mask, Option<[u32; 4]>) {
+        if gap_px == SMART_GAP {
+            return self.mask_bounded_smart(threshold);
+        }
+        let gap_px = gap_px.min(20);
+        if gap_px == 0 {
+            return self.mask_bounded(threshold);
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let n = w.saturating_mul(h);
+        let cut = farthest(threshold);
+        let seed_x = self.seed.0 as usize;
+        let seed_y = self.seed.1 as usize;
+        if w == 0 || h == 0 || seed_x >= w || seed_y >= h || self.distance.len() < n {
+            return (Mask::empty(self.width, self.height), Some([0, 0, 0, 0]));
+        }
+        if cut == 255 {
+            return self.mask_bounded(threshold);
+        }
+        let seed_idx = seed_y * w + seed_x;
+        if self.distance[seed_idx] > cut {
+            return (Mask::empty(self.width, self.height), Some([0, 0, 0, 0]));
+        }
+
+        let r = gap_px.div_ceil(2) as usize;
+        const OBS: u8 = 1;
+        const THICK: u8 = 2;
+        const IN: u8 = 4;
+        const OUT: u8 = 8;
+
+        let mut state = vec![0u8; n];
+        let slots = 2 * r + 1;
+        let mut h_buf = vec![0u8; slots * w];
+        let mut col_cnt = vec![0u32; w];
+        let fill_h = |ry: usize, dst: &mut [u8]| {
+            let row_start = ry * w;
+            let mut cnt = 0usize;
+            for x0 in 0..=r.min(w - 1) {
+                if self.distance[row_start + x0] > cut {
+                    cnt += 1;
+                }
+            }
+            for x in 0..w {
+                dst[x] = u8::from(cnt > 0);
+                if x + r + 1 < w && self.distance[row_start + x + r + 1] > cut {
+                    cnt += 1;
+                }
+                if x >= r && self.distance[row_start + x - r] > cut {
+                    cnt -= 1;
+                }
+            }
+        };
+        for ry in 0..=r.min(h - 1) {
+            let slot = ry % slots;
+            let dst = &mut h_buf[slot * w..(slot + 1) * w];
+            fill_h(ry, dst);
+            for (c, &v) in col_cnt.iter_mut().zip(dst.iter()) {
+                *c += u32::from(v);
+            }
+        }
+        for ry in 0..h {
+            let row_start = ry * w;
+            for rx in 0..w {
+                let i = row_start + rx;
+                state[i] = u8::from(self.distance[i] > cut) | if col_cnt[rx] > 0 { THICK } else { 0 };
+            }
+            if ry >= r {
+                let old_slot = (ry - r) % slots;
+                let old = &h_buf[old_slot * w..(old_slot + 1) * w];
+                for (c, &v) in col_cnt.iter_mut().zip(old.iter()) {
+                    *c -= u32::from(v);
+                }
+            }
+            let add_y = ry + r + 1;
+            if add_y < h {
+                let new_slot = add_y % slots;
+                let dst = &mut h_buf[new_slot * w..(new_slot + 1) * w];
+                fill_h(add_y, dst);
+                for (c, &v) in col_cnt.iter_mut().zip(dst.iter()) {
+                    *c += u32::from(v);
+                }
+            }
+        }
+
+        if state[seed_idx] & THICK != 0 {
+            return self.mask_bounded(threshold);
+        }
+
+        // Phase 1: Scanline flood IN from seed over open (!OBS && !THICK) pixels.
+        let mut stack = vec![(seed_x, seed_y)];
+        while let Some((sx, sy)) = stack.pop() {
+            let row = sy * w;
+            if state[row + sx] & (OBS | THICK | IN) != 0 {
+                continue;
+            }
+            let mut l = sx;
+            while l > 0 && state[row + l - 1] & (OBS | THICK | IN) == 0 {
+                l -= 1;
+            }
+            let mut rr = sx;
+            while rr + 1 < w && state[row + rr + 1] & (OBS | THICK | IN) == 0 {
+                rr += 1;
+            }
+            for x in l..=rr {
+                state[row + x] |= IN;
+            }
+            for ny in [sy.wrapping_sub(1), sy + 1] {
+                if ny >= h {
+                    continue;
+                }
+                let nrow = ny * w;
+                let mut xi = l;
+                while xi <= rr {
+                    if state[nrow + xi] & (OBS | THICK | IN) == 0 {
+                        stack.push((xi, ny));
+                        while xi <= rr && state[nrow + xi] & (OBS | THICK | IN) == 0 {
+                            xi += 1;
+                        }
+                    } else {
+                        xi += 1;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Simultaneous multi-source BFS back into THICK && !OBS band (OUT before IN).
+        let mut cur_out: Vec<usize> = Vec::new();
+        let mut cur_in: Vec<usize> = Vec::new();
+        for s in &mut state {
+            if *s & (OBS | THICK | IN) == 0 {
+                *s |= OUT;
+            }
+        }
+        for ry in 0..h {
+            let row = ry * w;
+            for rx in 0..w {
+                let i = row + rx;
+                let s = state[i];
+                if s & (OUT | IN) == 0 {
+                    continue;
+                }
+                let touches = (rx > 0 && state[i - 1] == THICK)
+                    || (rx + 1 < w && state[i + 1] == THICK)
+                    || (ry > 0 && state[i - w] == THICK)
+                    || (ry + 1 < h && state[i + w] == THICK);
+                if touches {
+                    if s & OUT != 0 {
+                        cur_out.push(i);
+                    } else {
+                        cur_in.push(i);
+                    }
+                }
+            }
+        }
+        let mut next_out: Vec<usize> = Vec::new();
+        let mut next_in: Vec<usize> = Vec::new();
+        while !cur_out.is_empty() || !cur_in.is_empty() {
+            for &p in &cur_out {
+                let x = p % w;
+                let y = p / w;
+                if x > 0 && state[p - 1] == THICK { state[p - 1] |= OUT; next_out.push(p - 1); }
+                if x + 1 < w && state[p + 1] == THICK { state[p + 1] |= OUT; next_out.push(p + 1); }
+                if y > 0 && state[p - w] == THICK { state[p - w] |= OUT; next_out.push(p - w); }
+                if y + 1 < h && state[p + w] == THICK { state[p + w] |= OUT; next_out.push(p + w); }
+            }
+            for &p in &cur_in {
+                let x = p % w;
+                let y = p / w;
+                if x > 0 && state[p - 1] == THICK { state[p - 1] |= IN; next_in.push(p - 1); }
+                if x + 1 < w && state[p + 1] == THICK { state[p + 1] |= IN; next_in.push(p + 1); }
+                if y > 0 && state[p - w] == THICK { state[p - w] |= IN; next_in.push(p - w); }
+                if y + 1 < h && state[p + w] == THICK { state[p + w] |= IN; next_in.push(p + w); }
+            }
+            cur_out.clear();
+            cur_in.clear();
+            std::mem::swap(&mut cur_out, &mut next_out);
+            std::mem::swap(&mut cur_in, &mut next_in);
+        }
+
+        let weights = weights(threshold);
+        let mut m = Mask::empty(self.width, self.height);
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        let mut any = false;
+        for ry in 0..h {
+            let row = ry * w;
+            for rx in 0..w {
+                let i = row + rx;
+                if state[i] & IN != 0 {
+                    m.data[i] = weights.get(usize::from(self.distance[i])).copied().unwrap_or(0).max(1);
+                    x0 = x0.min(rx);
+                    x1 = x1.max(rx);
+                    y0 = y0.min(ry);
+                    y1 = y1.max(ry);
+                    any = true;
+                }
+            }
+        }
+        let u = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let bounds = if any { [u(x0), u(y0), u(x1 + 1 - x0), u(y1 + 1 - y0)] } else { [0, 0, 0, 0] };
+        (m, Some(bounds))
+    }
+
     fn by_reach(&self, reach: &[u8], threshold: f32) -> Mask {
         let weights = weights(threshold);
         let cut = farthest(threshold);
@@ -777,106 +1316,406 @@ pub fn erase(pixels: &mut [u8], mask: &Mask, alpha_lock: bool) {
     }
 }
 
-pub fn lasso_bucket_mask(lasso: &Mask, source_rgba: &[u8], width: u32, height: u32, threshold: f32) -> Mask {
+/// Close-and-Fill (Lasso Bucket) with morphological gap closing and concave/hole exterior seeding.
+/// Seeds exterior flood from ALL open pixels outside the lasso (`lasso < 128`) so excluded bays
+/// (like a face cutout) always stop cleanly at line-art outlines rather than at the lasso boundary.
+/// Returns `(mask, bg_color)`.
+pub fn lasso_bucket_mask_gap(
+    lasso: &Mask,
+    source_rgba: &[u8],
+    width: u32,
+    height: u32,
+    threshold: f32,
+    gap_px: u32,
+) -> (Mask, [u8; 4]) {
     let mut out = Mask::empty(width, height);
-    let Some([x, y, bw, bh]) = lasso.bounds() else { return out };
+    let Some([bx, by, bw, bh]) = lasso.bounds() else { return (out, [0, 0, 0, 0]) };
     let (w, h) = (width as usize, height as usize);
-    let px0 = (x as usize).saturating_sub(1);
-    let py0 = (y as usize).saturating_sub(1);
-    let px1 = (x as usize + bw as usize + 1).min(w);
-    let py1 = (y as usize + bh as usize + 1).min(h);
-
-    let threshold_byte = (threshold.clamp(0.0, 1.0) * 255.0).round() as u8;
-
-    let mut counts = std::collections::HashMap::new();
-    let mut add_color = |x: usize, y: usize| {
-        let i = y * w + x;
-        if let Some(chunk) = source_rgba.get(i * 4..i * 4 + 4) {
-            let color = [chunk[0], chunk[1], chunk[2], chunk[3]];
-            *counts.entry(color).or_insert(0) += 1;
-        }
-    };
-    for x in px0..px1 {
-        add_color(x, py0);
-        add_color(x, py1 - 1);
-    }
-    for y in py0..py1 {
-        add_color(px0, y);
-        add_color(px1 - 1, y);
-    }
-    let mut bg_color = [0, 0, 0, 0];
-    let mut max_c = 0;
-    for (color, count) in counts {
-        if count > max_c {
-            max_c = count;
-            bg_color = color;
-        }
+    if w == 0 || h == 0 || source_rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (out, [0, 0, 0, 0]);
     }
 
-    let is_open = |px: &[u8]| -> bool { distance(px.try_into().unwrap(), &bg_color) <= threshold_byte };
+    let smart = gap_px == SMART_GAP;
+    let r = if smart { 0 } else { gap_px.min(20).div_ceil(2) as usize };
+    let pad = if smart { 6 } else { (r + 2).max(2) };
+    let px0 = (bx as usize).saturating_sub(pad);
+    let py0 = (by as usize).saturating_sub(pad);
+    let px1 = (bx as usize + bw as usize + pad).min(w);
+    let py1 = (by as usize + bh as usize + pad).min(h);
+    let rw = px1.saturating_sub(px0);
+    let rh = py1.saturating_sub(py0);
+    if rw == 0 || rh == 0 {
+        return (out, [0, 0, 0, 0]);
+    }
 
-    let mut visited = vec![false; (px1 - px0) * (py1 - py0)];
-    let v_idx = |x: usize, y: usize| (y - py0) * (px1 - px0) + (x - px0);
-    let mut stack = Vec::new();
-
-    let mut try_push = |x: usize, y: usize| {
+    // Detect background color from exterior pixels along the ROI perimeter (fallback to all perimeter).
+    let mut ext_counts = std::collections::HashMap::<[u8; 4], usize>::new();
+    let mut all_counts = std::collections::HashMap::<[u8; 4], usize>::new();
+    let mut sample_border = |x: usize, y: usize| {
         let idx = y * w + x;
-        if lasso.data.get(idx).copied().unwrap_or(0) < 128 {
-            if let Some(chunk) = source_rgba.get(idx * 4..idx * 4 + 4) {
-                if is_open(chunk) {
-                    let vi = v_idx(x, y);
-                    if !visited[vi] {
-                        visited[vi] = true;
-                        stack.push((x, y));
-                    }
-                }
+        if let Some(chunk) = source_rgba.get(idx * 4..idx * 4 + 4) {
+            let color = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            *all_counts.entry(color).or_insert(0) += 1;
+            if lasso.data.get(idx).copied().unwrap_or(0) < 128 {
+                *ext_counts.entry(color).or_insert(0) += 1;
             }
         }
     };
-
     for x in px0..px1 {
-        try_push(x, py0);
-        try_push(x, py1 - 1);
+        sample_border(x, py0);
+        sample_border(x, py1 - 1);
     }
     for y in py0..py1 {
-        try_push(px0, y);
-        try_push(px1 - 1, y);
+        sample_border(px0, y);
+        sample_border(px1 - 1, y);
+    }
+    let chosen_counts = if !ext_counts.is_empty() { ext_counts } else { all_counts };
+    let bg_color = chosen_counts
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .map_or([0, 0, 0, 0], |(c, _)| c);
+
+    // Map threshold gently so thin anti-aliased 1px hair strokes stay solid barriers even when
+    // ColorDrop's shared threshold is left at 0.5..0.85.
+    let open_cut = (threshold.clamp(0.0, 1.0) * 96.0).round().clamp(12.0, 96.0) as u8;
+
+    let rn = rw * rh;
+    let mut dist_bg = vec![0u8; rn];
+    let mut in_lasso = vec![false; rn];
+    for ry in 0..rh {
+        let gy = py0 + ry;
+        let row_r = ry * rw;
+        let row_g = gy * w + px0;
+        for rx in 0..rw {
+            let gidx = row_g + rx;
+            let px: [u8; 4] = source_rgba[gidx * 4..gidx * 4 + 4].try_into().unwrap();
+            dist_bg[row_r + rx] = distance(&px, &bg_color);
+            in_lasso[row_r + rx] = lasso.data[gidx] >= 128;
+        }
     }
 
-    while let Some((cx, cy)) = stack.pop() {
-        for (dx, dy) in [(!0, 0), (1, 0), (0, !0), (0, 1)] {
-            let nx = cx.wrapping_add(dx);
-            let ny = cy.wrapping_add(dy);
-            if nx >= px0 && nx < px1 && ny >= py0 && ny < py1 {
-                let vi = v_idx(nx, ny);
-                if !visited[vi] {
-                    let idx = ny * w + nx;
-                    if let Some(chunk) = source_rgba.get(idx * 4..idx * 4 + 4) {
-                        if is_open(chunk) {
-                            visited[vi] = true;
-                            stack.push((nx, ny));
+    const OBS: u8 = 1;
+    const THICK: u8 = 2;
+    const IN: u8 = 4;
+    const OUT: u8 = 8;
+
+    let mut state = vec![0u8; rn];
+    if smart {
+        let obs: Vec<bool> = dist_bg.iter().map(|&d| d > open_cut).collect();
+        let barrier = build_smart_barrier(&obs, rw, rh);
+        for i in 0..rn {
+            if barrier[i] {
+                state[i] = OBS;
+            }
+        }
+    } else if r == 0 {
+        for i in 0..rn {
+            if dist_bg[i] > open_cut {
+                state[i] = OBS;
+            }
+        }
+    } else {
+        // O(rn) separable sliding-window dilation of barrier pixels (same technique as mask_bounded_gap).
+        let slots = 2 * r + 1;
+        let mut h_buf = vec![0u8; slots * rw];
+        let mut col_cnt = vec![0u32; rw];
+        let fill_h = |ry: usize, dst: &mut [u8]| {
+            let row_start = ry * rw;
+            let mut cnt = 0usize;
+            for x0 in 0..=r.min(rw - 1) {
+                if dist_bg[row_start + x0] > open_cut {
+                    cnt += 1;
+                }
+            }
+            for x in 0..rw {
+                dst[x] = u8::from(cnt > 0);
+                if x + r + 1 < rw && dist_bg[row_start + x + r + 1] > open_cut {
+                    cnt += 1;
+                }
+                if x >= r && dist_bg[row_start + x - r] > open_cut {
+                    cnt -= 1;
+                }
+            }
+        };
+        for ry in 0..=r.min(rh - 1) {
+            let slot = ry % slots;
+            let dst = &mut h_buf[slot * rw..(slot + 1) * rw];
+            fill_h(ry, dst);
+            for (c, &v) in col_cnt.iter_mut().zip(dst.iter()) {
+                *c += u32::from(v);
+            }
+        }
+        for ry in 0..rh {
+            let row_start = ry * rw;
+            for rx in 0..rw {
+                let i = row_start + rx;
+                state[i] = u8::from(dist_bg[i] > open_cut) | if col_cnt[rx] > 0 { THICK } else { 0 };
+            }
+            if ry >= r {
+                let old_slot = (ry - r) % slots;
+                let old = &h_buf[old_slot * rw..(old_slot + 1) * rw];
+                for (c, &v) in col_cnt.iter_mut().zip(old.iter()) {
+                    *c -= u32::from(v);
+                }
+            }
+            let add_y = ry + r + 1;
+            if add_y < rh {
+                let new_slot = add_y % slots;
+                let dst = &mut h_buf[new_slot * rw..(new_slot + 1) * rw];
+                fill_h(add_y, dst);
+                for (c, &v) in col_cnt.iter_mut().zip(dst.iter()) {
+                    *c += u32::from(v);
+                }
+            }
+        }
+    }
+
+    // Phase 1: Scanline flood OUT over open (!THICK && !OBS) space seeded from ALL exterior pixels
+    // (`!in_lasso`), including concave bays and self-intersecting cutouts like an excluded face.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for ry in 0..rh {
+        let row = ry * rw;
+        let mut rx = 0;
+        while rx < rw {
+            if !in_lasso[row + rx] && state[row + rx] & (OBS | THICK | OUT) == 0 {
+                stack.push((rx, ry));
+                while let Some((sx, sy)) = stack.pop() {
+                    let srow = sy * rw;
+                    if state[srow + sx] & (OBS | THICK | OUT) != 0 {
+                        continue;
+                    }
+                    let mut l = sx;
+                    while l > 0 && state[srow + l - 1] & (OBS | THICK | OUT) == 0 {
+                        l -= 1;
+                    }
+                    let mut rr = sx;
+                    while rr + 1 < rw && state[srow + rr + 1] & (OBS | THICK | OUT) == 0 {
+                        rr += 1;
+                    }
+                    for x in l..=rr {
+                        state[srow + x] |= OUT;
+                    }
+                    for ny in [sy.wrapping_sub(1), sy + 1] {
+                        if ny >= rh {
+                            continue;
+                        }
+                        let nrow = ny * rw;
+                        let mut xi = l;
+                        while xi <= rr {
+                            if state[nrow + xi] & (OBS | THICK | OUT) == 0 {
+                                stack.push((xi, ny));
+                                while xi <= rr && state[nrow + xi] & (OBS | THICK | OUT) == 0 {
+                                    xi += 1;
+                                }
+                            } else {
+                                xi += 1;
+                            }
                         }
                     }
                 }
             }
+            rx += 1;
         }
     }
 
-    for y in py0..py1 {
-        for x in px0..px1 {
-            let idx = y * w + x;
-            if lasso.data.get(idx).copied().unwrap_or(0) >= 128 {
-                if !visited[v_idx(x, y)] {
-                    if let Some(m) = out.data.get_mut(idx) {
-                        *m = 255;
+    // Phase 2: Simultaneous multi-source BFS back into dilated non-barrier band (THICK && !OBS).
+    // Exterior (OUT) expands before interior (IN) so tiny gaps seal cleanly right down the middle.
+    if r > 0 {
+        let mut cur_out: Vec<usize> = Vec::new();
+        let mut cur_in: Vec<usize> = Vec::new();
+        for i in 0..rn {
+            let s = state[i];
+            if s & OBS != 0 {
+                continue;
+            }
+            if s & THICK == 0 && s & OUT == 0 {
+                state[i] = s | IN;
+            } else if s & THICK != 0 && !in_lasso[i] && s & OUT == 0 {
+                // Exterior pixels sitting inside the dilated band also seed OUT directly.
+                state[i] = s | OUT;
+            }
+        }
+        for ry in 0..rh {
+            let row = ry * rw;
+            for rx in 0..rw {
+                let i = row + rx;
+                let s = state[i];
+                if s & (OUT | IN) == 0 {
+                    continue;
+                }
+                let touches = (rx > 0 && state[i - 1] == THICK)
+                    || (rx + 1 < rw && state[i + 1] == THICK)
+                    || (ry > 0 && state[i - rw] == THICK)
+                    || (ry + 1 < rh && state[i + rw] == THICK);
+                if touches {
+                    if s & OUT != 0 {
+                        cur_out.push(i);
+                    } else {
+                        cur_in.push(i);
                     }
                 }
             }
         }
+        let mut next_out: Vec<usize> = Vec::new();
+        let mut next_in: Vec<usize> = Vec::new();
+        while !cur_out.is_empty() || !cur_in.is_empty() {
+            for &p in &cur_out {
+                let x = p % rw;
+                let y = p / rw;
+                if x > 0 && state[p - 1] == THICK { state[p - 1] |= OUT; next_out.push(p - 1); }
+                if x + 1 < rw && state[p + 1] == THICK { state[p + 1] |= OUT; next_out.push(p + 1); }
+                if y > 0 && state[p - rw] == THICK { state[p - rw] |= OUT; next_out.push(p - rw); }
+                if y + 1 < rh && state[p + rw] == THICK { state[p + rw] |= OUT; next_out.push(p + rw); }
+            }
+            for &p in &cur_in {
+                let x = p % rw;
+                let y = p / rw;
+                if x > 0 && state[p - 1] == THICK { state[p - 1] |= IN; next_in.push(p - 1); }
+                if x + 1 < rw && state[p + 1] == THICK { state[p + 1] |= IN; next_in.push(p + 1); }
+                if y > 0 && state[p - rw] == THICK { state[p - rw] |= IN; next_in.push(p - rw); }
+                if y + 1 < rh && state[p + rw] == THICK { state[p + rw] |= IN; next_in.push(p + rw); }
+            }
+            cur_out.clear();
+            cur_in.clear();
+            std::mem::swap(&mut cur_out, &mut next_out);
+            std::mem::swap(&mut cur_in, &mut next_in);
+        }
     }
 
-    under_edges(&mut out, source_rgba);
-    out
+    // Phase 3: Fill every enclosed non-barrier pixel inside the lasso (!OBS && !OUT).
+    // Sealed narrow pockets (narrower than 2*r) stay !OUT and fill cleanly too.
+    let mut filled = vec![0u8; rn];
+    for i in 0..rn {
+        if in_lasso[i] && state[i] & (OBS | OUT) == 0 {
+            filled[i] = 255;
+        }
+    }
+
+    // Phase 4: Uphill edge-hug into adjacent outline pixels (works on BOTH transparent lineart
+    // and opaque white composites, stops cleanly at the outline's core without leaving halos
+    // or painting stray whiskers outside the filled silhouette).
+    let mut frontier: Vec<usize> = Vec::new();
+    for ry in 0..rh {
+        let row = ry * rw;
+        for rx in 0..rw {
+            let i = row + rx;
+            if filled[i] != 0 {
+                let touches_obs = (rx > 0 && filled[i - 1] == 0 && state[i - 1] & OBS != 0)
+                    || (rx + 1 < rw && filled[i + 1] == 0 && state[i + 1] & OBS != 0)
+                    || (ry > 0 && filled[i - rw] == 0 && state[i - rw] & OBS != 0)
+                    || (ry + 1 < rh && filled[i + rw] == 0 && state[i + rw] & OBS != 0);
+                if touches_obs {
+                    frontier.push(i);
+                }
+            }
+        }
+    }
+    let mut next_frontier: Vec<usize> = Vec::new();
+    for _pass in 0..3 {
+        if frontier.is_empty() {
+            break;
+        }
+        for &p in &frontier {
+            let x = p % rw;
+            let y = p / rw;
+            let base_d = dist_bg[p];
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(rh - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(rw - 1);
+            for ny in y0..=y1 {
+                let nrow = ny * rw;
+                for nx in x0..=x1 {
+                    let ni = nrow + nx;
+                    if filled[ni] == 0 && state[ni] & OBS != 0 && dist_bg[ni] > base_d {
+                        filled[ni] = 255;
+                        next_frontier.push(ni);
+                    }
+                }
+            }
+        }
+        frontier.clear();
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+
+    for ry in 0..rh {
+        let grow = (py0 + ry) * w + px0;
+        let rrow = ry * rw;
+        out.data[grow..grow + rw].copy_from_slice(&filled[rrow..rrow + rw]);
+    }
+    (out, bg_color)
+}
+
+pub fn lasso_bucket_mask(lasso: &Mask, source_rgba: &[u8], width: u32, height: u32, threshold: f32) -> Mask {
+    lasso_bucket_mask_gap(lasso, source_rgba, width, height, threshold, 2).0
+}
+
+/// Extends `mask` uphill along colour/alpha distance from `seed` (up to 3 passes) so
+/// anti-aliased outlines on both transparent and opaque layers stay halo-free.
+pub fn under_contrast_edges_within(mask: &mut Mask, pixels: &[u8], seed: [u8; 4], bounds: [u32; 4]) {
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    let [bx, by, bw, bh] = bounds;
+    let n = w.saturating_mul(h);
+    if w == 0 || h == 0 || bw == 0 || bh == 0 || mask.data.len() < n || pixels.len() < n.saturating_mul(4) {
+        return;
+    }
+    let x0 = (bx as usize).min(w);
+    let y0 = (by as usize).min(h);
+    let x1 = (bx as usize).saturating_add(bw as usize).min(w);
+    let y1 = (by as usize).saturating_add(bh as usize).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let dist_at = |idx: usize| -> u8 {
+        let o = idx * 4;
+        let px = [pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]];
+        distance(&px, &seed)
+    };
+    let mut frontier: Vec<usize> = Vec::new();
+    for y in y0..y1 {
+        let row = y * w;
+        for x in x0..x1 {
+            let i = row + x;
+            if mask.data[i] == 0 {
+                continue;
+            }
+            let touches = (x > 0 && mask.data[i - 1] == 0)
+                || (x + 1 < w && mask.data[i + 1] == 0)
+                || (y > 0 && mask.data[i - w] == 0)
+                || (y + 1 < h && mask.data[i + w] == 0);
+            if touches {
+                frontier.push(i);
+            }
+        }
+    }
+    let mut next_frontier: Vec<usize> = Vec::new();
+    for _pass in 0..3 {
+        if frontier.is_empty() {
+            break;
+        }
+        for &p in &frontier {
+            let x = p % w;
+            let y = p / w;
+            let base_d = dist_at(p);
+            let fill_val = if mask.data[p] >= 128 { 255 } else { mask.data[p] };
+            let ny0 = y.saturating_sub(1);
+            let ny1 = (y + 1).min(h - 1);
+            let nx0 = x.saturating_sub(1);
+            let nx1 = (x + 1).min(w - 1);
+            for ny in ny0..=ny1 {
+                let nrow = ny * w;
+                for nx in nx0..=nx1 {
+                    let ni = nrow + nx;
+                    if mask.data[ni] == 0 && dist_at(ni) > base_d {
+                        mask.data[ni] = fill_val;
+                        next_frontier.push(ni);
+                    }
+                }
+            }
+        }
+        frontier.clear();
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
 }
 
 #[cfg(test)]

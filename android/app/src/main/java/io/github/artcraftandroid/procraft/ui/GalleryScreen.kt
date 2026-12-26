@@ -81,6 +81,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -157,7 +158,7 @@ private val NewCanvasWidth = 347.dp
 fun GalleryScreen(vm: CanvasViewModel) {
     var newCanvas by remember { mutableStateOf(false) }
     // where each stack's cell is (window pixels), for its artworks to fly out of as it opens
-    val stackCellAt = remember { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
+    val stackCellAt = vm.stackCellAt
     var renaming by remember { mutableStateOf<Artwork?>(null) }
     // a stack renamed as an artwork is: its name tapped
     var renamingStack by remember { mutableStateOf<io.github.artcraftandroid.procraft.gallery.Stack?>(null) }
@@ -205,7 +206,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     val tagStore = remember(context) { GalleryTagStore(context) }
-    BackHandler(enabled = createTagOpen || stackTreeOpen || batchTagOpen || moveMenuOpen || sortOpen || sidebarSection != GallerySection.OnDevice || searchQuery.isNotEmpty()) {
+    BackHandler(enabled = vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY && (createTagOpen || stackTreeOpen || batchTagOpen || moveMenuOpen || sortOpen || sidebarSection != GallerySection.OnDevice || searchQuery.isNotEmpty())) {
         when {
             createTagOpen -> createTagOpen = false
             stackTreeOpen -> stackTreeOpen = false
@@ -236,12 +237,12 @@ fun GalleryScreen(vm: CanvasViewModel) {
     val photo = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let(vm::newFromPicture)
     }
-    if (vm.openStack != null && !selecting) BackHandler { vm.popStack() }
+    if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY && vm.openStack != null && !selecting) BackHandler { vm.popStack() }
     // the band kept clear of the status bar and camera in the gallery's own colour
-    ClearBandShows(Pc.GalleryBackground)
+    if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY) ClearBandShows(Pc.GalleryBackground)
     ProvideHoldDragMenu {
     ProvideLiquidMorphHost {
-    BoxWithConstraints(Modifier.fillMaxSize().background(Pc.GalleryBackground)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(Pc.GalleryBackground).onGloballyPositioned { GalleryCoordSpace.rootRef = java.lang.ref.WeakReference(it) }) {
         val fullWidth = maxWidth
         val fullHeight = maxHeight
         val isTabletLayout = fullWidth >= 680.dp
@@ -293,17 +294,13 @@ fun GalleryScreen(vm: CanvasViewModel) {
         PreviewCache.configure(vm.diskCacheDir, vm.diskCacheEnabled)
         LaunchedEffect(vm.artworks, vm.galleryVersion, vm.diskCacheEnabled) {
             if (!vm.diskCacheEnabled) return@LaunchedEffect
-            kotlinx.coroutines.delay(900)
+            kotlinx.coroutines.delay(400)
             val list = vm.artworks.take(8)
             for (art in list) {
                 if (vm.opening || vm.session != null) break
                 if (art.width > 0 && art.height > 0 && maxOf(art.width, art.height) <= 512) continue
-                val hasFresh = withContext(Dispatchers.IO) { PreviewCache.hasFreshDisk(art.dir) }
-                if (!hasFresh) {
-                    withContext(Dispatchers.IO) {
-                        if (!vm.opening && vm.session == null) PreviewCache.warmDir(art.dir, 2048)
-                    }
-                    kotlinx.coroutines.delay(150)
+                withContext(Dispatchers.IO) {
+                    if (!vm.opening && vm.session == null) PreviewCache.readDisk(art)
                 }
             }
         }
@@ -357,6 +354,10 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val scrollTick: () -> Int = {
             val g = activeGrid
             (g.firstVisibleItemIndex * 100_000) + g.firstVisibleItemScrollOffset + (vm.galleryVersion * 7)
+        }
+        val snapUiKey = "$sidebarSection|$sortMode|$searchQuery|${vm.openStack?.dir?.path}|${vm.galleryVersion}|$tagVer|${sidebarOpen && isTabletLayout}"
+        androidx.compose.runtime.SideEffect {
+            if (vm.gallerySnapUiKey != snapUiKey) vm.gallerySnapUiKey = snapUiKey
         }
         Box(
             Modifier.fillMaxSize()
@@ -451,9 +452,12 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 label = "stack",
             ) { (stack, _, entries) ->
                 // where the stack's cell was, for its artworks to fly out of (and back into)
-                val stackFrom = remember(stack) { stack?.let { stackCellAt[it.dir.name] } }
-                var allowFlyIn by remember(stack) { mutableStateOf(stackFrom != null) }
-                LaunchedEffect(stack) {
+                val stackKey = stack?.dir?.path
+                val stackFrom = remember(stackKey) {
+                    stack?.let { stackCellAt[it.dir.path] ?: stackCellAt[it.dir.name] }
+                }
+                var allowFlyIn by remember(stackKey) { mutableStateOf(stackFrom != null) }
+                LaunchedEffect(stackKey) {
                     if (stackFrom != null) {
                         androidx.compose.runtime.withFrameNanos { }
                         androidx.compose.runtime.withFrameNanos { }
@@ -461,6 +465,20 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 }
                 val leaving = transition.targetState == androidx.compose.animation.EnterExitState.PostExit
+                val leaveProgress by transition.animateFloat(
+                    transitionSpec = { Motion.stackPop() },
+                    label = "stackLeave",
+                ) { state -> if (state == androidx.compose.animation.EnterExitState.PostExit) 1f else 0f }
+                val flyOutTarget = stackFrom ?: stack?.let { stackCellAt[it.dir.path] ?: stackCellAt[it.dir.name] }
+                val canMeasureCells = !leaving &&
+                    transition.currentState == transition.targetState &&
+                    vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY &&
+                    !vm.hasGalleryFlights &&
+                    vm.zoomBgProgress < 0.005f
+                val canMeasureLayout = !leaving &&
+                    transition.currentState == transition.targetState &&
+                    vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY &&
+                    stack?.dir == vm.openStack?.dir
                 if (entries.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         val emptyText = when {
@@ -477,7 +495,10 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     // aren't clipped by a grid of one short row
                     val grid = if (stack == null) vm.galleryGrid else androidx.compose.foundation.lazy.grid.rememberLazyGridState()
                     androidx.compose.runtime.SideEffect {
-                        if (stack?.dir == vm.openStack?.dir) activeGrid = grid
+                        if (stack?.dir == vm.openStack?.dir) {
+                            activeGrid = grid
+                            vm.activeGalleryGrid = grid
+                        }
                     }
                     LazyVerticalGrid(
                         // the grid showing (not one going) is where drags land
@@ -505,11 +526,32 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                     if (swiped == entry.dir.name) 1f else 0f, Motion.swipeActions(), label = "swipe",
                                 ).value
                                 val stackChosen = entry.dir.name in selected
-                                Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOut(stackFrom, leaving, Motion.stackPop())) {
+                                val stackLayer = rememberGraphicsLayer()
+                                var stackLayerOrigin by remember { mutableStateOf(Offset.Zero) }
+                                Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOutProgress(flyOutTarget, canMeasureCells) { leaveProgress }) {
                                     StackCell(
                                         entry, vm.galleryVersion, chosen = if (selecting) stackChosen else null, wash = dropOnto == entry.dir.name,
-                                        modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = faint.value * (1f - SWIPED_FADE * open.coerceIn(0f, 1f)) },
-                                        onPlaced = { stackCellAt[entry.dir.name] = it },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .onGloballyPositioned { stackLayerOrigin = it.positionInWindow() }
+                                            .drawWithContent {
+                                                if (open > 0.001f && !Pc.disableLiquidGlass) {
+                                                    stackLayer.record {
+                                                        drawRect(galleryBg)
+                                                        this@drawWithContent.drawContent()
+                                                    }
+                                                    drawLayer(stackLayer)
+                                                } else {
+                                                    drawContent()
+                                                }
+                                            }
+                                            .graphicsLayer { alpha = faint.value * (1f - SWIPED_FADE * open.coerceIn(0f, 1f)) },
+                                        onPlaced = { rect ->
+                                            if (canMeasureCells || entry.dir.path !in stackCellAt) {
+                                                stackCellAt[entry.dir.path] = rect
+                                                stackCellAt[entry.dir.name] = rect
+                                            }
+                                        },
                                         onSwipe = { dx, dy -> swipeOpens(dx, dy, selecting)?.let { opens -> swiped = if (opens) entry.dir.name else null } },
                                         onDrag = { touch ->
                                             val placed = stackCellAt[entry.dir.name]
@@ -572,6 +614,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                                 swiped = null
                                                 deletingStack = entry
                                             },
+                                            backdropLayer = stackLayer,
+                                            backdropOrigin = { stackLayerOrigin },
+                                            scrollTick = { (open * 1000f).toInt() },
                                         )
                                     }
                                 }
@@ -593,10 +638,31 @@ fun GalleryScreen(vm: CanvasViewModel) {
                             )
                             // where the cell is in the window, for where the drag picture is held
                             val cellAt = remember { arrayOf(Offset.Zero) }
-                            Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOut(stackFrom, leaving, Motion.stackPop())) {
+                            val cellLayer = rememberGraphicsLayer()
+                            var cellLayerOrigin by remember { mutableStateOf(Offset.Zero) }
+                            Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOutProgress(flyOutTarget, canMeasureCells) { leaveProgress }) {
                                 // across the whole column, so the thumbnail sits in its middle as a stack's does
                                 Column(
-                                    Modifier.fillMaxWidth().height(cell.pitch).onGloballyPositioned { cellAt[0] = it.positionInWindow() }.graphicsLayer {
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(cell.pitch)
+                                        .onGloballyPositioned {
+                                            val p = it.positionInWindow()
+                                            cellAt[0] = p
+                                            cellLayerOrigin = p
+                                        }
+                                        .drawWithContent {
+                                            if (open > 0.001f && !Pc.disableLiquidGlass) {
+                                                cellLayer.record {
+                                                    drawRect(galleryBg)
+                                                    this@drawWithContent.drawContent()
+                                                }
+                                                drawLayer(cellLayer)
+                                            } else {
+                                                drawContent()
+                                            }
+                                        }
+                                        .graphicsLayer {
                                         alpha = (1f - SWIPED_FADE * open.coerceIn(0f, 1f)) * faint.value *
                                             (if (opening?.artwork?.dir?.name == a.dir.name) 0f else 1f)
                                     }.pointerInput(a, selecting, chosen) {
@@ -707,10 +773,15 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                     },
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
+                                    val thumbVisKey = "${stack?.dir?.path.orEmpty()}|${a.dir.name}"
+                                    androidx.compose.runtime.DisposableEffect(thumbVisKey) {
+                                        vm.visibleThumbKeys.add(thumbVisKey)
+                                        onDispose { vm.visibleThumbKeys.remove(thumbVisKey) }
+                                    }
                                     Box(
                                         Modifier.padding(top = 39.dp).size(cell.width, cell.thumb)
-                                            // the box it is fitted in, for the cell it will be once its canvas is turned
-                                            .onGloballyPositioned { if (!vm.hasGalleryFlights || a.dir.name !in vm.thumbBoxAt) vm.thumbBoxAt[a.dir.name] = it.boundsInWindow() }
+                                            // the box it is fitted in, unclipped & unscaled, kept live during scroll
+                                            .onGloballyPositioned { if (canMeasureLayout || a.dir.name !in vm.thumbBoxAt) vm.thumbBoxAt[a.dir.name] = GalleryCoordSpace.unclippedRect(it) }
                                             .graphicsLayer {
                                                 scaleX = lift.value
                                                 scaleY = lift.value
@@ -718,9 +789,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                             },
                                         contentAlignment = Alignment.BottomCenter,
                                     ) {
-                                        // where it is, for zooming into it, unless the gallery is zooming itself
+                                        // unclipped & unscaled thumbnail rect, kept live during scroll
                                         Thumbnail(a, vm.galleryVersion, if (selecting) chosen else null, wash = dropOnto == a.dir.name) {
-                                            if (!vm.hasGalleryFlights || a.dir.name !in vm.thumbAt) vm.thumbAt[a.dir.name] = it
+                                            if ((canMeasureLayout && lift.value == 1f) || a.dir.name !in vm.thumbAt) vm.thumbAt[a.dir.name] = it
                                         }
                                     }
                                     val artTag = tagStore.tagOf(a.dir.name)
@@ -762,6 +833,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                             tagStore.setTag(a.dir.name, pickedTag)
                                             swiped = null
                                         },
+                                        backdropLayer = cellLayer,
+                                        backdropOrigin = { cellLayerOrigin },
+                                        scrollTick = { (open * 1000f).toInt() },
                                     )
                                 }
                             }
@@ -1244,7 +1318,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 }
             }
-            MoreOptions(Modifier.offset(x = pushSidebarWidth + place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows)
+            MoreOptions(Modifier.offset(x = pushSidebarWidth + place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows, galleryLayer, { galleryOrigin }, scrollTick)
         }
         // Share's formats: beside a swiped artwork's Share, or under Select's
         var shown by remember { mutableStateOf<GalleryShare?>(null) }
@@ -1257,7 +1331,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             MenuPresence(sharing != null, place.origin) { look ->
                 // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
                 val down = if (from == null) headerDrop else 0.dp
-                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look)) { format ->
+                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look), galleryLayer, { galleryOrigin }, scrollTick) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
@@ -1911,12 +1985,13 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // Curved optical meniscus warp matching backdrop.wgsl, Popover.kt & ReferenceUi.kt
-    float bezel = clamp(min(minHalf * 0.36, 9.5 * uDensity), 6.5, 22.0);
+    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
+    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
     float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractPx = bezel * 1.75 * clamp(bend, 0.0, 3.0);
+    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
+    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
     float2 warpedPos = fragCoord - n2d * refractPx;
 
     // 13-tap light Gaussian blur so curved refraction pops cleanly
@@ -1947,26 +2022,40 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
 
+    // Keep underlying colors vivid and clear behind the glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.32, 1.24, uIsLight);
-    rgb = mix(float3(luma), rgb, satBoost);
+    float satBoost = mix(1.28, 1.18, uIsLight);
+    rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    float brightGain = mix(1.05, 1.00, uIsLight);
-    rgb = clamp(rgb * brightGain, float3(0.0), float3(1.0));
+    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
+    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
+    float tintAmt = mix(0.26, 0.23, uIsLight);
+    rgb = mix(rgb, tintRgb, tintAmt);
 
-    float3 glassWash = mix(float3(0.14, 0.14, 0.16), float3(0.985, 0.985, 0.995), uIsLight);
-    float washAmt = mix(0.24, 0.30, uIsLight);
-    rgb = mix(rgb, glassWash, washAmt);
+    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (uIsLight < 0.5) {
+        float glare = smoothstep(0.66, 0.96, postLuma);
+        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+    } else {
+        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+    }
 
-    // Soft curved optical specular rim (no hard dark stroke)
-    float softRim = (uEdge > 0.0 ? pow(uEdge, 3.0) : 0.0) * smoothstep(0.0, 2.5, -d);
+    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
+    float rimW = max(2.2 * uDensity, 2.0);
+    float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
+    float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
+    float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
+
     float2 keyDir = normalize(float2(-0.55, -0.83));
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float specMain = dKey * dKey * mix(0.32, 0.42, uIsLight);
-    float specBounce = (dBounce > 0.0 ? pow(dBounce, 2.6) : 0.0) * mix(0.14, 0.20, uIsLight);
-    float highlight = (specMain + specBounce + 0.022) * softRim;
+    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
+    float fresnelRing = mix(0.14, 0.20, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * finalAlpha), half(finalAlpha));
@@ -2003,7 +2092,7 @@ internal fun GalleryLiquidGlassPill(
     val galleryBg = Pc.GalleryBackground
     val shadowAmbient = (if (isLight) Color(0x1C000000) else Color(0x44000000)).let { it.copy(alpha = it.alpha * gAlpha) }
     val shadowSpot = (if (isLight) Color(0x28000000) else Color(0x66000000)).let { it.copy(alpha = it.alpha * gAlpha) }
-    val specularEdge = (if (isLight) Color(0xB8FFFFFF) else Color(0x30FFFFFF)).let { it.copy(alpha = it.alpha * gAlpha) }
+    val specularEdge = (if (isLight) Color(0xB0FFFFFF) else Color(0x42FFFFFF)).let { it.copy(alpha = it.alpha * gAlpha) }
     Box(
         modifier
             .shadow(elevation = 8.dp * gAlpha, shape = CircleShape, clip = false, ambientColor = shadowAmbient, spotColor = shadowSpot)
@@ -2075,7 +2164,7 @@ internal fun GalleryLiquidGlassSurface(
     val galleryBg = Pc.GalleryBackground
     val shadowAmbient = if (isLight) Color(0x1E000000) else Color(0x4A000000)
     val shadowSpot = if (isLight) Color(0x2A000000) else Color(0x6E000000)
-    val specularEdge = if (isLight) Color(0xA8FFFFFF) else Color(0x2EFFFFFF)
+    val specularEdge = if (isLight) Color(0xA8FFFFFF) else Color(0x3EFFFFFF)
     Box(
         modifier
             .shadow(elevation = 14.dp, shape = shape, clip = false, ambientColor = shadowAmbient, spotColor = shadowSpot)
@@ -2455,8 +2544,14 @@ private fun SwipeActions(
     allTags: List<GalleryTag> = DEFAULT_GALLERY_TAGS,
     activeTag: GalleryTag? = null,
     onPickTag: ((GalleryTag?) -> Unit)? = null,
+    backdropLayer: GraphicsLayer? = null,
+    backdropOrigin: () -> Offset = { Offset.Zero },
+    scrollTick: () -> Int = { 0 },
 ) {
     var shareAt by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    val useGlass = !Pc.disableLiquidGlass && backdropLayer != null
+    val glassInk = if (Pc.light) Color(0xE6141414) else Color.White
+    val deleteTint = if (Pc.light) Color(0x9CEB3B2E) else Color(0x96FF453A)
     Column(
         modifier.graphicsLayer {
             val k = 0.2f + 0.8f * open
@@ -2469,23 +2564,53 @@ private fun SwipeActions(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
-            Modifier.requiredWidth(SwipePillWidth * 3 + 6.dp).height(SwipePillHeight),
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            Modifier.requiredWidth(SwipePillWidth * 3 + 12.dp).height(SwipePillHeight),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             for ((label, delete, action) in listOf(Triple("Share", false) { onShare(shareAt) }, Triple("Duplicate", false, onDuplicate), Triple("Delete", true, onDelete))) {
-                Box(
-                    Modifier.size(SwipePillWidth, SwipePillHeight)
-                        .then(if (label == "Share") Modifier.onGloballyPositioned { shareAt = it.boundsInWindow() } else Modifier)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (delete) SwipeDeleteFill else SwipePillFill).clickable(onClick = action),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(label, color = if (delete) Color.White else SwipePillInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                val baseMod = Modifier
+                    .size(SwipePillWidth, SwipePillHeight)
+                    .then(if (label == "Share") Modifier.onGloballyPositioned { shareAt = it.boundsInWindow() } else Modifier)
+                if (useGlass) {
+                    GalleryLiquidGlassSurface(
+                        corner = 16.dp,
+                        galleryLayer = backdropLayer!!,
+                        galleryOrigin = backdropOrigin,
+                        scrollTick = scrollTick,
+                        modifier = baseMod,
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .then(if (delete) Modifier.background(deleteTint) else Modifier)
+                                .clickable(onClick = action),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(label, color = if (delete) Color.White else glassInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                } else {
+                    Box(
+                        baseMod
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (delete) SwipeDeleteFill else SwipePillFill)
+                            .clickable(onClick = action),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, color = if (delete) Color.White else SwipePillInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
                 }
             }
         }
         if (onPickTag != null) {
-            SwipeTagDotsBar(tags = allTags, currentTag = activeTag, onPickTag = onPickTag)
+            SwipeTagDotsBar(
+                tags = allTags,
+                currentTag = activeTag,
+                onPickTag = onPickTag,
+                backdropLayer = backdropLayer,
+                backdropOrigin = backdropOrigin,
+                scrollTick = scrollTick,
+            )
         }
     }
 }
@@ -2537,19 +2662,41 @@ private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: 
 
 /** Share's formats, the animated ones last: a tap on one shares in it. */
 @Composable
-private fun ImageFormats(modifier: Modifier, onPick: (String) -> Unit) {
-    Popover(FormatsWidth, modifier, fill = Pc.GalleryPopover) {
+private fun ImageFormats(
+    modifier: Modifier,
+    galleryLayer: GraphicsLayer? = null,
+    galleryOrigin: () -> Offset = { Offset.Zero },
+    scrollTick: () -> Int = { 0 },
+    onPick: (String) -> Unit,
+) {
+    val glassOn = !Pc.disableLiquidGlass && galleryLayer != null
+    val groupBg = if (glassOn) (if (Pc.light) Color(0x28FFFFFF) else Color(0x14FFFFFF)) else Pc.ActionsGroup
+    val sep = if (glassOn) (if (Pc.light) Color(0x18000000) else Color(0x22FFFFFF)) else Pc.ActionsSeparator
+    val body: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
         Box(Modifier.height(FormatsTitleHeight).padding(start = 22.dp), contentAlignment = Alignment.CenterStart) {
             Text(tr("Image Format"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
+        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(RoundedCornerShape(18.dp)).background(groupBg)) {
             for ((i, format) in CanvasViewModel.SHARE_FORMATS.withIndex()) {
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(sep))
                 Box(Modifier.fillMaxWidth().height(FormatsRow).clickable { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(format, color = Pc.PanelTitle, fontSize = 17.sp)
                 }
             }
         }
+    }
+    if (glassOn) {
+        GalleryLiquidGlassSurface(
+            corner = 24.dp,
+            galleryLayer = galleryLayer!!,
+            galleryOrigin = galleryOrigin,
+            scrollTick = scrollTick,
+            modifier = modifier.width(FormatsWidth),
+        ) {
+            Column(Modifier.fillMaxWidth().takingItsPresses(), content = body)
+        }
+    } else {
+        Popover(FormatsWidth, modifier, fill = Pc.GalleryPopover, content = body)
     }
 }
 
@@ -2562,17 +2709,40 @@ private class MoreRow(val label: String, val enabled: Boolean, val onClick: () -
  * Photo, and in a narrow window Select too.
  */
 @Composable
-private fun MoreOptions(modifier: Modifier, arrowX: Dp, rows: List<MoreRow>) {
-    Popover(250.dp, arrowX, modifier, fill = Pc.GalleryPopover) {
+private fun MoreOptions(
+    modifier: Modifier,
+    arrowX: Dp,
+    rows: List<MoreRow>,
+    galleryLayer: GraphicsLayer? = null,
+    galleryOrigin: () -> Offset = { Offset.Zero },
+    scrollTick: () -> Int = { 0 },
+) {
+    val glassOn = !Pc.disableLiquidGlass && galleryLayer != null
+    val groupBg = if (glassOn) (if (Pc.light) Color(0x28FFFFFF) else Color(0x14FFFFFF)) else Pc.ActionsGroup
+    val sep = if (glassOn) (if (Pc.light) Color(0x18000000) else Color(0x22FFFFFF)) else Pc.ActionsSeparator
+    val body: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
         Text(tr("More Options"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
+        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(groupBg)) {
             for ((i, row) in rows.withIndex()) {
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(sep))
                 Box(Modifier.fillMaxWidth().height(44.dp).clickable(enabled = row.enabled, onClick = row.onClick).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(row.label, color = if (row.enabled) Pc.PanelTitle else Pc.ActionsDisabled, fontSize = 17.sp)
                 }
             }
         }
+    }
+    if (glassOn) {
+        GalleryLiquidGlassSurface(
+            corner = 24.dp,
+            galleryLayer = galleryLayer!!,
+            galleryOrigin = galleryOrigin,
+            scrollTick = scrollTick,
+            modifier = modifier.width(250.dp),
+        ) {
+            Column(Modifier.fillMaxWidth().takingItsPresses(), content = body)
+        }
+    } else {
+        Popover(250.dp, arrowX, modifier, fill = Pc.GalleryPopover, content = body)
     }
 }
 
@@ -2600,7 +2770,7 @@ private fun StackCell(
     val cellAt = remember { arrayOf(Offset.Zero) }
     Column(
         modifier.height(cell.pitch).onGloballyPositioned {
-            onPlaced(it.boundsInWindow())
+            onPlaced(GalleryCoordSpace.unclippedRect(it))
             cellAt[0] = it.positionInWindow()
         }.pointerInput(s, chosen) {
             // a tap opens it (on its name, renames it); moved across, it is swiped ([onSwipe], how
@@ -2644,11 +2814,31 @@ private fun StackCell(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(Modifier.padding(top = 39.dp).size(cell.width, cell.thumb), contentAlignment = Alignment.BottomCenter) {
-            // the top artwork drawn again on two cards under it, a little turned (none for one)
-            if (s.artworks.size > 1) {
-                for (turn in listOf(5f, -4f)) {
-                    Box(Modifier.graphicsLayer { rotationZ = turn }, contentAlignment = Alignment.BottomCenter) { Thumbnail(top, version) }
-                }
+            // Real stack preview: show actual artworks inside the folder (up to 3 distinct cards, back-to-front)
+            val cards = s.artworks.take(3)
+            if (cards.size >= 3) {
+                Box(
+                    Modifier.graphicsLayer {
+                        rotationZ = 7f
+                        translationX = 8.dp.toPx()
+                        translationY = (-3).dp.toPx()
+                        scaleX = 0.93f
+                        scaleY = 0.93f
+                    },
+                    contentAlignment = Alignment.BottomCenter,
+                ) { Thumbnail(cards[2], version) }
+            }
+            if (cards.size >= 2) {
+                Box(
+                    Modifier.graphicsLayer {
+                        rotationZ = -5.5f
+                        translationX = (-7).dp.toPx()
+                        translationY = (-1.5f).dp.toPx()
+                        scaleX = 0.96f
+                        scaleY = 0.96f
+                    },
+                    contentAlignment = Alignment.BottomCenter,
+                ) { Thumbnail(cards[1], version) }
             }
             Thumbnail(top, version, chosen, wash = wash)
         }
@@ -2878,12 +3068,13 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // Thin bezel (~4-7 dp) + strong curved optical meniscus warp matching backdrop.wgsl
-    float bezel = clamp(min(minHalf * 0.36, 9.0 * uDensity), 6.0, 22.0);
+    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
+    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
     float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractPx = bezel * 1.70 * clamp(bend, 0.0, 3.0);
+    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
+    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
     float2 warpedCardPos = uPillOffset + fragCoord - n2d * refractPx;
 
     // 13-tap light Gaussian (~2.2 pt) so curved optical refraction remains crisp
@@ -2908,28 +3099,40 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(float(acc.a), 0.001);
 
-    // Saturation boost + balanced brightness + neutral mid-gray blend
+    // Keep underlying colors vivid and clear behind the glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.32, 1.24, uIsLight);
-    rgb = mix(float3(luma), rgb, satBoost);
+    float satBoost = mix(1.28, 1.18, uIsLight);
+    rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    float brightGain = mix(1.06, 0.96, uIsLight);
-    float brightLift = mix(0.015, 0.0, uIsLight);
-    rgb = clamp(rgb * brightGain + float3(brightLift), float3(0.0), float3(1.0));
+    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
+    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
+    float tintAmt = mix(0.26, 0.23, uIsLight);
+    rgb = mix(rgb, tintRgb, tintAmt);
 
-    float3 midGray = float3(0.50, 0.50, 0.52);
-    float grayBlend = mix(0.18, 0.16, uIsLight);
-    rgb = mix(rgb, midGray, grayBlend);
+    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (uIsLight < 0.5) {
+        float glare = smoothstep(0.66, 0.96, postLuma);
+        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+    } else {
+        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+    }
 
-    // Soft feathered optical highlight without hard stroke/outline
-    float softRim = (uEdge > 0.0 ? pow(uEdge, 3.0) : 0.0) * smoothstep(0.0, 2.5, -d);
+    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
+    float rimW = max(2.2 * uDensity, 2.0);
+    float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
+    float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
+    float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
+
     float2 keyDir = normalize(float2(-0.55, -0.83));
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float specMain = dKey * dKey * 0.28;
-    float specBounce = (dBounce > 0.0 ? pow(dBounce, 2.6) : 0.0) * 0.12;
-    float highlight = (specMain + specBounce + 0.022) * softRim * mix(0.95, 0.85, uIsLight);
+    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
+    float fresnelRing = mix(0.14, 0.20, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * coverage), half(coverage));
@@ -2968,22 +3171,25 @@ half4 main(float2 fragCoord) {
         return half4(0.0);
     }
 
+    // iOS26 transparent liquid glass v2: clean smoked-black / crystal-white + crisp 2.2 dp rim, zero inner shadow
     float2 n2d = liquidNormal(p, halfSize, radius);
-    float bezel = clamp(min(minHalf * 0.45, 10.0 * uDensity), 6.0, 22.0);
+    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
 
-    float3 baseCol = mix(float3(0.24, 0.24, 0.26), float3(0.62, 0.62, 0.65), uIsLight);
-    float baseAlpha = mix(0.46, 0.38, uIsLight);
+    float3 baseCol = mix(float3(0.06, 0.06, 0.08), float3(0.97, 0.975, 0.99), uIsLight);
+    float baseAlpha = mix(0.34, 0.30, uIsLight);
 
-    float softRim = (uEdge > 0.0 ? pow(uEdge, 2.6) : 0.0) * smoothstep(0.0, 2.2, -d);
+    float rimW = max(2.2 * uDensity, 2.0);
+    float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
+    float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
     float2 keyDir = normalize(float2(-0.55, -0.83));
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float spec = (dKey * dKey * 0.42 + (dBounce > 0.0 ? pow(dBounce, 2.4) : 0.0) * 0.18 + 0.05) * softRim;
+    float spec = (dKey * dKey * 0.48 + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * 0.22 + 0.16) * crispRim;
 
-    float outAlpha = clamp(baseAlpha + spec * 0.55, 0.0, 0.92) * coverage;
+    float outAlpha = clamp(baseAlpha + spec * 0.52, 0.0, 0.92) * coverage;
     float3 col = clamp(baseCol + float3(spec), float3(0.0), float3(1.0));
     return half4(half3(col * outAlpha), half(outAlpha));
 }
@@ -3874,23 +4080,10 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
     Box(
         Modifier.then(if (tall) Modifier.fillMaxHeight() else Modifier.fillMaxWidth())
             .aspectRatio(ratio, matchHeightConstraintsFirst = tall)
-            .onGloballyPositioned { onPlaced(it.boundsInWindow()) }
-            .drawBehind {
-                drawIntoCanvas { canvas ->
-                    val shadow = Paint().apply {
-                        color = ThumbShadow
-                        // a Gaussian 2 across (the blur's radius as the framework takes it)
-                        @Suppress("DEPRECATION")
-                        asFrameworkPaint().maskFilter = BlurMaskFilter((2.dp.toPx() - 0.5f) / 0.57735f, BlurMaskFilter.Blur.NORMAL)
-                    }
-                    val drop = ThumbShadowDrop.toPx()
-                    canvas.drawRoundRect(0f, drop, size.width, size.height + drop, 8.dp.toPx(), 8.dp.toPx(), shadow)
-                }
-            }
+            .onGloballyPositioned { onPlaced(GalleryCoordSpace.unclippedRect(it)) }
             .clip(RoundedCornerShape(8.dp))
             // a picture with its background hidden shows the gallery through it (white while it loads)
-            .background(if (image == null) Color.White else Pc.GalleryBackground)
-            .border(1.dp, ThumbRim, RoundedCornerShape(8.dp)),
+            .background(if (image == null) Color.White else Pc.GalleryBackground),
     ) {
         image?.let { ThumbnailImage(it, a.name, ContentScale.FillBounds) }
         // blue while an artwork dragged over it would be stacked with it
@@ -4242,4 +4435,29 @@ private fun DiskCacheDialog(
             }
         }
     }
+}
+
+
+private object GalleryCoordSpace {
+    var rootRef: java.lang.ref.WeakReference<androidx.compose.ui.layout.LayoutCoordinates>? = null
+    var hostOrigin: Offset = Offset.Zero
+
+    fun unclippedRect(coords: androidx.compose.ui.layout.LayoutCoordinates): androidx.compose.ui.geometry.Rect {
+        val root = rootRef?.get()
+        val pos = if (root != null && root.isAttached && coords.isAttached) {
+            hostOrigin + root.localPositionOf(coords, Offset.Zero)
+        } else {
+            coords.positionInWindow()
+        }
+        return androidx.compose.ui.geometry.Rect(
+            pos.x,
+            pos.y,
+            pos.x + coords.size.width.toFloat(),
+            pos.y + coords.size.height.toFloat(),
+        )
+    }
+}
+
+internal fun updateGalleryHostOrigin(origin: Offset) {
+    GalleryCoordSpace.hostOrigin = origin
 }

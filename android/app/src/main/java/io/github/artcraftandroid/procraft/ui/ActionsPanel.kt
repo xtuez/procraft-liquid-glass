@@ -91,7 +91,7 @@ import kotlin.math.roundToInt
 import java.io.File
 import io.github.artcraftandroid.procraft.core.PanelRow
 
-private val ActionsWidth = 390.dp
+private val ActionsWidth = 486.dp
 
 /** One row of the actions panel. Rows whose features are still to come show dimmed. */
 private sealed interface ActionRow
@@ -134,14 +134,15 @@ private class Tab(val label: String, val icon: ImageVector)
 private val Tabs get() = listOf(
     Tab(tr("Add"), PcIcons.TabAdd),
     Tab(tr("Canvas"), PcIcons.TabCanvas),
+    Tab(tr("Guides"), PcIcons.GuideGrid),
+    Tab(tr("Timelapse"), PcIcons.TabVideo),
     Tab(tr("Share"), PcIcons.TabShare),
-    Tab(tr("Video"), PcIcons.TabVideo),
     Tab(tr("Prefs"), PcIcons.TabPrefs),
     Tab(tr("Help"), PcIcons.TabHelp),
 )
 
-/** On a model, its own tab takes Video's place. */
-private val ModelTabs = Tabs.mapIndexed { index, tab -> if (index == 3) Tab("3D", PcIcons.Tab3D) else tab }
+/** On a model, its own tab takes Timelapse's place. */
+private val ModelTabs get() = Tabs.mapIndexed { index, tab -> if (index == 3) Tab("3D", PcIcons.Tab3D) else tab }
 
 /** The actions panel: six tabs of grouped rows (adding, the canvas, sharing, video, preferences, help). */
 @Composable
@@ -168,12 +169,13 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
     }
     var page by remember { mutableStateOf(ActionsPage.TABS) }
     // the tab whose rows are shown: changing tabs, the old rows fade out, then the new ones fade in
-    var shownTab by remember { mutableStateOf(vm.actionsTab) }
+    var shownTab by remember { mutableStateOf(vm.actionsTab.coerceIn(0, 6)) }
     val rowsShown = remember { androidx.compose.animation.core.Animatable(1f) }
     LaunchedEffect(vm.actionsTab) {
-        if (shownTab == vm.actionsTab) return@LaunchedEffect
+        val nextTab = vm.actionsTab.coerceIn(0, 6)
+        if (shownTab == nextTab) return@LaunchedEffect
         rowsShown.animateTo(0f, Motion.actionsTabOut())
-        shownTab = vm.actionsTab
+        shownTab = nextTab
         rowsShown.animateTo(1f, Motion.actionsTabIn())
     }
     // Brush scaling's menu is open
@@ -260,7 +262,14 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
     }
     val model = vm.modelOpen
     val tabs = if (model) ModelTabs else Tabs
-    val groups: List<List<ActionRow>> = if (model && shownTab <= 3) modelGroups(vm, shownTab, { k, q -> share(k, q) }, pickFile = { pickFile.launch(arrayOf("image/*")) },
+    val groups: List<List<ActionRow>> = if (model && (shownTab == 0 || shownTab == 1 || shownTab == 3 || shownTab == 4)) modelGroups(
+        vm,
+        when (shownTab) {
+            4 -> 2
+            else -> shownTab
+        },
+        { k, q -> share(k, q) },
+        pickFile = { pickFile.launch(arrayOf("image/*")) },
         pickPhoto = {
             privately = false
             inAppPhotoImageOnly = true
@@ -296,9 +305,6 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
             listOf(
                 Toggle(tr("Animation Assist"), vm.animation?.pages == false) { vm.changeAnimationAssist(it) },
                 Toggle(tr("Page Assist"), vm.animation?.pages == true) { vm.changePageAssist(it) },
-                Toggle(tr("Drawing Guide"), vm.guide?.on == true) { vm.setGuideOn(it) },
-                // only with the guide on
-                Act(tr("Edit Drawing Guide"), onClick = if (vm.guide?.on == true) ({ vm.openGuideEditor() }) else null),
             ),
             listOf(
                 Toggle(tr("Reference"), vm.referenceOn) { vm.changeReferenceOn(it) },
@@ -308,7 +314,23 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
             listOf(Act(tr("Flip horizontal")) { vm.flipCanvas(horizontal = true) }, Act(tr("Flip vertical")) { vm.flipCanvas(horizontal = false) }),
             listOf(Act(tr("Canvas information")) { vm.canvasInfoOpen = true }),
         )
-        2 -> listOf(
+        2 -> emptyList()
+        3 -> listOf(
+            listOf(
+                // Replay and Export wait for something recorded
+                Act(
+                    tr("Time-lapse Replay"),
+                    onClick = {
+                        // the panel fades away as the replay takes the screen
+                        vm.fadePanels()
+                        vm.timeLapseReplaying = true
+                    }.takeIf { vm.timeLapseRecorded },
+                ),
+                Toggle(tr("Time-lapse Recording"), vm.timeLapseRecording) { vm.changeTimeLapseRecording(it) },
+            ),
+            listOf(Act(tr("Export time-lapse video"), onClick = { exportingVideo = true }.takeIf { vm.timeLapseRecorded })),
+        )
+        4 -> listOf(
             listOfNotNull(
                 Heading(tr("Share Image")),
                 // ours first, then the same package named for the other app
@@ -334,26 +356,12 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                 Act(tr("Animated HEVC")) { vm.animatedExport = CanvasViewModel.Animated.HEVC },
             ),
         )
-        3 -> listOf(
-            listOf(
-                // Replay and Export wait for something recorded
-                Act(
-                    tr("Time-lapse Replay"),
-                    onClick = {
-                        // the panel fades away as the replay takes the screen
-                        vm.fadePanels()
-                        vm.timeLapseReplaying = true
-                    }.takeIf { vm.timeLapseRecorded },
-                ),
-                Toggle(tr("Time-lapse Recording"), vm.timeLapseRecording) { vm.changeTimeLapseRecording(it) },
-            ),
-            listOf(Act(tr("Export time-lapse video"), onClick = { exportingVideo = true }.takeIf { vm.timeLapseRecorded })),
-        )
-        4 -> listOfNotNull(
+        5 -> listOfNotNull(
             listOf(
                 Toggle(tr("Light interface"), vm.lightInterface) { vm.changeLightInterface(it) },
                 Toggle(tr("Disable Liquid Glass"), vm.disableLiquidGlass) { vm.changeDisableLiquidGlass(it) },
                 Toggle(tr("Right-hand interface"), vm.rightHanded) { vm.changeRightHanded(it) },
+                Toggle(tr("Bottom interface"), vm.bottomInterface) { vm.changeBottomInterface(it) },
                 Act(tr("Brush scaling"), value = if (vm.brushOnScreen) tr("Screen") else tr("Canvas"), opensScaling = true) {
                     scalingMenu = true
                 },
@@ -425,47 +433,130 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                     PenButtonsPage(vm) { page = ActionsPage.TABS }
                     return@Column
                 }
-                Text(
-                    tr("Actions"),
-                    color = Pc.PanelTitle,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 24.dp, top = 22.dp).height(34.dp),
-                )
-                Row(Modifier.padding(start = 10.dp).height(60.dp)) {
-                    tabs.forEachIndexed { i, tab ->
-                        // a tab lights up as soon as it is touched; the old one goes out when it is let go
-                        val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-                        val held = heldOf(touch)
-                        val lit = i == vm.actionsTab || held
-                        Box(Modifier.width(54.dp).fillMaxSize().clickable(touch, indication = null) { vm.actionsTab = i }) {
-                            Icon(
-                                tab.icon,
-                                contentDescription = null,
-                                tint = if (lit) Pc.Accent else Pc.TabIdle,
-                                // a 50 frame centred 24 down
-                                modifier = Modifier.align(Alignment.TopCenter).offset(y = (-1).dp).requiredSize(50.dp),
-                            )
-                            BasicText(
-                                tab.label,
-                                style = LocalTextStyle.current.copy(
-                                    color = if (lit) Pc.Text else Pc.TabIdle,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 41.dp),
-                                maxLines = 1,
-                                autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 12.sp),
-                            )
+                val sidebarBg = if (Pc.light) Color(0x0D000000) else Color(0x22000000)
+                Row(Modifier.fillMaxWidth().height(500.dp)) {
+                    Column(
+                        Modifier
+                            .width(136.dp)
+                            .fillMaxHeight()
+                            .background(sidebarBg)
+                            .kineticVerticalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            tr("Actions"),
+                            color = Pc.PanelTitle,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 10.dp, bottom = 10.dp),
+                        )
+                        tabs.forEachIndexed { i, tab ->
+                            val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                            val held = heldOf(touch)
+                            val active = i == vm.actionsTab.coerceIn(0, tabs.lastIndex)
+                            val lit = active || held
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (active) Pc.Accent else if (held) Pc.Accent.copy(alpha = 0.25f) else Color.Transparent)
+                                    .clickable(touch, indication = null) { vm.actionsTab = i }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    tab.label,
+                                    color = if (active) Color.White else if (lit) Pc.Accent else Pc.PanelTitle.copy(alpha = 0.86f),
+                                    fontSize = 15.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                        if (i < tabs.size - 1) Spacer(Modifier.width(10.dp))
                     }
-                }
-                val actionsScroll = rememberScrollState()
-                Column(
-                    Modifier.heightIn(max = 760.dp).holdDragAutoScroll("panel_actions", actionsScroll).kineticVerticalScroll(actionsScroll).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
-                        .graphicsLayer { alpha = rowsShown.value },
-                ) {
-                    groups.forEachIndexed { g, all ->
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(Pc.ActionsSeparator))
+                    val actionsScroll = rememberScrollState()
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .holdDragAutoScroll("panel_actions", actionsScroll)
+                            .kineticVerticalScroll(actionsScroll)
+                            .padding(start = 14.dp, end = 14.dp, top = 18.dp, bottom = 14.dp)
+                            .graphicsLayer { alpha = rowsShown.value },
+                    ) {
+                        if (shownTab == 2) {
+                            val activeGuide = vm.guide
+                            val guideChoices = listOf(
+                                io.github.artcraftandroid.procraft.core.GuideType.GRID to tr("Grid"),
+                                io.github.artcraftandroid.procraft.core.GuideType.ISOMETRIC to tr("Isometric"),
+                                io.github.artcraftandroid.procraft.core.GuideType.PERSPECTIVE to tr("Perspective"),
+                                io.github.artcraftandroid.procraft.core.GuideType.SYMMETRY to tr("Symmetry"),
+                            )
+                            Text(
+                                tr("Show Guides"),
+                                color = if (Pc.light) Color.Black.copy(alpha = 0.72f) else Pc.PanelTitle.copy(alpha = 0.78f),
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 10.dp, bottom = 8.dp),
+                            )
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Pc.ActionsGroup),
+                            ) {
+                                guideChoices.forEachIndexed { idx, (kind, label) ->
+                                    if (idx > 0) Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(1.dp).background(Pc.ActionsSeparator))
+                                    val checked = activeGuide?.on == true && activeGuide.kind == kind
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .clickable { vm.toggleGuideOption(kind) }
+                                            .padding(horizontal = 16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            label,
+                                            color = Pc.ActionsRow,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Box(
+                                            Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(if (checked) Pc.Accent else Color.Transparent)
+                                                .then(
+                                                    if (checked) {
+                                                        Modifier
+                                                    } else {
+                                                        Modifier.border(1.6.dp, Pc.ActionsRow.copy(alpha = 0.48f), CircleShape)
+                                                    },
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (checked) {
+                                                Icon(
+                                                    PcIcons.MenuTick,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Group(listOf(Act(tr("Edit Drawing Guide")) { vm.openGuideEditor() }))
+                        }
+                        groups.forEachIndexed { g, all ->
                         if (g > 0) Spacer(Modifier.height(20.dp))
                         // a group led by a heading shows it above the group, not as a row of it
                         val heading = all.firstOrNull() as? Heading
@@ -481,7 +572,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                             if (rows.any { it is Act && it.opensScaling }) MenuPresence(scalingMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
                                 ChoiceMenu(
                                     look,
-                                    listOf(tr("Relative to canvas"), tr("Relative to screen")), if (vm.brushOnScreen) 1 else 0, offsetY = 82.dp,
+                                    listOf(tr("Relative to canvas"), tr("Relative to screen")), if (vm.brushOnScreen) 1 else 0, offsetY = 126.dp,
                                     onPick = {
                                         vm.changeBrushScaling(it == 1)
                                         scalingMenu = false
@@ -561,10 +652,12 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                             }
                             SlideRow(Slide("Threshold", "${(vm.dropThreshold * 100).roundToInt()}%", vm.dropThreshold) { vm.changeDropThreshold(it) })
                             SlideRow(Slide("Expand", "${vm.dropExpand.roundToInt()} px", vm.dropExpand / 10f) { vm.changeDropExpand(it * 10f) })
+                            SlideRow(Slide("Gap Detection", when { vm.dropGap >= 10.5f -> "Smart"; vm.dropGap < 0.5f -> "Off"; else -> "${vm.dropGap.roundToInt()} px" }, vm.dropGap / 11f) { vm.changeDropGap(it * 11f) })
                         }
                     }
                     // what plugins put in the Canvas tab
                     if (shownTab == 1 && !model) PluginCanvasRows(vm)
+                    }
                 }
             }
         }
@@ -1066,48 +1159,51 @@ fun PluginPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val isIbisStudio = panel.title.contains("ibisPaint", ignoreCase = true)
     val context = androidx.compose.ui.platform.LocalContext.current
     val importScope = androidx.compose.runtime.rememberCoroutineScope()
-    fun importQrImage(uri: android.net.Uri) {
+    fun importQrImages(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
         importScope.launch {
-            val target = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val head = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { s ->
-                        val buf = ByteArray(4)
-                        val n = s.read(buf)
-                        if (n >= 3) buf else null
-                    }
-                }.getOrNull()
-                val isPngOrJpg = head != null && (
-                    (head[0] == 0x89.toByte() && head[1] == 0x50.toByte() && head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()) ||
-                    (head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte())
-                )
-                if (isPngOrJpg) {
-                    uri
-                } else {
-                    runCatching {
-                        val bmp = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
-                        if (bmp != null) {
-                            val out = java.io.File(context.cacheDir, "ibisPaint QR.png")
-                            java.io.FileOutputStream(out).use { fos ->
-                                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos)
-                            }
-                            bmp.recycle()
-                            android.net.Uri.fromFile(out)
-                        } else {
-                            uri
+            val targets = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                uris.mapIndexed { idx, uri ->
+                    val head = runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { s ->
+                            val buf = ByteArray(4)
+                            val n = s.read(buf)
+                            if (n >= 3) buf else null
                         }
-                    }.getOrDefault(uri)
+                    }.getOrNull()
+                    val isPngOrJpg = head != null && (
+                        (head[0] == 0x89.toByte() && head[1] == 0x50.toByte() && head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()) ||
+                        (head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte())
+                    )
+                    if (isPngOrJpg) {
+                        uri
+                    } else {
+                        runCatching {
+                            val bmp = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
+                            if (bmp != null) {
+                                val out = java.io.File(context.cacheDir, "ibisPaint-QR-${System.nanoTime()}-$idx.png")
+                                java.io.FileOutputStream(out).use { fos ->
+                                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos)
+                                }
+                                bmp.recycle()
+                                android.net.Uri.fromFile(out)
+                            } else {
+                                uri
+                            }
+                        }.getOrDefault(uri)
+                    }
                 }
             }
-            vm.importBrushes(target)
+            vm.importBrushesBatch(targets)
             vm.closePluginPanel()
         }
     }
     val qrPhotoPicker = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia(),
-    ) { uri -> uri?.let(::importQrImage) }
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris -> if (uris.isNotEmpty()) importQrImages(uris) }
     val qrFilePicker = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
-    ) { uri -> uri?.let(::importQrImage) }
+        androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> if (uris.isNotEmpty()) importQrImages(uris) }
     Popover(340.dp, 0.dp, modifier, side = ArrowSide.NONE) {
         Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 24.dp, end = 24.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(panel.title, color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))

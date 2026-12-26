@@ -341,7 +341,7 @@ impl State {
                 if self.doc != edit.before_doc {
                     if let Some(canvas) = self.canvas.as_mut() {
                         canvas.name_next_step(crate::message!("adjustment layer"));
-                        canvas.record_document(edit.before_doc);
+                        canvas.record_document_dirty_of(edit.before_doc, Some(edit.layer));
                         canvas.settings_dragged(None);
                     }
                     self.revision += 1;
@@ -437,17 +437,20 @@ impl State {
                     table: edit.table.clone(),
                     ui_state,
                 };
-                if let Ok(json) = serde_json::to_string(&payload) {
-                    let layer_id = edit.layer;
-                    if let Some(layer) = self.doc.layer_mut(layer_id) {
-                        layer.adjustment_data = Some(json);
-                        if layer.name.starts_with("Adjustment ") {
-                            layer.name = label;
-                        }
+                let layer_id = edit.layer;
+                if let Some(layer) = self.doc.layer_mut(layer_id) {
+                    let mut stack = layer.live_adjustment_stack();
+                    if edit.item_id == 0 || !stack.set_item(edit.item_id, payload.clone()) {
+                        edit.item_id = stack.push(payload);
                     }
-                    if let Some(canvas) = self.canvas.as_mut() {
-                        canvas.settings_dragged(Some(layer_id));
+                    let count = stack.items.len();
+                    layer.adjustment_data = stack.to_json();
+                    if layer.name.starts_with("Adjustment ") {
+                        layer.name = if count <= 1 { label } else { "Adjustment Stack".to_owned() };
                     }
+                }
+                if let Some(canvas) = self.canvas.as_mut() {
+                    canvas.settings_dragged(Some(layer_id));
                 }
             }
             return;
@@ -515,6 +518,10 @@ impl CanvasSession {
     /// Starts adjusting the current layer; false when it cannot be (locked or hidden). An
     /// adjustment already open is kept first.
     pub fn adjust_begin(&self) -> bool {
+        self.adjust_begin_with_item(None)
+    }
+
+    pub(crate) fn adjust_begin_with_item(&self, item_id: Option<u64>) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
@@ -528,10 +535,18 @@ impl CanvasSession {
             let (before_data, before_name, table) = st
                 .doc
                 .layer(current)
-                .map(|l| (l.adjustment_data.clone(), l.name.clone(), l.live_adjustment().and_then(|a| a.table)))
+                .map(|l| {
+                    let stack = l.live_adjustment_stack();
+                    let tbl = item_id.and_then(|id| stack.get(id)).and_then(|it| it.adjustment.table.clone());
+                    (l.adjustment_data.clone(), l.name.clone(), tbl)
+                })
                 .unwrap_or((None, String::new(), None));
+            if let (Some(bytes), Some(canvas), Some(gpu)) = (table.as_deref(), st.canvas.as_mut(), st.gpu.as_ref()) {
+                canvas.set_table(gpu, bytes);
+            }
             st.live_adj = Some(LiveAdjEdit {
                 layer: current,
+                item_id: item_id.unwrap_or(0),
                 before_doc,
                 before_data,
                 before_name,
@@ -1308,6 +1323,7 @@ mod tests {
 
 pub(crate) struct LiveAdjEdit {
     pub layer: procraft_engine::document::LayerId,
+    pub item_id: u64,
     pub before_doc: procraft_engine::document::Document,
     pub before_data: Option<String>,
     pub before_name: String,
@@ -1374,4 +1390,104 @@ fn filter_to_live(f: Filter) -> Option<procraft_engine::document::LiveFilter> {
         },
         Filter::Liquify { .. } | Filter::Clone { .. } | Filter::PyramidBlur { .. } => return None,
     })
+}
+
+
+#[uniffi::export]
+impl CanvasSession {
+    /// Toggles visibility of one filter entry inside an adjustment layer stack (undoable).
+    pub fn adjustment_toggle_item(&self, layer_id: u64, item_id: u64) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let lid = procraft_engine::document::LayerId(layer_id);
+        if st.doc.is_locked(lid) {
+            return false;
+        }
+        let before_doc = st.doc.clone();
+        let changed = st.doc.layer_mut(lid).is_some_and(|l| {
+            if l.kind != procraft_engine::document::LayerKind::Adjustment {
+                return false;
+            }
+            let mut stack = l.live_adjustment_stack();
+            if !stack.toggle(item_id) {
+                return false;
+            }
+            l.adjustment_data = stack.to_json();
+            true
+        });
+        if !changed {
+            return false;
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("adjustment layer"));
+            canvas.record_document_dirty_of(before_doc, Some(lid));
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+        true
+    }
+
+    /// Removes one filter entry from an adjustment layer stack (undoable).
+    pub fn adjustment_remove_item(&self, layer_id: u64, item_id: u64) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let lid = procraft_engine::document::LayerId(layer_id);
+        if st.doc.is_locked(lid) {
+            return false;
+        }
+        let before_doc = st.doc.clone();
+        let changed = st.doc.layer_mut(lid).is_some_and(|l| {
+            if l.kind != procraft_engine::document::LayerKind::Adjustment {
+                return false;
+            }
+            let mut stack = l.live_adjustment_stack();
+            if !stack.remove(item_id) {
+                return false;
+            }
+            l.adjustment_data = stack.to_json();
+            true
+        });
+        if !changed {
+            return false;
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("adjustment layer"));
+            canvas.record_document_dirty_of(before_doc, Some(lid));
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+        true
+    }
+
+    /// Moves one filter entry up (`toward_top = true`, applied later) or down in the stack (undoable).
+    pub fn adjustment_move_item(&self, layer_id: u64, item_id: u64, toward_top: bool) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let lid = procraft_engine::document::LayerId(layer_id);
+        if st.doc.is_locked(lid) {
+            return false;
+        }
+        let before_doc = st.doc.clone();
+        let changed = st.doc.layer_mut(lid).is_some_and(|l| {
+            if l.kind != procraft_engine::document::LayerKind::Adjustment {
+                return false;
+            }
+            let mut stack = l.live_adjustment_stack();
+            if !stack.move_item(item_id, toward_top) {
+                return false;
+            }
+            l.adjustment_data = stack.to_json();
+            true
+        });
+        if !changed {
+            return false;
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("adjustment layer"));
+            canvas.record_document_dirty_of(before_doc, Some(lid));
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+        true
+    }
 }

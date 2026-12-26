@@ -153,12 +153,13 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // Thin bezel (~3-6 dp) + curved optical meniscus warp matching backdrop.wgsl
-    float bezel = clamp(min(minHalf * 0.36, 8.5 * uDensity), 6.0, 20.0);
+    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
+    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
     float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractPx = bezel * 1.70 * clamp(bend, 0.0, 3.0);
+    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
+    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
     float2 warpedPos = fragCoord - n2d * refractPx;
 
     // 13-tap light Gaussian (~2.2 pt) so curved refraction stays clearly visible
@@ -189,28 +190,40 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
 
-    // Vibrancy + balanced brightness + neutral mid-gray blend matching backdrop.wgsl
+    // Keep underlying colors vivid and clear behind the glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.32, 1.24, uIsLight);
-    rgb = mix(float3(luma), rgb, satBoost);
+    float satBoost = mix(1.28, 1.18, uIsLight);
+    rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    float brightGain = mix(1.06, 0.95, uIsLight);
-    float brightLift = mix(0.015, 0.0, uIsLight);
-    rgb = clamp(rgb * brightGain + float3(brightLift), float3(0.0), float3(1.0));
+    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
+    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
+    float tintAmt = mix(0.26, 0.23, uIsLight);
+    rgb = mix(rgb, tintRgb, tintAmt);
 
-    float3 midGray = float3(0.50, 0.50, 0.52);
-    float grayBlend = mix(0.16, 0.15, uIsLight);
-    rgb = mix(rgb, midGray, grayBlend);
+    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (uIsLight < 0.5) {
+        float glare = smoothstep(0.66, 0.96, postLuma);
+        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+    } else {
+        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+    }
 
-    // Soft curved optical highlight (no hard stroke/outline)
-    float softRim = (uEdge > 0.0 ? pow(uEdge, 3.2) : 0.0) * smoothstep(0.0, 2.5, -d);
+    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
+    float rimW = max(2.2 * uDensity, 2.0);
+    float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
+    float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
+    float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
+
     float2 keyDir = normalize(float2(-0.55, -0.83));
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float specMain = dKey * dKey * 0.26;
-    float specBounce = (dBounce > 0.0 ? pow(dBounce, 2.6) : 0.0) * 0.11;
-    float highlight = (specMain + specBounce + 0.018) * softRim * mix(0.95, 0.82, uIsLight);
+    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
+    float fresnelRing = mix(0.14, 0.20, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * finalAlpha), half(finalAlpha));

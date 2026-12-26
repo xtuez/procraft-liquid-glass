@@ -112,6 +112,19 @@ impl CanvasSession {
         new_width: u32,
         new_height: u32,
     ) -> bool {
+        self.apply_crop_impl(
+            |_sw, _sh| crop([x, y, width, height], angle, resample_to.then_some((new_width, new_height))),
+            false,
+        )
+    }
+}
+
+impl CanvasSession {
+    pub(crate) fn apply_crop_impl(
+        &self,
+        make_crop: impl FnOnce(u32, u32) -> procraft_engine::crop::Crop,
+        preserve_crop_undo: bool,
+    ) -> bool {
         self.text_end(true);
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -121,7 +134,7 @@ impl CanvasSession {
             return false;
         }
         let (sw, sh) = (st.doc.width(), st.doc.height());
-        let c = crop([x, y, width, height], angle, resample_to.then_some((new_width, new_height)));
+        let c = make_crop(sw, sh);
         let mut doc = st.doc.cropped(&c);
         // plugins' layers' items moved with their pixels (those whose plugin can't move them become
         // ordinary layers); undoing the crop brings back the document as it was
@@ -184,15 +197,20 @@ impl CanvasSession {
         };
         let old_canvas = st.canvas.replace(canvas);
         let old_doc = std::mem::replace(&mut st.doc, doc);
+        let preserve = preserve_crop_undo && st.crop_undo.is_some();
         if let Some(mut old_canvas) = old_canvas {
-            // the crop is a new step: what was undone before it can't be redone
-            old_canvas.forget_redo();
             // (kept only for the next stroke, as big as a layer four times over)
             old_canvas.let_go_of_carried();
-            st.crop_undo = Some((old_canvas, old_doc));
+            if !preserve {
+                // the crop is a new step: what was undone before it can't be redone
+                old_canvas.forget_redo();
+                st.crop_undo = Some((old_canvas, old_doc));
+            }
         }
-        st.crop_redo = None;
-        st.opened_crop = None;
+        if !preserve {
+            st.crop_redo = None;
+            st.opened_crop = None;
+        }
         st.selection = None;
         // Keep the last save as a version too, even after this crop leaves the undo history.
         self.shared.previous_due.store(crate::previous::DUE_CROP, std::sync::atomic::Ordering::Relaxed);

@@ -1,5 +1,10 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.canvas.groups
+import io.github.artcraftandroid.procraft.canvas.label
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import io.github.artcraftandroid.procraft.core.Adjustment
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
@@ -238,37 +243,52 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
         Box {
             PanelHeader(
                 tr("Layers"),
-                chevronOn = vm.anyPicked,
-                onTitle = { titleMenu = !titleMenu },
-                menu = {
-                    LayersTitleMenu(titleMenu, vm, onDismiss = { titleMenu = false }, onShare = {
-                        scope.launch {
-                            val files = vm.chosenLayerFiles()
-                            if (files.isNotEmpty()) offerToShare(vm, context, files, "image/png")
-                        }
-                    }, onDelete = { deletingChosen = true })
-                },
+                chevron = false,
+                onTitle = null,
+                menu = {},
             ) {
                 val kinds = vm.layerKinds()
                 val filters = vm.layerFilters()
                 val asks = kinds.isNotEmpty() || filters.isNotEmpty()
                 Row(
-                    Modifier.padding(top = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    Modifier.padding(top = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.size(34.dp).clickable { vm.addAdjustmentLayer() }, contentAlignment = Alignment.Center) {
-                        Icon(PcIcons.Adjustments, contentDescription = "New adjustment layer", tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(28.dp))
-                    }
-                    Box(
-                        Modifier.size(34.dp).clickable { if (!asks) vm.addLayer() else addMenu = true },
-                        contentAlignment = Alignment.Center,
+                    LayersGlassCircleButton(
+                        active = vm.anyPicked || titleMenu,
+                        onClick = { titleMenu = !titleMenu },
                     ) {
-                        Icon(PcIcons.PlusMedium, contentDescription = tr("New layer"), tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(26.dp))
-                        NewLayerMenu(addMenu && asks, kinds, filters.isNotEmpty(), vm, onDismiss = { addMenu = false }, onFilters = { filterList = true })
+                        Icon(
+                            PcIcons.More,
+                            contentDescription = tr("More"),
+                            tint = Pc.PanelGlyph,
+                            modifier = Modifier.size(21.dp),
+                        )
+                        LayersTitleMenu(
+                            open = titleMenu,
+                            vm = vm,
+                            onDismiss = { titleMenu = false },
+                            onShare = {
+                                scope.launch {
+                                    val files = vm.chosenLayerFiles()
+                                    if (files.isNotEmpty()) offerToShare(vm, context, files, "image/png")
+                                }
+                            },
+                            onDelete = { deletingChosen = true },
+                        )
                     }
-                    Box(Modifier.size(34.dp).clickable { vm.addText() }, contentAlignment = Alignment.Center) {
-                        Text("T", color = Pc.PanelGlyph, fontSize = 20.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                    LayersGlassCircleButton(
+                        active = addMenu && asks,
+                        onClick = { if (!asks) vm.addLayer() else addMenu = true },
+                    ) {
+                        Icon(
+                            PcIcons.PlusMedium,
+                            contentDescription = tr("New layer"),
+                            tint = Pc.PanelGlyph,
+                            modifier = Modifier.requiredSize(24.dp),
+                        )
+                        NewLayerMenu(addMenu && asks, kinds, filters.isNotEmpty(), vm, onDismiss = { addMenu = false }, onFilters = { filterList = true })
                     }
                 }
                 if (filterList) {
@@ -506,7 +526,16 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                         // held over long enough to go onto it: its thumbnail (a group's line) outlined
                         val held = (dropAt as? RowDrop.Onto)?.target == l.id
                         if (l.kind == LayerType.GROUP) {
-                            GroupRow(vm, l, shape, name, onTap, indent, held) { vm.toggleCollapsed(l) }
+                            GroupRow(
+                                vm, l, shape, name, onTap,
+                                onBlend = {
+                                    changeBlend(if (blendFor == l.id) null else l.id)
+                                    options = null
+                                },
+                                blendCode = blendCodeMap[l.blend] ?: "N",
+                                indent = indent,
+                                held = held,
+                            ) { vm.toggleCollapsed(l) }
                         } else LayerRow(
                             vm,
                             l,
@@ -539,6 +568,15 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                         exit = androidx.compose.animation.shrinkVertically(Motion.blendCloseSize(), shrinkTowards = Alignment.Top) +
                             androidx.compose.animation.fadeOut(Motion.blendClose()),
                     ) { BlendEditor(vm, l, open = blendFor == l.id) }
+                    if (l.kind == LayerType.ADJUSTMENT) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            !l.collapsed,
+                            enter = androidx.compose.animation.expandVertically(Motion.blendOpenSize(), expandFrom = Alignment.Top) +
+                                androidx.compose.animation.fadeIn(Motion.blendOpen()),
+                            exit = androidx.compose.animation.shrinkVertically(Motion.blendCloseSize(), shrinkTowards = Alignment.Top) +
+                                androidx.compose.animation.fadeOut(Motion.blendClose()),
+                        ) { AdjustmentStackRows(vm, l, indent) }
+                    }
                 }
             }
             if (!vm.modelOpen) {
@@ -635,44 +673,184 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
  * Duplicate; Delete.
  */
 @Composable
+private fun LayersGlassCircleButton(
+    active: Boolean,
+    onClick: () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
+) {
+    val isLight = Pc.light
+    val fillBrush = when {
+        Pc.disableLiquidGlass -> androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(
+                Pc.PanelGlyph.copy(alpha = if (active) 0.18f else 0.10f),
+                Pc.PanelGlyph.copy(alpha = if (active) 0.13f else 0.08f),
+            ),
+        )
+        active -> androidx.compose.ui.graphics.Brush.verticalGradient(
+            if (isLight) listOf(Color(0x8AFFFFFF), Color(0x4EFFFFFF))
+            else listOf(Color(0x42FFFFFF), Color(0x20FFFFFF)),
+        )
+        isLight -> androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0x66FFFFFF), Color(0x2EFFFFFF)),
+        )
+        else -> androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0x28FFFFFF), Color(0x10FFFFFF)),
+        )
+    }
+    val rimBrush = if (isLight) {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(Color(0xE8FFFFFF), Color(0x1E000000), Color(0x8CFFFFFF)),
+        )
+    } else {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(Color(0x70FFFFFF), Color(0x14FFFFFF), Color(0x38FFFFFF)),
+        )
+    }
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(fillBrush)
+            .border(1.dp, rimBrush, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+        content = content,
+    )
+}
+
+@Composable
 private fun LayersTitleMenu(open: Boolean, vm: CanvasViewModel, onDismiss: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit) {
     val picked = vm.anyPicked
-    // mostly over the panel, whose rows the canvas's frosting doesn't blur: nearly solid
-    LibraryMenu(
-        open,
-        androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
-        MenuPlace { a, size -> IntOffset(a.center.x - size.width / 2, a.bottom) },
-        onDismiss,
-        overPanel = true,
-    ) {
-        MenuItem(PcIcons.MenuSelectAll, tr("Select All")) {
-            onDismiss()
-            vm.pickAllLayers()
-        }
-        MenuDivider()
-        if (picked) {
-            MenuItem(PcIcons.MenuGroup, tr("Group")) {
-                onDismiss()
-                vm.groupPicked()
+    var adjFlyout by remember(open) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val gapPx = with(density) { 8.dp.roundToPx() }
+    val dismissAll = {
+        adjFlyout = false
+        onDismiss()
+    }
+    val flyWidth = 228.dp
+    val mainWidth = 276.dp
+    val totalWidth = flyWidth + 8.dp + mainWidth
+    MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f, 0f)) { look ->
+        PcPopup(
+            popupPositionProvider = MenuPlace { a, size -> IntOffset(a.right - size.width, a.bottom + gapPx) },
+            onDismissRequest = dismissAll,
+            properties = PopupProperties(focusable = true),
+        ) {
+            // Fixed popup bounds so opening/closing the Adjustments fly-out NEVER shifts the (...) menu
+            Box(
+                Modifier
+                    .width(totalWidth)
+                    .height(480.dp)
+                    .pointerInput(Unit) { detectTapGestures { dismissAll() } },
+            ) {
+                Box(Modifier.align(Alignment.TopStart)) {
+                    MenuPresence(open && adjFlyout, androidx.compose.ui.graphics.TransformOrigin(1f, 0.16f)) { flyLook ->
+                        val flyScroll = rememberScrollState()
+                        Column(
+                            flyLook
+                                .width(flyWidth)
+                                .heightIn(max = 472.dp)
+                                .liquidGlassMenu(20.dp, overPanel = true)
+                                .clickable(interactionSource = null, indication = null) {}
+                                .verticalScroll(flyScroll)
+                                .padding(vertical = 8.dp),
+                        ) {
+                            Text(
+                                tr("Adjustments"),
+                                color = Pc.PanelTitle,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
+                            )
+                            for ((gi, group) in Adjustment.groups.withIndex()) {
+                                if (gi > 0) MenuDivider(gap = 6.dp)
+                                for (a in group) {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .height(38.dp)
+                                            .clickable {
+                                                dismissAll()
+                                                vm.addAdjustmentLayerWith(a)
+                                            }
+                                            .padding(horizontal = 16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            a.label,
+                                            color = Pc.MenuInk,
+                                            fontSize = 16.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Column(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .then(look)
+                        .width(mainWidth)
+                        .liquidGlassMenu(20.dp, overPanel = true)
+                        .clickable(interactionSource = null, indication = null) {}
+                        .padding(vertical = 7.dp),
+                ) {
+                    MenuItem(PcIcons.MenuSelectAll, tr("Select All")) {
+                        dismissAll()
+                        vm.pickAllLayers()
+                    }
+                    MenuDivider(gap = 6.dp)
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(if (adjFlyout) (if (Pc.light) Color(0x16000000) else Color(0x22FFFFFF)) else Color.Transparent),
+                    ) {
+                        MenuItem(
+                            icon = PcIcons.Adjustments,
+                            label = "Add Adjustment layer",
+                            trailing = PcIcons.MenuChevron,
+                            iconSize = 28.dp,
+                        ) {
+                            adjFlyout = !adjFlyout
+                        }
+                    }
+                    MenuItem(tr("Add text"), Pc.MenuInk, null, onClick = {
+                        dismissAll()
+                        vm.addText()
+                    }) {
+                        Text("T", color = Pc.MenuInk, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    }
+                    MenuDivider(gap = 6.dp)
+                    if (picked) {
+                        MenuItem(PcIcons.MenuGroup, tr("Group")) {
+                            dismissAll()
+                            vm.groupPicked()
+                        }
+                        MenuItem(PcIcons.MenuMerge, tr("Merge")) {
+                            dismissAll()
+                            vm.mergePicked()
+                        }
+                        MenuDivider(gap = 6.dp)
+                    }
+                    MenuItem(PcIcons.MenuShare, tr("Share")) {
+                        dismissAll()
+                        onShare()
+                    }
+                    MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
+                        dismissAll()
+                        vm.duplicatePicked()
+                    }
+                    MenuDivider(gap = 6.dp)
+                    MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
+                        dismissAll()
+                        onDelete()
+                    }
+                }
             }
-            MenuItem(PcIcons.MenuMerge, tr("Merge")) {
-                onDismiss()
-                vm.mergePicked()
-            }
-            MenuDivider()
-        }
-        MenuItem(PcIcons.MenuShare, tr("Share")) {
-            onDismiss()
-            onShare()
-        }
-        MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
-            onDismiss()
-            vm.duplicatePicked()
-        }
-        MenuDivider()
-        MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
-            onDismiss()
-            onDelete()
         }
     }
 }
@@ -910,6 +1088,8 @@ private fun GroupRow(
     shape: Shape,
     name: @Composable (Color, Modifier) -> Unit,
     onTap: () -> Unit,
+    onBlend: () -> Unit,
+    blendCode: String,
     indent: Dp,
     held: Boolean,
     onToggle: () -> Unit,
@@ -940,8 +1120,12 @@ private fun GroupRow(
             if (closed > 0f) GroupContents(vm, l)
         }
         LockedName(l, ink, name, Modifier.weight(1f))
-        Box(Modifier.offset(x = 8.dp).size(44.dp, GroupHeight).clickable(onClick = onToggle), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(34.dp, GroupHeight).clickable(onClick = onToggle), contentAlignment = Alignment.Center) {
             Icon(if (l.collapsed) PcIcons.ChevronRight else PcIcons.ChevronDown, contentDescription = if (l.collapsed) tr("Open") else tr("Close"), tint = ink, modifier = Modifier.size(16.dp))
+        }
+        Box(Modifier.offset(x = 4.dp).size(36.dp, GroupHeight).clickable(onClick = onBlend), contentAlignment = Alignment.Center) {
+            val letter = if (l.locked && !l.current && !l.picked) LockedLetter else ink
+            Text(blendCode, color = letter, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         }
         Box(Modifier.size(44.dp, GroupHeight).visibilityTouch(vm, l), contentAlignment = Alignment.Center) {
             CheckBox(l.visible && !l.soloedOut, if (l.current || l.picked) Color.White else Pc.CheckFill)
@@ -1088,6 +1272,16 @@ private fun LayerRow(
                 Box(Modifier.requiredSize(44.dp, 47.dp).clickable(onClick = onCube), contentAlignment = Alignment.Center) {
                     Icon(PcIcons.Tab3D, contentDescription = tr("Channels"), tint = if (cubeLit) Pc.Accent else ink, modifier = Modifier.requiredSize(48.dp))
                 }
+            }
+        }
+        if (l.kind == LayerType.ADJUSTMENT) {
+            Box(Modifier.size(30.dp, 47.dp).clickable { vm.toggleCollapsed(l) }, contentAlignment = Alignment.Center) {
+                Icon(
+                    if (l.collapsed) PcIcons.ChevronRight else PcIcons.ChevronDown,
+                    contentDescription = if (l.collapsed) tr("Open") else tr("Close"),
+                    tint = ink,
+                    modifier = Modifier.size(14.dp),
+                )
             }
         }
         // the blend and visibility buttons overlap by 8, as measured; a mask has no blend
@@ -1810,3 +2004,124 @@ private const val SQUEEZE_FOLLOW = 0.3f
 
 /** Two rows pinched to this share of how far apart they were merge (as measured: a pinch a third closed merges, opened again or not). */
 private const val PINCH_MERGE = 0.65f
+
+
+@Composable
+private fun AdjustmentStackRows(vm: CanvasViewModel, l: LayerInfo, indent: Dp) {
+    val items = l.adjustmentItems.reversed()
+    val startPad = indent + GroupIndent * (l.depth.toInt() + 1) + 12.dp
+    Column(
+        Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        items.forEachIndexed { displayIdx, item ->
+            val canUp = displayIdx > 0
+            val canDown = displayIdx < items.lastIndex
+            val rowAlpha = if (item.enabled) 0.78f else 0.44f
+            val ink = if (item.enabled) Pc.PanelTitle else Pc.PanelTitle.copy(alpha = 0.5f)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(36.dp)
+                    .padding(start = startPad, end = 4.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Pc.LayerRow.copy(alpha = rowAlpha))
+                    .clickable(enabled = !l.locked) { vm.editAdjustmentItem(l, item.id) }
+                    .padding(start = 10.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    item.label,
+                    color = ink,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!l.locked && items.size > 1) {
+                    AdjMiniGlyph(AdjGlyph.UP, ink.copy(alpha = if (canUp) 0.9f else 0.25f), canUp) {
+                        vm.moveAdjustmentItem(l, item.id, towardTop = true)
+                    }
+                    AdjMiniGlyph(AdjGlyph.DOWN, ink.copy(alpha = if (canDown) 0.9f else 0.25f), canDown) {
+                        vm.moveAdjustmentItem(l, item.id, towardTop = false)
+                    }
+                }
+                if (!l.locked) {
+                    AdjMiniGlyph(AdjGlyph.CLOSE, ink.copy(alpha = 0.75f), true) {
+                        vm.removeAdjustmentItem(l, item.id)
+                    }
+                }
+                Box(
+                    Modifier.size(34.dp, 36.dp).clickable(enabled = !l.locked) { vm.toggleAdjustmentItem(l, item.id) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CheckBox(item.enabled, Pc.CheckFill)
+                }
+            }
+        }
+        if (!l.locked) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(30.dp)
+                    .padding(start = startPad, end = 4.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Pc.LayerRow.copy(alpha = 0.50f))
+                    .clickable { vm.addFilterToAdjustmentLayer(l) }
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                androidx.compose.foundation.Canvas(Modifier.size(11.dp)) {
+                    val sw = 1.5.dp.toPx()
+                    val c = Pc.Accent
+                    drawLine(c, androidx.compose.ui.geometry.Offset(size.width / 2f, 0f), androidx.compose.ui.geometry.Offset(size.width / 2f, size.height), strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                    drawLine(c, androidx.compose.ui.geometry.Offset(0f, size.height / 2f), androidx.compose.ui.geometry.Offset(size.width, size.height / 2f), strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                }
+                Text(tr("Add Filter"), color = Pc.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+private enum class AdjGlyph { UP, DOWN, CLOSE }
+
+@Composable
+private fun AdjMiniGlyph(kind: AdjGlyph, color: Color, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(28.dp, 32.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.foundation.Canvas(Modifier.size(11.dp)) {
+            val sw = 1.5.dp.toPx()
+            val stroke = androidx.compose.ui.graphics.drawscope.Stroke(
+                width = sw,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                join = androidx.compose.ui.graphics.StrokeJoin.Round,
+            )
+            when (kind) {
+                AdjGlyph.UP -> {
+                    val p = androidx.compose.ui.graphics.Path().apply {
+                        moveTo(size.width * 0.15f, size.height * 0.68f)
+                        lineTo(size.width * 0.50f, size.height * 0.30f)
+                        lineTo(size.width * 0.85f, size.height * 0.68f)
+                    }
+                    drawPath(p, color = color, style = stroke)
+                }
+                AdjGlyph.DOWN -> {
+                    val p = androidx.compose.ui.graphics.Path().apply {
+                        moveTo(size.width * 0.15f, size.height * 0.32f)
+                        lineTo(size.width * 0.50f, size.height * 0.70f)
+                        lineTo(size.width * 0.85f, size.height * 0.32f)
+                    }
+                    drawPath(p, color = color, style = stroke)
+                }
+                AdjGlyph.CLOSE -> {
+                    drawLine(color, androidx.compose.ui.geometry.Offset(size.width * 0.2f, size.height * 0.2f), androidx.compose.ui.geometry.Offset(size.width * 0.8f, size.height * 0.8f), strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                    drawLine(color, androidx.compose.ui.geometry.Offset(size.width * 0.8f, size.height * 0.2f), androidx.compose.ui.geometry.Offset(size.width * 0.2f, size.height * 0.8f), strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                }
+            }
+        }
+    }
+}

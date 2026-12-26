@@ -483,6 +483,14 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                             adding = false
                             vm.pickBrushFile?.invoke()
                         }
+                        MenuItem(PcIcons.MenuPhoto, tr("From QR (Photos)")) {
+                            adding = false
+                            vm.pickBrushQrPhotos?.invoke()
+                        }
+                        MenuItem(PcIcons.MenuGrid, tr("From QR (Files)")) {
+                            adding = false
+                            vm.pickBrushQrFiles?.invoke()
+                        }
                     }
                 }
             }
@@ -1505,6 +1513,14 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                                 adding = false
                                 vm.pickBrushFile?.invoke()
                             }
+                            MenuItem(PcIcons.MenuPhoto, tr("From QR (Photos)")) {
+                                adding = false
+                                vm.pickBrushQrPhotos?.invoke()
+                            }
+                            MenuItem(PcIcons.MenuGrid, tr("From QR (Files)")) {
+                                adding = false
+                                vm.pickBrushQrFiles?.invoke()
+                            }
                         } else {
                             MenuItem(PcIcons.MenuNewSet, tr("Create new set")) {
                                 adding = false
@@ -1514,6 +1530,14 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                             MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                                 adding = false
                                 vm.pickBrushFile?.invoke()
+                            }
+                            MenuItem(PcIcons.MenuPhoto, tr("From QR (Photos)")) {
+                                adding = false
+                                vm.pickBrushQrPhotos?.invoke()
+                            }
+                            MenuItem(PcIcons.MenuGrid, tr("From QR (Files)")) {
+                                adding = false
+                                vm.pickBrushQrFiles?.invoke()
                             }
                         }
                     }

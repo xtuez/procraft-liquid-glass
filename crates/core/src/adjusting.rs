@@ -967,8 +967,29 @@ impl CanvasSession {
         opened
     }
 
+    fn adjustment_edit_item_impl(&self, layer_id: u64, item_id: u64) -> bool {
+        let adjustment = {
+            let st = self.shared.lock();
+            let lid = procraft_engine::document::LayerId(layer_id);
+            let Some(layer) = st.doc.layer(lid) else { return false };
+            if layer.kind != procraft_engine::document::LayerKind::Adjustment || st.doc.is_locked(lid) {
+                return false;
+            }
+            let stack = layer.live_adjustment_stack();
+            let Some(item) = stack.get(item_id) else { return false };
+            adjustment_from_name(&item.adjustment.kind)
+        };
+        let Some(adjustment) = adjustment else { return false };
+        self.select_layer(layer_id);
+        self.adjustment_start_inner(adjustment, Some(item_id))
+    }
+
     /// [`CanvasSession::adjustment_start`], before the trail notes it.
     fn adjustment_start_now(&self, adjustment: Adjustment) -> bool {
+        self.adjustment_start_inner(adjustment, None)
+    }
+
+    fn adjustment_start_inner(&self, adjustment: Adjustment, item_id: Option<u64>) -> bool {
         self.frames_laid_first();
         // Liquify leaves an alpha locked layer alone; the others take one layer
         use crate::layers::Blocked;
@@ -977,7 +998,10 @@ impl CanvasSession {
         }
         self.adjustment_end(true);
         // a filter layer's editor, again as it began (Reset, Undo, Apply)
-        if matches!(adjustment, Adjustment::Curves | Adjustment::GradientMap) && self.filter_layer_editor_again() {
+        if item_id.is_none()
+            && matches!(adjustment, Adjustment::Curves | Adjustment::GradientMap)
+            && self.filter_layer_editor_again()
+        {
             return true;
         }
         let is_live_adj = {
@@ -987,13 +1011,13 @@ impl CanvasSession {
         if is_live_adj && matches!(adjustment, Adjustment::Liquify | Adjustment::Clone | Adjustment::Plugin) {
             return false;
         }
-        let saved_ui = if is_live_adj {
+        let saved_ui = if is_live_adj && let Some(target_id) = item_id {
             let st = self.shared.lock();
             st.doc
                 .layer(st.doc.current())
-                .and_then(|l| l.live_adjustment())
-                .filter(|la| adjustment_from_name(&la.kind) == Some(adjustment))
-                .and_then(|la| la.ui_state)
+                .and_then(|l| l.live_adjustment_stack().get(target_id).cloned())
+                .filter(|it| adjustment_from_name(&it.adjustment.kind) == Some(adjustment))
+                .and_then(|it| it.adjustment.ui_state)
         } else {
             None
         };
@@ -1001,7 +1025,7 @@ impl CanvasSession {
             Adjustment::Liquify => self.liquify_begin(),
             Adjustment::Clone => self.clone_begin(),
             Adjustment::Plugin => return self.plugin_filter_again(),
-            _ => self.adjust_begin(),
+            _ => self.adjust_begin_with_item(item_id),
         };
         if !begun {
             return false;
@@ -1018,9 +1042,6 @@ impl CanvasSession {
             a.amount = if adjustment == Adjustment::GradientMap { 1.0 } else { 0.0 };
             a.pencil = adjustment == Adjustment::Clone;
             a.preview = false;
-            if let Some(ref ui) = saved_ui {
-                let _ = a.restore_live_ui_json(ui);
-            }
             a.hsb = [0.5; 3];
             a.brightness_contrast = [0.5; 2];
             a.black_and_white = [0.5; 6];
@@ -1051,6 +1072,10 @@ impl CanvasSession {
             a.perspective_after.clear();
             a.threshold = [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
             a.repeater = [3.0, 40.0, 0.0, 0.0, 0.0, 0.0];
+            if let Some(ref ui) = saved_ui {
+                let _ = a.restore_live_ui_json(ui);
+                a.touched = true;
+            }
             // a gradient map and a glitch show at once
             if shows_as_it_opens(adjustment) { a.redraw() } else { Redraw::None }
         });
@@ -2015,5 +2040,14 @@ impl Adjusting {
             self.repeater.copy_from_slice(&s.repeater);
         }
         Some(adj)
+    }
+}
+
+
+#[uniffi::export]
+impl CanvasSession {
+    /// Opens an existing filter item inside an adjustment layer stack for re-editing.
+    pub fn adjustment_edit_item(&self, layer_id: u64, item_id: u64) -> bool {
+        self.adjustment_edit_item_impl(layer_id, item_id)
     }
 }

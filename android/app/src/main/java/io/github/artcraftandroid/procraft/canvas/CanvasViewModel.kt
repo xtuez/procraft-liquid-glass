@@ -601,6 +601,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     var rightHanded by mutableStateOf(interfacePrefs.getBoolean(RIGHT_HANDED, false))
         private set
 
+    var bottomInterface by mutableStateOf(interfacePrefs.getBoolean(BOTTOM_INTERFACE, false))
+        private set
+
     /** How long two fingers are held before undo repeats, seconds. */
     var rapidUndoDelay by mutableFloatStateOf(interfacePrefs.getFloat(RAPID_UNDO_DELAY, 0.65f))
         private set
@@ -1659,6 +1662,11 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     fun changeRightHanded(on: Boolean) {
         rightHanded = on
         interfacePrefs.edit {putBoolean(RIGHT_HANDED, on)}
+    }
+
+    fun changeBottomInterface(on: Boolean) {
+        bottomInterface = on
+        interfacePrefs.edit { putBoolean(BOTTOM_INTERFACE, on) }
     }
 
     /** The actions panel's open tab, kept from one session to the next. */
@@ -3013,16 +3021,50 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         brought.notice?.let { message = it }
     }
 
+    /** Last known entries per folder path so stack push/pop swaps path + list atomically on Frame 0. */
+    private val folderEntriesCache = mutableMapOf<String, List<io.github.artcraftandroid.procraft.gallery.GalleryEntry>>()
+    /** Resting 1.0x window bounds of each stack cell, preserved across recompositions and section switches. */
+    val stackCellAt = mutableMapOf<String, androidx.compose.ui.geometry.Rect>()
+    private var stackNavJob: Job? = null
+
+    private fun switchStackPath(nextPath: List<io.github.artcraftandroid.procraft.gallery.Stack>) {
+        val targetDir = nextPath.lastOrNull()?.dir ?: store.root
+        val cached = folderEntriesCache[targetDir.path]
+        stackNavJob?.cancel()
+        if (cached != null) {
+            stackPath = nextPath
+            galleryEntries = cached
+            artworks = cached.filterIsInstance<Artwork>()
+            refreshGallery()
+        } else {
+            stackNavJob = viewModelScope.launch {
+                val entries = withContext(Dispatchers.IO) { store.list(targetDir) }
+                folderEntriesCache[targetDir.path] = entries
+                stackPath = nextPath
+                galleryEntries = entries
+                artworks = entries.filterIsInstance<Artwork>()
+                if (nextPath.isNotEmpty() && entries.isEmpty()) {
+                    switchStackPath(nextPath.dropLast(1))
+                }
+            }
+        }
+    }
+
     fun refreshGallery() {
         viewModelScope.launch {
             val stack = openStack
-            val entries = withContext(Dispatchers.IO) { store.list(stack?.dir ?: store.root) }
-            galleryEntries = entries
-            artworks = entries.filterIsInstance<Artwork>()
+            val targetDir = stack?.dir ?: store.root
+            val entries = withContext(Dispatchers.IO) { store.list(targetDir) }
+            folderEntriesCache[targetDir.path] = entries
+            // Ignore stale refresh if user already navigated to another stack/root
+            if ((openStack?.dir ?: store.root).path != targetDir.path) return@launch
+            if (galleryEntries != entries) {
+                galleryEntries = entries
+                artworks = entries.filterIsInstance<Artwork>()
+            }
             // an emptied stack closes one level back to its parent
             if (stack != null && entries.isEmpty()) {
-                stackPath = stackPath.dropLast(1)
-                refreshGallery()
+                switchStackPath(stackPath.dropLast(1))
             }
         }
         // the home screen's widget shows the artwork worked on last
@@ -3030,28 +3072,26 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     }
 
     fun showStack(s: io.github.artcraftandroid.procraft.gallery.Stack?) {
-        stackPath = if (s == null) {
+        val next = if (s == null) {
             emptyList()
         } else {
             val idx = stackPath.indexOfFirst { it.dir.path == s.dir.path }
             if (idx >= 0) stackPath.take(idx + 1) else stackPath + s
         }
-        refreshGallery()
+        switchStackPath(next)
     }
 
     /** Steps out one level from the currently open stack to its parent folder (or root). */
     fun popStack() {
         if (stackPath.isEmpty()) return
-        stackPath = stackPath.dropLast(1)
-        refreshGallery()
+        switchStackPath(stackPath.dropLast(1))
     }
 
     /** Jumps directly to a depth along [stackPath] (0 = Home/root, 1 = first stack, etc.). */
     fun navigateToStackDepth(depth: Int) {
         val next = stackPath.take(depth.coerceIn(0, stackPath.size))
         if (next != stackPath) {
-            stackPath = next
-            refreshGallery()
+            switchStackPath(next)
         }
     }
 
@@ -3308,7 +3348,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     private fun applyAppSettings(s: CanvasSession) {
         s.setOrientationMemory(orientationMemory)
         s.setSimplifiedUndos(interfacePrefs.getBoolean(SIMPLIFIED_UNDOS, true))
-        s.setKeepOffCanvasPaint(interfacePrefs.getBoolean(KEEP_OFF_CANVAS, false))
+        s.setKeepOffCanvasPaint(interfacePrefs.getBoolean(KEEP_OFF_CANVAS, true))
         s.setSpeedDistance(interfacePrefs.getFloat(SPEED_DISTANCE, 1f))
         s.setWideColour(wideColorAllowed())
         refreshWideColor(s)
@@ -4313,10 +4353,17 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val startPose: ZoomPose? = null,
         val startBgProgress: Float = if (opening) 0f else 1f,
         val picturePreTurned: Boolean = opening,
+        val fromStackPath: String? = null,
         val id: Long = nextId.incrementAndGet(),
     ) {
         var canvas by mutableStateOf(canvas)
         var picture by mutableStateOf(picture)
+        // Monotonic frame-clock anchor & lifecycle state owned per flight (never reset on recompose)
+        var startNs: Long = 0L
+        var durationSec: Float = 0f
+        var lastRawT: Float = 0f
+        var minParallelFade: Float = 1f
+        var landed by mutableStateOf(false)
         val livePose = LiveZoomPose()
         val flightDone = kotlinx.coroutines.CompletableDeferred<Unit>()
         val closeCoverDrawn = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -4349,12 +4396,64 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     var gallerySnapReq by mutableStateOf<kotlinx.coroutines.CompletableDeferred<Unit>?>(null)
     var gallerySnapVersion by mutableIntStateOf(0)
+    var gallerySnapUiKey by mutableStateOf("")
+    private val openIoMutex = kotlinx.coroutines.sync.Mutex()
     fun isArtworkOpen(folderName: String?): Boolean = folderName == null || artworkDir?.name == folderName
     private val lastCanvasPlace = mutableMapOf<String, CanvasPlace>()
     private var galleryRefreshJob: kotlinx.coroutines.Job? = null
 
+    private fun readSavedCanvasPlace(a: Artwork): CanvasPlace? = runCatching {
+        val winW = windowPx.width
+        val winH = windowPx.height
+        if (winW <= 1 || winH <= 1 || a.width <= 0 || a.height <= 0) return null
+        val file = File(a.dir, "last_view.json")
+        if (!file.isFile) return null
+        val obj = org.json.JSONObject(file.readText())
+        val docW = obj.optInt("doc_w", 0)
+        val docH = obj.optInt("doc_h", 0)
+        val savedW = obj.optInt("win_w", 0)
+        val savedH = obj.optInt("win_h", 0)
+        if (docW != a.width || docH != a.height || savedW <= 0 || savedH <= 0) return null
+        val cx = obj.optDouble("cx", Double.NaN).toFloat()
+        val cy = obj.optDouble("cy", Double.NaN).toFloat()
+        val rawZoom = obj.optDouble("zoom", Double.NaN).toFloat()
+        val rotation = obj.optDouble("rotation", Double.NaN).toFloat()
+        val mirrorX = obj.optBoolean("mirror_x", false)
+        if (!cx.isFinite() || !cy.isFinite() || !rawZoom.isFinite() || rawZoom <= 0f || !rotation.isFinite()) return null
+        val dw = a.width.toFloat()
+        val dh = a.height.toFloat()
+        if (cx < -dw || cx > dw * 2f || cy < -dh || cy > dh * 2f) return null
+        val sameWindow = kotlin.math.abs(winW - savedW) <= 2 && kotlin.math.abs(winH - savedH) <= 2
+        val zoomScale = if (sameWindow) {
+            1f
+        } else {
+            val oldMin = minOf(savedW, savedH).coerceAtLeast(1).toFloat()
+            val newMin = minOf(winW, winH).coerceAtLeast(1).toFloat()
+            (newMin / oldMin).coerceIn(0.25f, 4f)
+        }
+        val z = (rawZoom * zoomScale).coerceIn(0.02f, 64f)
+        val sx = if (mirrorX) -z else z
+        val sy = z
+        val cosR = kotlin.math.cos(rotation)
+        val sinR = kotlin.math.sin(rotation)
+        val dx = dw * 0.5f - cx
+        val dy = dh * 0.5f - cy
+        val centerX = winW * 0.5f + (cosR * sx) * dx + (-sinR * sy) * dy
+        val centerY = winH * 0.5f + (sinR * sx) * dx + (cosR * sy) * dy
+        CanvasPlace(
+            centre = Offset(centerX, centerY),
+            size = androidx.compose.ui.geometry.Size(dw * z, dh * z),
+            angle = rotation,
+            mirrored = mirrorX,
+        )
+    }.getOrNull()
+
     private fun approxCanvasPlace(a: Artwork): CanvasPlace {
         lastCanvasPlace[a.dir.name]?.let { return it }
+        readSavedCanvasPlace(a)?.let { saved ->
+            lastCanvasPlace[a.dir.name] = saved
+            return saved
+        }
         val winW = windowPx.width.toFloat().coerceAtLeast(1f)
         val winH = windowPx.height.toFloat().coerceAtLeast(1f)
         val cw = a.width.toFloat().coerceAtLeast(1f)
@@ -4380,33 +4479,80 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 kotlinx.coroutines.delay(50L)
             }
             if (screen == Screen.GALLERY && !hasGalleryFlights && !opening && session == null) {
-                scheduleGalleryRefreshAfterFlights()
+                refreshGallery()
             }
         }
     }
     var canvasUiReveal by mutableFloatStateOf(1f)
+    // Driven exclusively by the unified continuous spring in ZoomOverlay (0 = sharp gallery, 1 = recessed+blurred)
     var zoomBgProgress by mutableFloatStateOf(0f)
 
     fun updateClosingBgProgress() {
-        var maxBg = 0f
-        for (i in 0 until galleryFlights.size) {
-            val f = galleryFlights[i]
-            if (!f.opening && f.livePose.bgProgress > maxBg) {
-                maxBg = f.livePose.bgProgress
-            }
+        // Unified spring in ZoomOverlay owns zoomBgProgress continuously across open/close/spam.
+    }
+
+    private fun seedLivePose(z: GalleryZoom, pose: ZoomPose?) {
+        val lp = z.livePose
+        if (pose != null) {
+            lp.centerX = pose.centerX
+            lp.centerY = pose.centerY
+            lp.width = pose.width
+            lp.height = pose.height
+            lp.rotX = pose.rotX
+            lp.rotY = pose.rotY
+            lp.rotZ = pose.rotZ
+            lp.cornerPx = pose.cornerPx
+            lp.mirrorX = pose.mirrorX
+            lp.valid = true
+            return
         }
-        zoomBgProgress = maxBg
+        val odd = Math.floorMod(z.turns, 2) == 1
+        if (z.opening) {
+            val winW = windowPx.width.toFloat().coerceAtLeast(1f)
+            val winH = windowPx.height.toFloat().coerceAtLeast(1f)
+            val bgScale = 1f - 0.065f * z.startBgProgress.coerceIn(0f, 1f)
+            val baseW = (if (!z.picturePreTurned && odd) z.cell.height else z.cell.width).coerceAtLeast(1f)
+            val baseH = (if (!z.picturePreTurned && odd) z.cell.width else z.cell.height).coerceAtLeast(1f)
+            val baseTurnDeg = (Math.floorMod(z.turns, 4) * 90f)
+            lp.centerX = winW * 0.5f + (z.cell.center.x - winW * 0.5f) * bgScale
+            lp.centerY = winH * 0.5f + (z.cell.center.y - winH * 0.5f) * bgScale
+            lp.width = baseW * bgScale
+            lp.height = baseH * bgScale
+            lp.rotX = 0f
+            lp.rotY = 0f
+            lp.rotZ = if (z.picturePreTurned) 0f else baseTurnDeg
+            lp.cornerPx = 8f * density * bgScale
+            lp.mirrorX = 1f
+            lp.valid = true
+        } else {
+            val cp = z.canvas
+            val fullW = (if (z.picturePreTurned && odd) cp.size.height else cp.size.width).coerceAtLeast(1f)
+            val fullH = (if (z.picturePreTurned && odd) cp.size.width else cp.size.height).coerceAtLeast(1f)
+            val baseTurn = Math.floorMod(z.turns, 4) * (Math.PI / 2.0).toFloat()
+            var delta = cp.angle - baseTurn
+            while (delta > Math.PI) delta -= (2.0 * Math.PI).toFloat()
+            while (delta < -Math.PI) delta += (2.0 * Math.PI).toFloat()
+            val startDeg = Math.toDegrees((if (z.picturePreTurned) delta.toDouble() else (baseTurn + delta).toDouble())).toFloat()
+            lp.centerX = cp.centre.x
+            lp.centerY = cp.centre.y
+            lp.width = fullW
+            lp.height = fullH
+            lp.rotX = 0f
+            lp.rotY = 0f
+            lp.rotZ = startDeg
+            lp.cornerPx = 0f
+            lp.mirrorX = if (cp.mirrored) -1f else 1f
+            lp.valid = true
+        }
     }
 
     fun finishGalleryFlight(z: GalleryZoom) {
         galleryFlights.remove(z)
-        updateClosingBgProgress()
         if (activeOpeningFlight == null) {
             canvasUiReveal = 1f
         }
-        if (galleryFlights.isEmpty()) {
-            zoomBgProgress = 0f
-            if (screen == Screen.GALLERY) wideColorWindow = false
+        if (galleryFlights.isEmpty() && screen == Screen.GALLERY) {
+            wideColorWindow = false
         }
     }
 
@@ -4434,10 +4580,22 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         gallerySnapReq = null
 
         if (openFlight != null) {
+            if (!openFlight.livePose.valid) seedLivePose(openFlight, openFlight.startPose)
             val caughtPose = openFlight.livePose.snapshot()
-            val caughtBg = openFlight.livePose.bgProgress.coerceIn(0f, 1f)
-            galleryFlights.remove(openFlight)
+            val caughtBg = zoomBgProgress.coerceIn(0f, 1f)
+            // Enforce at most 1 flight per folderName; older closing flights keep running at 1.0x wall-clock
+            // Enforce at most 1 flight per folderName
+            val targetName = openFlight.folderName
+            if (targetName != null) {
+                galleryFlights.removeAll { it.folderName == targetName }
+            } else {
+                galleryFlights.remove(openFlight)
+            }
             if (caughtPose != null) {
+                AppLog.w(
+                    "open_perf",
+                    "flight_diag interrupt folder=$targetName startW=${caughtPose.width.toInt()} endW=${openFlight.canvas.size.width.toInt()} valid=${openFlight.livePose.valid} bg=${"%.2f".format(caughtBg)}",
+                )
                 val reverseClose = GalleryZoom(
                     cell = openFlight.cell,
                     canvas = openFlight.canvas,
@@ -4448,13 +4606,14 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                     startPose = caughtPose,
                     startBgProgress = caughtBg,
                     picturePreTurned = openFlight.picturePreTurned,
+                    fromStackPath = openFlight.fromStackPath,
                 ).apply {
                     closeCoverDrawn.complete(Unit)
                     livePose.bgProgress = caughtBg
+                    seedLivePose(this, caughtPose)
                 }
                 galleryFlights.add(reverseClose)
             }
-            updateClosingBgProgress()
         }
 
         canvasUiReveal = 1f
@@ -4476,6 +4635,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (key != null) closingTidyLatches[key] = latch
             viewModelScope.launch(Dispatchers.IO) {
                 try {
+                    // Tunggu beberapa frame agar backdrop solid galeri menutup hole SurfaceView sebelum Vulkan dilepas
+                    kotlinx.coroutines.delay(80L)
                     runCatching { s.stopAutosave() }
                     runCatching { s.releaseCanvas() }
                     runCatching { lapse?.close() }
@@ -4509,6 +4670,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     /** The gallery's grid, kept so it is where it was when the gallery comes back. */
     val galleryGrid = androidx.compose.foundation.lazy.grid.LazyGridState()
+    var activeGalleryGrid by mutableStateOf(galleryGrid)
+    var galleryHostOrigin: Offset = Offset.Zero
+    val visibleThumbKeys: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
 
     /** The window's size in pixels, as the gallery last saw it. */
     var windowPx = androidx.compose.ui.unit.IntSize(1, 1)
@@ -4615,29 +4779,44 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
         // Non-blocking 1-frame GPU snapshot of the live gallery (drawn in the very same frame)
         val snap = if (cell != null) kotlinx.coroutines.CompletableDeferred<Unit>().also { gallerySnapReq = it } else null
+        val approxPlace = if (cell != null) approxCanvasPlace(a) else null
+        val isZoomedTarget = approxPlace != null && run {
+            val winW = windowPx.width.toFloat().coerceAtLeast(1f)
+            val winH = windowPx.height.toFloat().coerceAtLeast(1f)
+            val cw = a.width.toFloat().coerceAtLeast(1f)
+            val ch = a.height.toFloat().coerceAtLeast(1f)
+            val odd = Math.floorMod(a.turns, 2) == 1
+            val fitScale = minOf(winW / (if (odd) ch else cw), winH / (if (odd) cw else ch)).coerceAtLeast(0.01f)
+            (approxPlace.size.width / cw) > fitScale * 1.15f
+        }
         val quickPic = if (cell != null) {
-            io.github.artcraftandroid.procraft.ui.peekShownThumbnail(a.thumbnail.path)
-                ?: cachedGalleryThumbnail(a)
-                ?: io.github.artcraftandroid.procraft.ui.PreviewCache.peekMem(a)
+            if (isZoomedTarget) {
+                io.github.artcraftandroid.procraft.ui.PreviewCache.peekMem(a)
+                    ?: io.github.artcraftandroid.procraft.ui.peekShownThumbnail(a.thumbnail.path)
+                    ?: cachedGalleryThumbnail(a)
+            } else {
+                io.github.artcraftandroid.procraft.ui.peekShownThumbnail(a.thumbnail.path)
+                    ?: cachedGalleryThumbnail(a)
+                    ?: io.github.artcraftandroid.procraft.ui.PreviewCache.peekMem(a)
+            }
         } else {
             null
         }
 
         // Launch the 3D opening flight IMMEDIATELY (0ms) so rapid spam taps never hitch waiting for IO
         val launchedFlight: GalleryZoom? = if (cell != null) {
-            val caught = galleryFlights.lastOrNull { !it.opening && it.folderName == a.dir.name }
+            // Never speed up or cancel other closing cards; ignore already-landed parked cards
+            val caught = galleryFlights.lastOrNull { it.folderName == a.dir.name && !it.landed }
+            if (caught != null && !caught.livePose.valid) seedLivePose(caught, caught.startPose)
             val caughtPose = caught?.livePose?.snapshot()
             val inheritedBg = zoomBgProgress.coerceIn(0f, 1f)
-            if (caught != null) {
-                galleryFlights.remove(caught)
-                updateClosingBgProgress()
-            }
+            galleryFlights.removeAll { it.folderName == a.dir.name }
             val openPic = if (caughtPose != null && caught?.picture != null) caught.picture else quickPic
             val preTurned = if (caughtPose != null && caught?.picture != null) caught.picturePreTurned else true
             canvasUiReveal = 0f
             GalleryZoom(
                 cell = cell,
-                canvas = approxCanvasPlace(a),
+                canvas = approxPlace ?: approxCanvasPlace(a),
                 opening = true,
                 picture = openPic,
                 turns = a.turns,
@@ -4645,8 +4824,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 startPose = caughtPose,
                 startBgProgress = inheritedBg,
                 picturePreTurned = preTurned,
+                fromStackPath = openStack?.dir?.path,
             ).apply {
                 livePose.bgProgress = inheritedBg
+                seedLivePose(this, caughtPose)
                 galleryFlights.add(this)
             }
         } else {
@@ -4655,6 +4836,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         }
 
         viewModelScope.launch {
+            // 75ms head-start debounce: 3D opening flight starts at 0ms, while instant spam-cancels never hit Rust/disk
+            kotlinx.coroutines.delay(50L)
+            if (openGeneration.get() != myGen) return@launch
             if (!anyway && withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.openingEndedApp(a.dir.path) }) {
                 if (openGeneration.get() != myGen) return@launch
                 val end = withContext(Dispatchers.IO) { howOpeningEnded(a.dir) }
@@ -4667,31 +4851,50 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 // Only wait if this exact same folder is still releasing its prior session
                 closingTidyLatches[a.dir.path]?.await()
                 if (openGeneration.get() != myGen) return@withContext null
-                runCatching {
-                    syncDiskCache(refreshStats = false)
-                    val sess = CanvasSession.open(a.dir.path)
+                openIoMutex.withLock {
                     if (openGeneration.get() != myGen) {
-                        runCatching { sess.stopAutosave() }
-                        runCatching { sess.releaseCanvas() }
-                        return@runCatching null
-                    }
-                    val isPlugin = sess.pluginKind() != null
-                    loadBrushes(sess)
-                    if (openGeneration.get() != myGen) {
-                        runCatching { sess.stopAutosave() }
-                        runCatching { sess.releaseCanvas() }
-                        return@runCatching null
-                    }
-                    if (isPlugin) {
-                        sess.openPluginArtwork(plugins)
-                    }
-                    val m = sess.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
-                    val pic = quickPic ?: if (cell != null) {
-                        runCatching { android.graphics.BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }.getOrNull()
-                    } else {
                         null
+                    } else {
+                        runCatching {
+                            syncDiskCache(refreshStats = false)
+                            val sess = CanvasSession.open(a.dir.path)
+                            if (openGeneration.get() != myGen) {
+                                runCatching { sess.stopAutosave() }
+                                runCatching { sess.releaseCanvas() }
+                                return@runCatching null
+                            }
+                            // Tunda 16ms (di atas delay 50ms awal) agar preload menang dari surfaceChanged & tetap paralel
+                            val tOpenDone = android.os.SystemClock.elapsedRealtime()
+                            AppLog.w("open_perf", "session open ok: ${a.dir.name} at +${tOpenDone}ms")
+                            viewModelScope.launch(Dispatchers.IO) {
+                                kotlinx.coroutines.delay(16L)
+                                if (openGeneration.get() == myGen) {
+                                    val tPre0 = android.os.SystemClock.elapsedRealtime()
+                                    runCatching { sess.preloadCanvas() }
+                                    AppLog.w("open_perf", "preloadCanvas done: ${android.os.SystemClock.elapsedRealtime() - tPre0}ms")
+                                }
+                            }
+                            val isPlugin = sess.pluginKind() != null
+                            val tBr0 = android.os.SystemClock.elapsedRealtime()
+                            loadBrushes(sess)
+                            AppLog.w("open_perf", "loadBrushes done: ${android.os.SystemClock.elapsedRealtime() - tBr0}ms")
+                            if (openGeneration.get() != myGen) {
+                                runCatching { sess.stopAutosave() }
+                                runCatching { sess.releaseCanvas() }
+                                return@runCatching null
+                            }
+                            if (isPlugin) {
+                                sess.openPluginArtwork(plugins)
+                            }
+                            val m = sess.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+                            val pic = quickPic ?: if (cell != null) {
+                                runCatching { android.graphics.BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }.getOrNull()
+                            } else {
+                                null
+                            }
+                            Triple(sess, canvasPlace(sess, m), pic)
+                        }
                     }
-                    Triple(sess, canvasPlace(sess, m), pic)
                 }
             }
             if (gallerySnapReq === snap) gallerySnapReq = null
@@ -4711,6 +4914,13 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             opened.onSuccess { triple ->
                 if (triple == null) return@onSuccess
                 val (sess, exact, pic) = triple
+                val prevPlace = lastCanvasPlace[a.dir.name]
+                if (prevPlace != null && (kotlin.math.abs(prevPlace.size.width - exact.size.width) > 40f || kotlin.math.abs(prevPlace.centre.x - exact.centre.x) > 40f)) {
+                    AppLog.w(
+                        "open_perf",
+                        "flight_diag exact_delta folder=${a.dir.name} approxW=${prevPlace.size.width.toInt()} exactW=${exact.size.width.toInt()} valid=${launchedFlight?.livePose?.valid}",
+                    )
+                }
                 lastCanvasPlace[a.dir.name] = exact
                 if (launchedFlight != null && launchedFlight in galleryFlights) {
                     launchedFlight.canvas = exact
@@ -4719,13 +4929,6 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                     }
                 }
                 start(sess, a.dir, brushesLoaded = true)
-                // Defer preloadCanvas briefly so rapid open->Back spam never wastes CPU/RAM
-                viewModelScope.launch(Dispatchers.IO) {
-                    kotlinx.coroutines.delay(75L)
-                    if (openGeneration.get() == myGen && session === sess) {
-                        runCatching { sess.preloadCanvas() }
-                    }
-                }
                 then?.invoke()
             }.onFailure {
                 if (launchedFlight != null) {
@@ -5071,6 +5274,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private set
 
     /** The open artwork is being saved to leave it. */
+    val isLeaving: Boolean get() = leaving
     private var leaving = false
 
     /**
@@ -5098,8 +5302,24 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         leaving = true
         closingSaves.incrementAndGet()
         viewModelScope.launch {
-            val outcome = try {
-                withContext(Dispatchers.IO) { s.saveToLeave(dir.path) }
+            val (outcome, capturedPic) = try {
+                withContext(Dispatchers.IO) {
+                    val out = s.saveToLeave(dir.path)
+                    val pic = if (out is io.github.artcraftandroid.procraft.core.Leaving.Left || out is io.github.artcraftandroid.procraft.core.Leaving.Lost) {
+                        runCatching {
+                            s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
+                                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(
+                                    Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888),
+                                )
+                                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                                bitmap.asImageBitmap()
+                            }
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    out to pic
+                }
             } finally {
                 closingSaves.decrementAndGet()
                 leaving = false
@@ -5108,7 +5328,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             when (outcome) {
                 is io.github.artcraftandroid.procraft.core.Leaving.Left -> {
                     told(Result.success(true))
-                    leave(s, dir, saved = true, then)
+                    leave(s, dir, saved = true, then, preCapturedPicture = capturedPic)
                 }
                 is io.github.artcraftandroid.procraft.core.Leaving.Stays -> {
                     // still open: its time counts again, and the person chooses
@@ -5118,7 +5338,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 is io.github.artcraftandroid.procraft.core.Leaving.Lost -> {
                     // the graphics stopped: nothing more can be saved, nor would staying save it; left
                     // as last saved (its folder never written over), and said so once
-                    leave(s, dir, saved = false, then)
+                    leave(s, dir, saved = false, then, preCapturedPicture = capturedPic)
                     message = outcome.message
                 }
             }
@@ -5144,27 +5364,34 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * without saving, then [then]. Its memory is let go, and the frames it recorded made into one
      * more video (only once saved: the storage full, they stay pictures).
      */
-    private fun leave(s: CanvasSession, dir: File?, saved: Boolean, then: (() -> Unit)?) {
+    private fun leave(
+        s: CanvasSession,
+        dir: File?,
+        saved: Boolean,
+        then: (() -> Unit)?,
+        preCapturedPicture: ImageBitmap? = null,
+    ) {
         strokeSound.follow(null, false)
         s.detachProjection()
-        // the gallery zooms out of the artwork's cell, the canvas fading away over it; the cell as
-        // it will show, turned as the canvas is left
-        val turns = s.shownTurns().toInt()
+        // Gallery thumbnails stay upright (0°); closePlace carries the actual view angle for the closing animation
+        val turns = 0
         val cell = dir?.let { d ->
             val info = s.info()
             val shown = Artwork(d, "", info.width.toInt(), info.height.toInt(), 0, turns)
             thumbBoxAt[d.name]?.let { io.github.artcraftandroid.procraft.ui.fittedIn(it, shown.ratio) } ?: thumbAt[d.name]
         }
-        // the canvas as it is left: what the gallery zooms out of, and once saved the artwork's thumbnail until its file
-        // is read (unturned: a thumbnail is turned as it shows)
         val meanwhile = saved && dir != null && turns == 0
-        val picture = if (cell == null && !meanwhile) null else s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
+        val picture = preCapturedPicture ?: if (cell == null && !meanwhile) null else s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
             val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
             bitmap.asImageBitmap()
         }
         val closePlace = canvasPlace(s, s.viewMatrix())
         if (dir != null) lastCanvasPlace[dir.name] = closePlace
+        AppLog.w(
+            "open_perf",
+            "flight_diag leave folder=${dir?.name} closeW=${closePlace.size.width.toInt()} cellW=${cell?.width?.toInt()} hadOpenFlight=${activeOpeningFlight != null}",
+        )
         val closeZoom = cell?.let { c ->
             GalleryZoom(
                 cell = c,
@@ -5174,14 +5401,15 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 turns = turns,
                 folderName = dir?.name,
                 picturePreTurned = false,
+                fromStackPath = openStack?.dir?.path,
             ).apply {
                 livePose.bgProgress = 1f
+                seedLivePose(this, null)
             }
         }
         if (closeZoom != null) {
             galleryFlights.removeAll { it.opening }
             galleryFlights.add(closeZoom)
-            updateClosingBgProgress()
         }
         if (meanwhile && picture != null) io.github.artcraftandroid.procraft.ui.showThumbnailMeanwhile(File(dir, "thumbnail.png").path, picture)
         fun completeLeave() {
@@ -5227,24 +5455,22 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                                     latch.complete(Unit)
                                     if (key != null) closingTidyLatches.remove(key, latch)
                                 }
-                                if (saved) {
-                                    val win = windowPx
-                                    viewModelScope.launch(Dispatchers.IO) {
-                                        kotlinx.coroutines.delay(450)
-                                        if (session == null && !opening) {
-                                            dir?.let { io.github.artcraftandroid.procraft.ui.PreviewCache.warmDir(it, maxOf(win.width, win.height)) }
-                                        }
-                                    }
-                                }
+                                // Preview cache sudah ditulis langsung saat save_into(); hindari offscreen Vulkan canvas ganda (OOM)
                             }
                         },
                     )
                 } finally {
                     closingSaves.decrementAndGet()
                 }
-                galleryVersion++
-                refreshGallery()
-                galleryOpened()
+                // Wait until spam flights settle so IO scans & galleryVersion++ never hitch mid-animation
+                while (hasGalleryFlights || opening || session != null || zoomBgProgress > 0.01f) {
+                    kotlinx.coroutines.delay(50L)
+                }
+                if (screen == Screen.GALLERY && !hasGalleryFlights && !opening && session == null) {
+                    galleryVersion++
+                    refreshGallery()
+                    galleryOpened()
+                }
             }
             then?.invoke()
 
@@ -5677,6 +5903,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         s.setSelectionVisibility(selectionVisibility)
         s.setPourSource(pourSource)
         s.setPourExpand(dropExpand)
+        s.setPourGap(dropGap)
         s.setBrushScaling(brushOnScreen)
         s.setLightInterface(lightInterface)
         s.setInterfaceSize(interfaceShown)
@@ -5743,8 +5970,24 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         applyColor()
         readSliders()
         refresh(visualChanged = false)
-        brushSets = s.brushLibrary()
-        readLibraries()
+        val deferredBrushLoad = activeOpeningFlight != null
+        if (deferredBrushLoad) {
+            viewModelScope.launch {
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                while (activeOpeningFlight != null && session === s &&
+                    android.os.SystemClock.elapsedRealtime() - startedAt < 900L
+                ) {
+                    kotlinx.coroutines.delay(35L)
+                }
+                if (session === s) {
+                    brushSets = s.brushLibrary()
+                    readLibraries()
+                }
+            }
+        } else {
+            brushSets = s.brushLibrary()
+            readLibraries()
+        }
         currentBrush = s.currentBrush()
         screen = Screen.CANVAS
         // with the canvas shown (before, the sound had no canvas to follow and stayed off until
@@ -6372,6 +6615,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     }
 
     /** The drawing guide on as [kind], or off if it already is that. */
+    fun toggleGuideOption(kind: GuideType) = toggleGuideKind(kind)
+
     private fun toggleGuideKind(kind: GuideType) {
         val g = guide
         if (g?.on == true && g.kind == kind) {
@@ -7076,12 +7321,24 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     /** The canvas's size, pixels. */
     fun canvasSize(): Pair<Int, Int> = session?.info()?.let { it.width.toInt() to it.height.toInt() } ?: (0 to 0)
 
+    private var cropDidTransform = false
+
     fun beginCrop() = startCrop(reset = false)
 
-    /** Reset: as Crop and Resize starts, but snapping stays as it is. */
-    fun resetCrop() = startCrop(reset = true)
+    /** Reset: as Crop and Resize starts (reverting in-session rotates/flips), keeping snapping as it is. */
+    fun resetCrop() {
+        val hadTransform = cropDidTransform
+        startCrop(reset = true)
+        if (hadTransform) {
+            thumbnails.clear()
+            thumbnailVersions.clear()
+            refresh()
+            if (layersShown) refreshThumbnails()
+        }
+    }
 
     private fun startCrop(reset: Boolean) {
+        cropDidTransform = false
         closePanels()
         val (w, _) = canvasSize()
         if (w == 0) return
@@ -7091,6 +7348,35 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         followView()
         readCrop()
         cropSettingsOpen = false
+    }
+
+    fun cropRotateQuarter(clockwise: Boolean) {
+        val s = session ?: return
+        val ok = s.cropRotateQuarter(clockwise)
+        s.takeFailure()?.let { showNotice(it, warning = true) }
+        if (ok) {
+            cropDidTransform = true
+            thumbnails.clear()
+            thumbnailVersions.clear()
+            refresh()
+            refreshView()
+            readCrop()
+            if (layersShown) refreshThumbnails()
+        }
+    }
+
+    fun cropFlip(horizontal: Boolean) {
+        val s = session ?: return
+        val ok = s.cropFlip(horizontal)
+        if (ok) {
+            cropDidTransform = true
+            thumbnails.clear()
+            thumbnailVersions.clear()
+            refresh()
+            refreshView()
+            readCrop()
+            if (layersShown) refreshThumbnails()
+        }
     }
 
     /** The canvas's touches moved the crop's frame or let it go (they drag it; two fingers move the canvas with it). */
@@ -7127,12 +7413,20 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (cropRect == null) return
         cropRect = null
         cropSettingsOpen = false
+        val hadTransform = cropDidTransform
+        cropDidTransform = false
         val s = session ?: return
         // either way the canvas is fitted to the screen again: cancelled, growing back into place
         val changed = s.cropEnd(keep)
         // a crop the GPU couldn't make: the canvas is as it was, and says so
         s.takeFailure()?.let { showNotice(it, warning = true) }
         if (!keep) {
+            if (hadTransform) {
+                thumbnails.clear()
+                thumbnailVersions.clear()
+                refresh()
+                if (layersShown) refreshThumbnails()
+            }
             refreshView()
             followView()
             return
@@ -7654,12 +7948,57 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * The look of the letters chosen changed by [change] (theirs alone); with only a caret, the look
      * of what is typed there next.
      */
+    /** When true, font/style changes apply to the entire text instead of only the current selection. */
+    var textStyleApplyAll by mutableStateOf(false)
+
     fun restyleText(change: TextStyleChange) {
-        val (start, end) = textChosen()
+        val (start, end) = if (textStyleApplyAll) {
+            0u to textIndexFromUtf16(textField.text, textField.text.length.toUInt())
+        } else {
+            textChosen()
+        }
         val now = session?.textRestyle(start, end, change) ?: return
         textInfo = now
         renderText()
         refreshTextLook()
+    }
+
+    fun selectTextRange(start: Int, end: Int) {
+        val t = textField.text
+        val a = start.coerceIn(0, t.length)
+        val b = end.coerceIn(0, t.length)
+        changeTextField(TextFieldValue(t, TextRange(minOf(a, b), maxOf(a, b))))
+    }
+
+    fun applyTextFillColor(r: Float, g: Float, b: Float) {
+        val s = session ?: return
+        val (selStart, selEnd) = textChosen()
+        if (textStyleApplyAll || selStart == selEnd) {
+            val end = textIndexFromUtf16(textField.text, textField.text.length.toUInt())
+            s.textSelect(0u, end)
+            s.setColor(r, g, b)
+            val latest = s.editingText()?.let(s::layerText) ?: textInfo ?: return
+            textInfo = s.setText(latest.copy(r = r, g = g, b = b, fillEnabled = true))
+            if (selStart != selEnd) s.textSelect(selStart, selEnd)
+        } else {
+            s.textSelect(selStart, selEnd)
+            s.setColor(r, g, b)
+            val latest = s.editingText()?.let(s::layerText) ?: textInfo ?: return
+            textInfo = if (!latest.fillEnabled) s.setText(latest.copy(fillEnabled = true)) else latest
+        }
+        renderText()
+        refreshTextLook()
+    }
+
+    fun selectAllText() {
+        val t = textField.text
+        changeTextField(TextFieldValue(t, TextRange(0, t.length)))
+    }
+
+    fun textOffsetAt(windowPos: Offset): Int? {
+        val info = textInfo ?: return null
+        val p = windowToCanvas(windowPos) ?: return null
+        return TextRenderer.offsetAt(info, p.x, p.y)
     }
 
     /** The text as it was when the style sheet opened, for its Cancel. */
@@ -7681,12 +8020,40 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     private val systemClipboard get() = getApplication<Application>().getSystemService(android.content.ClipboardManager::class.java)
 
+    val clipboardHistory = androidx.compose.runtime.mutableStateListOf<String>()
+
+    private fun recordClipboard(text: String) {
+        if (text.isEmpty()) return
+        clipboardHistory.remove(text)
+        clipboardHistory.add(0, text)
+        while (clipboardHistory.size > 15) clipboardHistory.removeAt(clipboardHistory.lastIndex)
+    }
+
+    fun currentClipboardItems(): List<String> {
+        val out = ArrayList<String>()
+        runCatching {
+            val clip = systemClipboard?.primaryClip
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    val txt = runCatching { clip.getItemAt(i)?.coerceToText(getApplication())?.toString() }.getOrNull()
+                    if (!txt.isNullOrEmpty() && txt !in out) out.add(txt)
+                }
+            }
+        }
+        for (h in clipboardHistory) {
+            if (h.isNotEmpty() && h !in out) out.add(h)
+        }
+        return out
+    }
+
     /** Copies the selected text (all of it if none is), and with [cut] takes it out. */
     fun copyText(cut: Boolean) {
         val v = textField
-        val sel = if (v.selection.collapsed) TextRange(0, v.text.length) else v.selection
+        val len = v.text.length
+        val sel = if (v.selection.collapsed) TextRange(0, len) else TextRange(v.selection.min.coerceIn(0, len), v.selection.max.coerceIn(0, len))
         val part = v.text.substring(sel.min, sel.max)
         if (part.isEmpty()) return
+        recordClipboard(part)
         // a system clipboard that refuses it: the words stay where they are, cut or not
         if (runCatching { systemClipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Text", part)) }.isFailure) {
             showNotice(tr("The system clipboard didn't take the text."), warning = true)
@@ -7695,12 +8062,22 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (cut) changeTextField(TextFieldValue(v.text.removeRange(sel.min, sel.max), TextRange(sel.min)))
     }
 
+    /** Safely puts [add] in place of the current selection. */
+    fun pasteTextString(add: String) {
+        if (add.isEmpty()) return
+        val v = textField
+        val len = v.text.length
+        val s0 = v.selection.min.coerceIn(0, len)
+        val e0 = v.selection.max.coerceIn(s0, len)
+        val text = v.text.replaceRange(s0, e0, add)
+        val nextPos = (s0 + add.length).coerceIn(0, text.length)
+        changeTextField(TextFieldValue(text, TextRange(nextPos)))
+    }
+
     /** Puts the copied text in place of the selection. */
     fun pasteText() {
-        val add = runCatching { systemClipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(getApplication())?.toString() }.getOrNull() ?: return
-        val v = textField
-        val text = v.text.replaceRange(v.selection.min, v.selection.max, add)
-        changeTextField(TextFieldValue(text, TextRange(v.selection.min + add.length)))
+        val add = currentClipboardItems().firstOrNull() ?: return
+        pasteTextString(add)
     }
 
     /** Copies a font file into the app and offers it (the core keeps it); the text being edited takes it. */
@@ -8339,6 +8716,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * system ended the app while the picker was up and started it again.
      */
     var pickBrushFile: (() -> Unit)? = null
+    var pickBrushQrPhotos: (() -> Unit)? = null
+    var pickBrushQrFiles: (() -> Unit)? = null
 
     /**
      * Prefs' Pocket / Full: the switch to the phone interface, given by the activity (an app with
@@ -8409,6 +8788,215 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             }.getOrElse { "import refused, from $from: \"$name\"; tried ${tried.joinToString()}; $why (its facts unread: $it)" } // i18n: literal
         }
         AppLog.w("import", line)
+    }
+
+    fun importBrushesBatch(uris: List<android.net.Uri>, from: String = "the brush library's Import (picker)") { // i18n: literal (where it came from, for the log)
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importBrushes(uris[0], from)
+            return
+        }
+        viewModelScope.launch {
+            if (importBusy || exportShown != null) return@launch
+            val notices = mutableListOf<String>()
+            for ((idx, uri) in uris.withIndex()) {
+                val name = withContext(Dispatchers.IO) { fileName(uri) } ?: "Brush ${idx + 1}"
+                importNotice = null
+                val made = withImportCard("$name (${idx + 1}/${uris.size})") { importBrushesFrom(uri, name, from) }
+                if (made != null) {
+                    importNotice?.let { n ->
+                        if (n.first != null) tellImport(n) else notices.add(n.second)
+                    }
+                }
+                importNotice = null
+                if (importCancelled) break
+            }
+            if (notices.isNotEmpty()) message = notices.last()
+        }
+    }
+
+    /** Direct plugin-free ibisPaint QR brush import (supports multi-image, WebP/HEIC/BMP/GIF, and ZIP of QR images). */
+    fun importIbisQrUris(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            if (importBusy || exportShown != null) return@launch
+            val label = if (uris.size == 1) {
+                withContext(Dispatchers.IO) { fileName(uris[0]) } ?: "ibisPaint QR"
+            } else {
+                "ibisPaint QR (${uris.size})"
+            }
+            importNotice = null
+            val made = withImportCard(label) { importIbisQrFrom(uris) }
+            if (made != null) importNotice?.let { tellImport(it) }
+            importNotice = null
+        }
+    }
+
+    private suspend fun importIbisQrFrom(uris: List<android.net.Uri>) {
+        val app = getApplication<Application>()
+        val s = session
+        if (s == null) {
+            message = tr("Open a canvas to import QR brushes.")
+            return
+        }
+        val tempFiles = mutableListOf<File>()
+        val reading = io.github.artcraftandroid.procraft.core.BrushFileReading()
+        try {
+            val (preparedFiles, setName) = withContext(Dispatchers.IO) {
+                val out = mutableListOf<File>()
+                var firstStem: String? = null
+                var seq = 0
+
+                fun saveImageBytes(bytes: ByteArray) {
+                    if (out.size >= 64 || bytes.isEmpty()) return
+                    val isPng = bytes.size >= 4 &&
+                        bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+                        bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+                    val isJpg = bytes.size >= 3 &&
+                        bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() &&
+                        bytes[2] == 0xFF.toByte()
+                    if (isPng || isJpg) {
+                        val f = File(app.cacheDir, "ibis-qr-${System.nanoTime()}-${seq++}.${if (isPng) "png" else "jpg"}")
+                        f.writeBytes(bytes)
+                        out.add(f)
+                        return
+                    }
+                    // Convert WebP/HEIC/BMP/GIF onto opaque white PNG so core decode_picture reads it cleanly
+                    val decoded = runCatching {
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    }.getOrNull() ?: return
+                    val flat = runCatching {
+                        val target = android.graphics.Bitmap.createBitmap(
+                            decoded.width.coerceAtLeast(1),
+                            decoded.height.coerceAtLeast(1),
+                            android.graphics.Bitmap.Config.ARGB_8888,
+                        )
+                        val c = android.graphics.Canvas(target)
+                        c.drawColor(android.graphics.Color.WHITE)
+                        c.drawBitmap(decoded, 0f, 0f, null)
+                        target
+                    }.getOrNull()
+                    decoded.recycle()
+                    if (flat != null) {
+                        val f = File(app.cacheDir, "ibis-qr-${System.nanoTime()}-${seq++}.png")
+                        runCatching {
+                            f.outputStream().use { fos ->
+                                flat.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos)
+                            }
+                            out.add(f)
+                        }
+                        flat.recycle()
+                    }
+                }
+
+                for (uri in uris) {
+                    if (importCancelled || out.size >= 64) break
+                    val fname = fileName(uri)
+                    if (firstStem == null && !fname.isNullOrBlank()) {
+                        firstStem = fname.substringBeforeLast('.').trim().takeIf { it.isNotEmpty() }
+                    }
+                    val raw = runCatching {
+                        app.contentResolver.openInputStream(uri)?.use { input ->
+                            val buf = java.io.ByteArrayOutputStream()
+                            val chunk = ByteArray(16 * 1024)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(chunk)
+                                if (n <= 0) break
+                                total += n
+                                if (total > 64 * 1024 * 1024) return@use null
+                                buf.write(chunk, 0, n)
+                            }
+                            buf.toByteArray()
+                        }
+                    }.getOrNull() ?: continue
+
+                    val isZip = raw.size >= 4 &&
+                        raw[0] == 0x50.toByte() && raw[1] == 0x4B.toByte() &&
+                        raw[2] == 0x03.toByte() && raw[3] == 0x04.toByte()
+                    if (isZip) {
+                        runCatching {
+                            java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(raw)).use { zis ->
+                                while (out.size < 64 && !importCancelled) {
+                                    val entry = zis.nextEntry ?: break
+                                    val lower = entry.name.lowercase(java.util.Locale.US)
+                                    val okExt = lower.endsWith(".png") || lower.endsWith(".jpg") ||
+                                        lower.endsWith(".jpeg") || lower.endsWith(".webp") ||
+                                        lower.endsWith(".bmp") || lower.endsWith(".gif")
+                                    if (!entry.isDirectory && !lower.contains("__macosx") && okExt) {
+                                        val buf = java.io.ByteArrayOutputStream()
+                                        val chunk = ByteArray(16 * 1024)
+                                        var entryBytes = 0
+                                        var ok = true
+                                        while (true) {
+                                            val n = zis.read(chunk)
+                                            if (n <= 0) break
+                                            entryBytes += n
+                                            if (entryBytes > 32 * 1024 * 1024) {
+                                                ok = false
+                                                break
+                                            }
+                                            buf.write(chunk, 0, n)
+                                        }
+                                        if (ok) saveImageBytes(buf.toByteArray())
+                                    }
+                                    zis.closeEntry()
+                                }
+                            }
+                        }
+                    } else {
+                        saveImageBytes(raw)
+                    }
+                }
+                val label = if (uris.size == 1 && firstStem != null) firstStem else "ibisPaint QR"
+                out to label
+            }
+            tempFiles.addAll(preparedFiles)
+            if (importCancelled) {
+                message = IMPORT_CANCELLED
+                return
+            }
+            if (tempFiles.isEmpty()) {
+                message = tr("No readable QR images were selected.")
+                return
+            }
+            val from = importStep
+            val following = viewModelScope.launch {
+                while (true) {
+                    if (importCancelled) reading.cancel()
+                    importStep = from + (1f - from) * reading.progress()
+                    kotlinx.coroutines.delay(EXPORT_POLL_MS)
+                }
+            }
+            val read = try {
+                withContext(Dispatchers.Default) {
+                    runCatching {
+                        io.github.artcraftandroid.procraft.core.readIbisQrFiles(
+                            tempFiles.map { it.path },
+                            setName,
+                            reading,
+                        )
+                    }.onFailure { AppLog.e("ProCraft", "reading ibisPaint QR brushes", it) }.getOrNull()
+                }
+            } finally {
+                following.cancel()
+            }
+            if (importCancelled) {
+                read?.destroy()
+                message = IMPORT_CANCELLED
+                return
+            }
+            if (read == null) {
+                message = reading.notice() ?: tr("No brush QR codes could be read in this picture.")
+                return
+            }
+            importNotice = noticeOf(reading)
+            brushesRead += read
+            addBrushesRead()
+        } finally {
+            reading.destroy()
+            withContext(Dispatchers.IO) { tempFiles.forEach { runCatching { it.delete() } } }
+        }
     }
 
     fun importBrushes(uri: android.net.Uri, from: String = "the brush library's Import (picker)") { // i18n: literal (where it came from, for the log)
@@ -11144,6 +11732,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private set
     var dropExpand by mutableFloatStateOf(transformPrefs.getFloat(DROP_EXPAND, 0f).coerceIn(0f, 10f))
         private set
+    var dropGap by mutableFloatStateOf(transformPrefs.getFloat(DROP_GAP, 0f).coerceIn(0f, 11f))
+        private set
 
     /** Whether the threshold is being slid: its row shows under the band. */
     var dropSliding by mutableStateOf(false)
@@ -11435,6 +12025,13 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         dropExpand = p
         transformPrefs.edit { putFloat(DROP_EXPAND, p) }
         session?.setPourExpand(p)
+    }
+
+    fun changeDropGap(pixels: Float) {
+        val p = pixels.coerceIn(0f, 11f)
+        dropGap = p
+        transformPrefs.edit { putFloat(DROP_GAP, p) }
+        session?.setPourGap(p)
     }
 
     /** A fill a plugin is finishing, on a thread of its own: nothing is touched until it is done. */
@@ -12199,7 +12796,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     fun addAdjustmentLayer() = addEmptyLayer(adjustment = true)
 
-    private fun addEmptyLayer(adjustment: Boolean) {
+    fun addAdjustmentLayerWith(a: io.github.artcraftandroid.procraft.core.Adjustment) = addEmptyLayer(adjustment = true) { startAdjustment(a) }
+
+    private fun addEmptyLayer(adjustment: Boolean, onAdded: (() -> Unit)? = null) {
         val s = session ?: return
         viewModelScope.launch {
             layerMutex.withLock {
@@ -12238,7 +12837,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 hasSelection = res.hasSelection
                 if (animation != null) refreshAnimation()
 
-                if (adjustment) panel = Panel.ADJUSTMENTS
+                if (onAdded != null) onAdded() else if (adjustment) panel = Panel.ADJUSTMENTS
             }
         }
     }
@@ -12280,6 +12879,138 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         liquifyPopup = 0
         readAdjust()
         refresh()
+    }
+
+    fun editAdjustmentItem(l: LayerInfo, itemId: ULong) {
+        val s = session ?: return
+        if (l.locked) return
+        switchModes(ModeButton.Adjustment)
+        if (panel == Panel.ADJUSTMENTS) panelFading = true
+        panel = Panel.NONE
+        if (!s.adjustmentEditItem(l.id, itemId)) return
+        adjustModesOpen = false
+        liquifyPopup = 0
+        readAdjust()
+        refresh()
+    }
+
+    fun addFilterToAdjustmentLayer(l: LayerInfo) {
+        if (l.locked) return
+        if (!l.current) selectLayer(l.id)
+        panel = Panel.ADJUSTMENTS
+    }
+
+    fun toggleAdjustmentItem(l: LayerInfo, itemId: ULong) {
+        val s = session ?: return
+        if (l.locked) return
+        updateLayersState(
+            layers.map { row ->
+                if (row.id == l.id) {
+                    row.copy(
+                        adjustmentItems = row.adjustmentItems.map { item ->
+                            if (item.id == itemId) item.copy(enabled = !item.enabled) else item
+                        },
+                    )
+                } else {
+                    row
+                }
+            },
+        )
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.Default) {
+                layerMutex.withLock {
+                    val ok = s.adjustmentToggleItem(l.id, itemId)
+                    Triple(ok, s.layers(), s.info())
+                }
+            }
+            if (session !== s) return@launch
+            failureWatch.poke()
+            updateLayersState(res.second)
+            canUndo = res.third.canUndo
+            canRedo = res.third.canRedo
+            if (res.first) {
+                refreshReference()
+                recordFrame()
+            }
+        }
+    }
+
+    fun removeAdjustmentItem(l: LayerInfo, itemId: ULong) {
+        val s = session ?: return
+        if (l.locked) return
+        updateLayersState(
+            layers.map { row ->
+                if (row.id == l.id) {
+                    val nextItems = row.adjustmentItems.filterNot { it.id == itemId }
+                    val nextFilter = when (nextItems.size) {
+                        0 -> "Adjustment"
+                        1 -> nextItems[0].label
+                        else -> "${nextItems.size} Adjustments"
+                    }
+                    row.copy(adjustmentItems = nextItems, filter = nextFilter)
+                } else {
+                    row
+                }
+            },
+        )
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.Default) {
+                layerMutex.withLock {
+                    val ok = s.adjustmentRemoveItem(l.id, itemId)
+                    Triple(ok, s.layers(), s.info())
+                }
+            }
+            if (session !== s) return@launch
+            failureWatch.poke()
+            updateLayersState(res.second)
+            canUndo = res.third.canUndo
+            canRedo = res.third.canRedo
+            if (res.first) {
+                refreshReference()
+                recordFrame()
+            }
+        }
+    }
+
+    fun moveAdjustmentItem(l: LayerInfo, itemId: ULong, towardTop: Boolean) {
+        val s = session ?: return
+        if (l.locked) return
+        updateLayersState(
+            layers.map { row ->
+                if (row.id == l.id) {
+                    val nextItems = row.adjustmentItems.toMutableList()
+                    val idx = nextItems.indexOfFirst { it.id == itemId }
+                    if (idx >= 0) {
+                        val swapWith = if (towardTop) idx + 1 else idx - 1
+                        if (swapWith in nextItems.indices) {
+                            val tmp = nextItems[idx]
+                            nextItems[idx] = nextItems[swapWith]
+                            nextItems[swapWith] = tmp
+                        }
+                    }
+                    row.copy(adjustmentItems = nextItems)
+                } else {
+                    row
+                }
+            },
+        )
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.Default) {
+                layerMutex.withLock {
+                    val ok = s.adjustmentMoveItem(l.id, itemId, towardTop)
+                    Triple(ok, s.layers(), s.info())
+                }
+            }
+            if (session !== s) return@launch
+            failureWatch.poke()
+            updateLayersState(res.second)
+            canUndo = res.third.canUndo
+            canRedo = res.third.canRedo
+            if (res.first) {
+                refreshReference()
+                recordFrame()
+            }
+        }
     }
 
     private var selectLayerJob: Job? = null
@@ -12855,7 +13586,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     private fun layerChange(thumbs: Boolean = true, visualChanged: Boolean = true, f: (CanvasSession) -> Any?) {
         val s = session ?: return
         f(s)
-        refresh()
+        refresh(visualChanged = visualChanged)
         if (thumbs && layersShown) refreshThumbnails()
     }
 
@@ -12968,9 +13699,25 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         }
     }
 
+    var overlapGapPx by mutableFloatStateOf(interfacePrefs.getFloat("spen_overlap_gap_v3", 0.5f))
+        private set
+    var lastOverlapSwap by mutableStateOf<io.github.artcraftandroid.procraft.core.LastOverlapInfo?>(null)
+        private set
+    private var overlapSwapJob: kotlinx.coroutines.Job? = null
+
+    fun changeOverlapGap(gapPx: Float) {
+        overlapGapPx = gapPx.coerceIn(0f, 6f)
+        interfacePrefs.edit { putFloat("spen_overlap_gap_v3", overlapGapPx) }
+        session?.setTouchSpecialPen(specialPenTouch())
+    }
+
     fun selectSpecialPenMode(mode: SpecialPenMode) {
         specialPenMode = mode
         specialPenActive = true
+        if (mode != SpecialPenMode.OVERLAP_FIX) {
+            dismissOverlapSwap()
+        }
+        session?.setTouchSpecialPen(specialPenTouch())
     }
 
     fun specialPenTouch(): SpecialPenTouch? {
@@ -12979,17 +13726,67 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val r = ((c shr 16) and 0xFF) / 255f
         val g = ((c shr 8) and 0xFF) / 255f
         val b = (c and 0xFF) / 255f
-        return SpecialPenTouch(specialPenMode, r, g, b, dropThreshold)
+        val thr = if (specialPenMode == SpecialPenMode.OVERLAP_FIX) overlapGapPx.coerceIn(0f, 6f) else dropThreshold
+        return SpecialPenTouch(specialPenMode, r, g, b, thr)
     }
 
     fun specialLassoChanged() {
         val s = session ?: return
+        if (lastOverlapSwap != null) dismissOverlapSwap()
         specialPenPath = s.specialLassoPath()
     }
 
     fun specialLassoEnded() {
         specialPenPath = emptyList()
         refresh()
+        val s = session ?: return
+        if (specialPenMode == SpecialPenMode.OVERLAP_FIX || specialPenMode == SpecialPenMode.TRIM_OVERSHOOT) {
+            val info = runCatching { s.lastOverlapInfo() }.getOrNull()
+            if (info != null && info.crossings > 0u) {
+                if (info.canSwap) {
+                    lastOverlapSwap = info
+                    overlapSwapJob?.cancel()
+                    overlapSwapJob = viewModelScope.launch {
+                        kotlinx.coroutines.delay(7000L)
+                        lastOverlapSwap = null
+                    }
+                } else {
+                    dismissOverlapSwap()
+                    if (specialPenMode == SpecialPenMode.TRIM_OVERSHOOT) {
+                        showDone(tr("Overshoot trimmed"))
+                    }
+                }
+            } else {
+                dismissOverlapSwap()
+                showDone(tr("No overlap found"))
+            }
+        } else {
+            dismissOverlapSwap()
+        }
+    }
+
+    fun swapLastOverlap() {
+        val s = session ?: return
+        if (s.swapLastOverlap()) {
+            refresh()
+            val updated = runCatching { s.lastOverlapInfo() }.getOrNull()
+            lastOverlapSwap = updated?.takeIf { it.canSwap }
+            overlapSwapJob?.cancel()
+            if (lastOverlapSwap != null) {
+                overlapSwapJob = viewModelScope.launch {
+                    kotlinx.coroutines.delay(7000L)
+                    lastOverlapSwap = null
+                }
+            }
+            showDone(tr("Overlap swapped"))
+        } else {
+            dismissOverlapSwap()
+        }
+    }
+
+    fun dismissOverlapSwap() {
+        overlapSwapJob?.cancel()
+        lastOverlapSwap = null
     }
 
     fun shapeToolPressed() {
@@ -13158,6 +13955,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         /** The window the eyedropper shows (magnified twice), dp across. */
         const val PICK_WINDOW_DP = 54f
         const val RIGHT_HANDED = "right_handed"
+        const val BOTTOM_INTERFACE = "bottom_interface"
         const val COLOR_MODE = "color_mode"
         const val COLOUR_MODEL = "colour_model"
 
@@ -13327,6 +14125,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private const val SELECTION_THRESHOLD = "selectionThreshold"
         private const val DROP_THRESHOLD = "dropThreshold"
     private const val DROP_EXPAND = "dropExpand"
+        private const val DROP_GAP = "dropGap"
 
         /** How long a widget's tap waits for the window to be measured before opening anyway. */
         private const val WINDOW_WAIT_MS = 3000L

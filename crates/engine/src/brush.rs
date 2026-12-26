@@ -1121,7 +1121,9 @@ impl Brush {
         let s = if slider.is_finite() { slider.clamp(0.0, 1.0) } else { 0.5 };
         let most = self.biggest();
         let least = self.min_size.min(most);
-        (least + (most - least) * s.powf(SIZE_CURVE)).max(0.5)
+        let fine = (least * 0.2).min(0.6).max(0.35).min(most);
+        let base = if s < 0.05 { fine + (least - fine) * (s / 0.05) } else { least };
+        (base + (most - least) * s.powf(SIZE_CURVE)).max(0.35)
     }
 
     /// The most size drawn (canvas pixels): the brush's own, held to what its spacing allows.

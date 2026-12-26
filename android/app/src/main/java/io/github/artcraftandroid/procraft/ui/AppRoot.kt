@@ -66,6 +66,8 @@ import io.github.artcraftandroid.procraft.core.LayerInfo
 import io.github.artcraftandroid.procraft.core.ToolKind
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 
 /** The canvas screen: the canvas, the bars over it, and the panel that is open. */
 @Composable
@@ -90,10 +92,12 @@ private fun Screens(vm: CanvasViewModel, keptClear: Clearance) {
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
-    val gallerySnapLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+    val galleryBackdrop = rememberGalleryBackdropLayers()
     Box(Modifier.fillMaxSize()) {
+        // Keep GalleryHostForZoom mounted (warm) so rapid open/close never recomposes GalleryScreen from scratch;
+        // while on CANVAS it skips drawing & blur (0 GPU cost) and appears instantaneously on Frame 0 of close.
+        GalleryHostForZoom(vm, galleryBackdrop)
         if (vm.screen == Screen.GALLERY) {
-            GalleryHostForZoom(vm, gallerySnapLayer)
             // a share from the gallery shows its card there, and a file brought in its own
             ExportProgress(vm.exportShown, vm::cancelExport)
             ImportProgress(vm.importShown, vm::cancelImport)
@@ -102,7 +106,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
         } else {
             CanvasScreenContent(vm, keptClear)
         }
-        ZoomOverlay(vm, gallerySnapLayer)
+        ZoomOverlay(vm, galleryBackdrop)
     }
 }
 
@@ -148,7 +152,8 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
     val menuLayer = androidx.compose.runtime.remember { MenuLayer() }
     val morphHost = androidx.compose.runtime.remember { LiquidMorphHost() }
     val holdDragMenu = androidx.compose.runtime.remember { HoldDragMenuController() }
-    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer, LocalLiquidMorphHost provides morphHost, LocalHoldDragMenu provides holdDragMenu) {
+    val adaptiveGlass = rememberAdaptiveGlassController(vm)
+    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer, LocalLiquidMorphHost provides morphHost, LocalHoldDragMenu provides holdDragMenu, LocalAdaptiveGlass provides adaptiveGlass) {
         // files dragged in from another app: pictures as layers, brushes into the library
         val activity = androidx.compose.ui.platform.LocalContext.current.activity()
         val dropped = androidx.compose.runtime.remember(vm) {
@@ -212,7 +217,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             // comes through the view holding it: the canvas takes its part from here (a touch that
             // begins on the canvas goes on coming through that view)
             AndroidView(
-                factory = { CanvasSurfaceView(it, vm) },
+                factory = { CanvasSurfaceView(it, vm).also(adaptiveGlass::attachSurface) },
                 modifier = Modifier.fillMaxSize().joinsCanvasTouches { e -> vm.canvasJoined?.invoke(e) },
             )
             // the drawing guide is the canvas's: under every bar and panel
@@ -228,8 +233,9 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             val barsShown = androidx.compose.animation.core.animateFloatAsState(if (vm.barsHidden) 0f else 1f, Motion.bars(), label = "bars").value
             // with the interface hidden, a button in the top left brings it back
             if (barsShown < 1f) {
+                val showBarsInk = rememberAdaptiveGlassInk(GlassZone.SHOW_BARS_BTN, fallbackGlyph = Pc.SideGlyph)
                 Box(
-                    Modifier.offset(x = 20.dp, y = clearOfCutouts.showButtonDrop.dp).size(44.dp).graphicsLayer { alpha = 1f - barsShown }
+                    Modifier.offset(x = 20.dp, y = clearOfCutouts.showButtonDrop.dp).size(44.dp).trackGlassZone(GlassZone.SHOW_BARS_BTN).graphicsLayer { alpha = 1f - barsShown }
                         .pointerInput(Unit) { detectTapGestures { if (vm.barsHidden) vm.toggleBars() } },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -238,7 +244,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         androidx.compose.ui.graphics.vector.rememberVectorPainter(PcIcons.FullScreen),
                         contentDescription = tr("Show the interface"),
                         contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
-                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Pc.SideGlyph),
+                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(showBarsInk.glyph),
                         modifier = Modifier.offset(y = 0.3.dp).requiredSize(36.7.dp, 32.dp),
                     )
                 }
@@ -266,6 +272,76 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     val emergeX = (-56.dp.toPx()) * (1f - uiIntro) * dir
                     translationX = hideX + emergeX
                 }
+                if (vm.bottomInterface) {
+                    val down = Modifier.graphicsLayer {
+                        val uiIntro = vm.canvasUiReveal.coerceIn(0f, 1f)
+                        val hideY = size.height * (1f - barsShown)
+                        val emergeY = (44.dp.toPx()) * (1f - uiIntro)
+                        translationY = hideY + emergeY
+                    }
+                    val railCover = androidx.compose.runtime.remember { Any() }
+                    val dockCover = androidx.compose.runtime.remember { Any() }
+                    val slidersCover = androidx.compose.runtime.remember { Any() }
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            vm.covers(railCover, null)
+                            vm.covers(dockCover, null)
+                            vm.covers(slidersCover, null)
+                        }
+                    }
+                    // Left (or right if right-handed) vertical tool rail
+                    BottomToolRail(
+                        vm = vm,
+                        maxHeight = maxHeight,
+                        right = vm.rightHanded,
+                        shown = barsShown,
+                        modifier = Modifier
+                            .align(if (vm.rightHanded) Alignment.CenterEnd else Alignment.CenterStart)
+                            .then(aside)
+                            .then(fade)
+                            .onGloballyPositioned { vm.covers(railCover, it.boundsInRoot().translate(-keptClear.corner)) },
+                    )
+                    // Horizontal Size & Opacity sliders right above the bottom dock
+                    val showSliders = vm.showSideBar && !vm.transforming && !vm.selecting && !vm.guideEditing &&
+                        !vm.lightingStudioOpen && vm.cropRect == null && vm.textInfo == null &&
+                        vm.opacityLayer == null && (vm.adjustment == null || vm.adjustPencil)
+                    androidx.compose.animation.AnimatedVisibility(
+                        showSliders,
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = 66.dp),
+                        enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)),
+                        exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
+                    ) {
+                        DisposableEffect(Unit) {
+                            onDispose {
+                                vm.sideBarBounds = null
+                                vm.covers(slidersCover, null)
+                            }
+                        }
+                        BottomHorizontalSliders(
+                            vm = vm,
+                            maxWidth = maxWidth,
+                            shown = barsShown,
+                            modifier = Modifier
+                                .then(down)
+                                .then(fade)
+                                .onGloballyPositioned {
+                                    val b = it.boundsInRoot().translate(-keptClear.corner)
+                                    vm.sideBarBounds = b
+                                    vm.covers(slidersCover, b)
+                                },
+                        )
+                    }
+                    // Bottom dock: Color (left) | Undo & Redo (mid) | Layers & Gallery (right)
+                    BottomDockBar(
+                        vm = vm,
+                        shown = barsShown,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .then(down)
+                            .then(fade)
+                            .onGloballyPositioned { vm.covers(dockCover, it.boundsInRoot().translate(-keptClear.corner)) },
+                    )
+                } else {
                 // the top bar and the side bar each at the size a plugin may give them
                 // the top bar's halves, where they always are, told to Edit layout to move them from
                 val barK = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR)
@@ -420,6 +496,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         )
                     }
                 }
+                }
             }
             NoticeBand(vm)
             DropBandUi(vm)
@@ -460,7 +537,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         else -> 6
                     }
                     Panel.SPECIAL_PEN -> 260.dp to 2
-                        Panel.ACTIONS -> 390.dp to 0
+                        Panel.ACTIONS -> 486.dp to 0
                         Panel.SHAPE_TOOL -> 320.dp to 1
                     Panel.ADJUSTMENTS -> 330.dp to 2
                     Panel.NONE -> 0.dp to 0
@@ -493,23 +570,50 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     }
                     vm.barLayout.hang(half, (along * bar).value, (width * k).value, Pc.ArrowShift.value, Pc.PopoverGap.value, (Pc.ArrowHeight * k).value)
                 }
-                val hangSide = when (hang?.side) {
-                    null, io.github.artcraftandroid.procraft.core.HangSide.BELOW -> ArrowSide.TOP
-                    io.github.artcraftandroid.procraft.core.HangSide.ABOVE -> ArrowSide.BOTTOM
-                    io.github.artcraftandroid.procraft.core.HangSide.RIGHT -> ArrowSide.LEFT
-                    io.github.artcraftandroid.procraft.core.HangSide.LEFT -> ArrowSide.RIGHT
+                val isBottomDockPanel = vm.bottomInterface && (shown == Panel.COLOR || shown == Panel.LAYERS)
+                val bottomClear = 70.dp
+                val railClear = 74.dp
+                val hangSide = when {
+                    isBottomDockPanel -> ArrowSide.BOTTOM
+                    vm.bottomInterface -> ArrowSide.TOP
+                    else -> when (hang?.side) {
+                        null, io.github.artcraftandroid.procraft.core.HangSide.BELOW -> ArrowSide.TOP
+                        io.github.artcraftandroid.procraft.core.HangSide.ABOVE -> ArrowSide.BOTTOM
+                        io.github.artcraftandroid.procraft.core.HangSide.RIGHT -> ArrowSide.LEFT
+                        io.github.artcraftandroid.procraft.core.HangSide.LEFT -> ArrowSide.RIGHT
+                    }
                 }
-                val anchorId = if (hang == null && !Pc.disableLiquidGlass) {
+                val anchorId = if (!vm.bottomInterface && hang == null && !Pc.disableLiquidGlass) {
                     if (fromLeft) "top_left" else "top_right"
                 } else {
                     null
                 }
                 val morphHostNow = LocalLiquidMorphHost.current
-                val panelLeft = hang?.x?.dp ?: place.left
+                val panelLeft = if (vm.bottomInterface) {
+                    when (shown) {
+                        Panel.COLOR -> if (vm.rightHanded) 16.dp else railClear
+                        Panel.LAYERS -> (maxWidth - width * k - if (vm.rightHanded) railClear else 16.dp).coerceAtLeast(16.dp)
+                        else -> if (vm.rightHanded) (maxWidth - railClear - width * k).coerceAtLeast(16.dp) else railClear
+                    }
+                } else {
+                    hang?.x?.dp ?: place.left
+                }
                 // Replace the toolbar pill's slot smoothly when morphing from the top bar
-                val panelTop = hang?.y?.dp ?: if (anchorId != null) Pc.barDrop + 4.dp else Pc.barShown
+                val panelTop = if (vm.bottomInterface) {
+                    if (isBottomDockPanel) maxHeight - bottomClear else 16.dp
+                } else {
+                    hang?.y?.dp ?: if (anchorId != null) Pc.barDrop + 4.dp else Pc.barShown
+                }
                 // the arrow's tip along its edge, as it shows
-                val arrowShown = hang?.arrow?.dp ?: place.arrowX
+                val arrowShown = if (vm.bottomInterface) {
+                    when (shown) {
+                        Panel.COLOR -> 36.dp
+                        Panel.LAYERS -> (width * k - 84.dp).coerceAtLeast(32.dp)
+                        else -> 36.dp
+                    }
+                } else {
+                    hang?.arrow?.dp ?: place.arrowX
+                }
                 val sideways = hangSide == ArrowSide.LEFT || hangSide == ArrowSide.RIGHT
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 val pivot = with(density) {
@@ -543,11 +647,12 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 } else {
                     Modifier
                 }
-                val growFrom = when (hangSide) {
-                    ArrowSide.BOTTOM -> androidx.compose.ui.graphics.TransformOrigin(arrowShown / (width * k), 1f)
-                    ArrowSide.LEFT -> androidx.compose.ui.graphics.TransformOrigin(0f, 0.2f)
-                    ArrowSide.RIGHT -> androidx.compose.ui.graphics.TransformOrigin(1f, 0.2f)
-                    else -> androidx.compose.ui.graphics.TransformOrigin(arrowShown / (width * k), 0f)
+                val growFrom = when {
+                    vm.bottomInterface && !isBottomDockPanel -> androidx.compose.ui.graphics.TransformOrigin(if (vm.rightHanded) 1f else 0f, 0.25f)
+                    hangSide == ArrowSide.BOTTOM -> androidx.compose.ui.graphics.TransformOrigin((arrowShown / (width * k)).coerceIn(0f, 1f), 1f)
+                    hangSide == ArrowSide.LEFT -> androidx.compose.ui.graphics.TransformOrigin(0f, 0.2f)
+                    hangSide == ArrowSide.RIGHT -> androidx.compose.ui.graphics.TransformOrigin(1f, 0.2f)
+                    else -> androidx.compose.ui.graphics.TransformOrigin((arrowShown / (width * k)).coerceIn(0f, 1f), 0f)
                 }
                 val rawMorph = LocalLiquidMorph.current
                 val morphActive = rawMorph != null && rawMorph.visible && !undocking
@@ -607,7 +712,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.jellySkew(panelGroupId, strength = 1.0f, pivotY = 0f).then(above).then(morphMod)
                     .then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
                     .onGloballyPositioned { vm.covers(cover, it.boundsInRoot().translate(-keptClear.corner)) }
-                val room = (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
+                val room = if (vm.bottomInterface) ((maxHeight - bottomClear - 16.dp).coerceAtLeast(240.dp)) / k + Pc.BarHeight else (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
                 val arrowX = arrowShown / k
                 PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.PANELS) {
                 androidx.compose.runtime.CompositionLocalProvider(
@@ -629,7 +734,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         // ending 25 above the screen's edge, their rows scrolling (as measured)
                         Panel.ACTIONS -> ActionsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - 25.dp))
                         Panel.SPECIAL_PEN -> SpecialPenPanel(vm, arrowX, at)
-                            Panel.SHAPE_TOOL -> ShapeToolPanel(vm, arrowX, at.heightIn(max = maxHeight - Pc.barShown - 25.dp))
+                            Panel.SHAPE_TOOL -> ShapeToolPanel(vm, arrowX, at.heightIn(max = if (vm.bottomInterface) room - Pc.BarHeight - 25.dp else maxHeight - Pc.barShown - 25.dp))
                             Panel.ADJUSTMENTS -> AdjustmentsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - 25.dp))
                         Panel.NONE -> Unit
                     }
@@ -1007,6 +1112,7 @@ private fun NoticeBand(vm: CanvasViewModel) {
         Modifier.offset(y = Pc.barShown + 8.dp).fillMaxWidth(),
         contentAlignment = Alignment.TopCenter,
     ) {
+        val noticeInk = rememberAdaptiveGlassInk(GlassZone.NOTICE, fallbackGlyph = NoticeInk, fallbackText = NoticeInk)
         val pillMod = if (Pc.disableLiquidGlass) {
             Modifier
                 .shadow(6.dp, RoundedCornerShape(pillCorner))
@@ -1028,12 +1134,13 @@ private fun NoticeBand(vm: CanvasViewModel) {
                     scaleY = sc
                 }
                 .then(pillMod)
+                .trackGlassZone(GlassZone.NOTICE)
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = text,
-                color = NoticeInk,
+                color = noticeInk.text,
                 fontSize = 13.sp,
                 fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
                 maxLines = 1,
@@ -1208,6 +1315,8 @@ fun SpecialPenPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                 io.github.artcraftandroid.procraft.core.SpecialPenMode.LASSO_BUCKET to "Lasso Bucket",
                 io.github.artcraftandroid.procraft.core.SpecialPenMode.LASSO_ERASER to "Lasso Eraser",
                 io.github.artcraftandroid.procraft.core.SpecialPenMode.BUCKET_ERASER to "Bucket Eraser",
+                io.github.artcraftandroid.procraft.core.SpecialPenMode.OVERLAP_FIX to "Fix Overlap",
+                io.github.artcraftandroid.procraft.core.SpecialPenMode.TRIM_OVERSHOOT to "Trim Overshoot",
             )
             for ((mode, label) in modes) {
                 val selected = vm.specialPenMode == mode
@@ -1230,40 +1339,129 @@ fun SpecialPenPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                     )
                 }
             }
+
         }
     }
 }
 
 @Composable
-private fun SpecialLassoOverlay(vm: CanvasViewModel) {
-    androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-        val points = vm.specialPenPath
-        if (points.size >= 4) {
-            val path = androidx.compose.ui.graphics.Path()
-            path.moveTo(points[0], points[1])
-            var i = 2
-            while (i + 1 < points.size) {
-                path.lineTo(points[i], points[i + 1])
-                i += 2
+private fun OverlapGapSlider(value: Float, onValueChange: (Float) -> Unit) {
+    val trackBg = Pc.PanelTitle.copy(alpha = 0.18f)
+    val fillCol = Pc.RowSelected
+    val thumbCol = androidx.compose.ui.graphics.Color.White
+    androidx.compose.foundation.Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(28.dp)
+            .pointerInput(Unit) {
+                detectTapGestures { pos ->
+                    val pad = 8.dp.toPx()
+                    val usable = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
+                    onValueChange(((pos.x - pad) / usable).coerceIn(0f, 1f) * 6f)
+                }
             }
-            path.close()
-            val strokeW = 1.35.dp.toPx()
-            val dash = 5.dp.toPx()
-            drawPath(
-                path,
-                color = androidx.compose.ui.graphics.Color.Black,
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokeW),
-                alpha = 0.75f,
-            )
-            drawPath(
-                path,
-                color = androidx.compose.ui.graphics.Color.White,
-                style = androidx.compose.ui.graphics.drawscope.Stroke(
-                    width = strokeW,
-                    pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(dash, dash)),
-                ),
-                alpha = 0.9f,
-            )
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    val pad = 8.dp.toPx()
+                    val usable = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
+                    onValueChange(((change.position.x - pad) / usable).coerceIn(0f, 1f) * 6f)
+                }
+            },
+    ) {
+        val cy = size.height * 0.5f
+        val frac = (value / 6f).coerceIn(0f, 1f)
+        val th = 5.dp.toPx()
+        val pad = 8.dp.toPx()
+        val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+        val x = pad + usable * frac
+        drawLine(
+            color = trackBg,
+            start = androidx.compose.ui.geometry.Offset(pad, cy),
+            end = androidx.compose.ui.geometry.Offset(size.width - pad, cy),
+            strokeWidth = th,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+        )
+        drawLine(
+            color = fillCol,
+            start = androidx.compose.ui.geometry.Offset(pad, cy),
+            end = androidx.compose.ui.geometry.Offset(x, cy),
+            strokeWidth = th,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+        )
+        drawCircle(
+            color = thumbCol,
+            radius = 8.dp.toPx(),
+            center = androidx.compose.ui.geometry.Offset(x, cy),
+        )
+    }
+}
+
+@Composable
+private fun SpecialLassoOverlay(vm: CanvasViewModel) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val maxW = with(density) { maxWidth.toPx() }
+        val maxH = with(density) { maxHeight.toPx() }
+        androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+            val points = vm.specialPenPath
+            if (points.size >= 4) {
+                val path = androidx.compose.ui.graphics.Path()
+                path.moveTo(points[0], points[1])
+                var i = 2
+                while (i + 1 < points.size) {
+                    path.lineTo(points[i], points[i + 1])
+                    i += 2
+                }
+                path.close()
+                val strokeW = 1.35.dp.toPx()
+                val dash = 5.dp.toPx()
+                drawPath(
+                    path,
+                    color = androidx.compose.ui.graphics.Color.Black,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokeW),
+                    alpha = 0.75f,
+                )
+                drawPath(
+                    path,
+                    color = androidx.compose.ui.graphics.Color.White,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(
+                        width = strokeW,
+                        pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(dash, dash)),
+                    ),
+                    alpha = 0.9f,
+                )
+            }
+        }
+        val swap = vm.lastOverlapSwap
+        if (swap != null && swap.canSwap) {
+            val pillW = with(density) { 142.dp.toPx() }
+            val pillH = with(density) { 38.dp.toPx() }
+            val margin = with(density) { 16.dp.toPx() }
+            val topSafe = with(density) { 104.dp.toPx() }
+            val px = (swap.screenX - pillW * 0.5f).coerceIn(margin, (maxW - pillW - margin).coerceAtLeast(margin))
+            val py = (swap.screenY - pillH - margin).let { above ->
+                if (above >= topSafe) above else (swap.screenY + margin).coerceIn(topSafe, (maxH - pillH - margin).coerceAtLeast(topSafe))
+            }
+            androidx.compose.foundation.layout.Row(
+                Modifier
+                    .offset { androidx.compose.ui.unit.IntOffset(px.roundToInt(), py.roundToInt()) }
+                    .height(38.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(Pc.Panel.copy(alpha = 0.94f))
+                    .border(1.dp, Pc.PanelTitle.copy(alpha = 0.16f), androidx.compose.foundation.shape.CircleShape)
+                    .clickable { vm.swapLastOverlap() }
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = if (swap.isSwapped) "Swap Back (${swap.crossings})" else "Swap (${swap.crossings})",
+                    color = Pc.PanelTitle,
+                    fontSize = 14.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                )
+            }
         }
     }
 }

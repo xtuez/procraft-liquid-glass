@@ -5,6 +5,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -82,10 +85,26 @@ import io.github.artcraftandroid.procraft.core.TextRunInfo
 import io.github.artcraftandroid.procraft.core.TextStyleChange
 import kotlin.math.roundToInt
 
-private val SheetFill get() = if (Pc.light) Color(0xFFF3F6F7) else Color(0xFF535353)
-private val SheetBar get() = if (Pc.light) Color(0xFFF3F6F7) else Color(0xFF4F4F4F)
-private val SheetCapsule get() = if (Pc.light) Color(0xFFFBFBFB) else Color(0xFF3E3E3E)
-private val CardFill get() = if (Pc.light) Color(0xFFFAFAFA) else Color(0xFF373737)
+private val SheetFill get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xFFF3F6F7) else Color(0xFF535353)
+} else {
+    if (Pc.light) Color(0x96F3F6F7) else Color(0x96202226)
+}
+private val SheetBar get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xFFF3F6F7) else Color(0xFF4F4F4F)
+} else {
+    if (Pc.light) Color(0x52FFFFFF) else Color(0x4016181C)
+}
+private val SheetCapsule get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xFFFBFBFB) else Color(0xFF3E3E3E)
+} else {
+    if (Pc.light) Color(0xB8FFFFFF) else Color(0x942C2E34)
+}
+private val CardFill get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xFFFAFAFA) else Color(0xFF373737)
+} else {
+    if (Pc.light) Color(0xA6FFFFFF) else Color(0x8A22242A)
+}
 private val CardCorner = 22.dp
 private val ButtonFill get() = if (Pc.light) Color(0xFFE6E6E6) else Color(0xFF474747)
 private val SegmentTrack get() = if (Pc.light) Color(0xFFE3E3E3) else Color(0xFF646464)
@@ -197,17 +216,68 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
                 }
                 return@awaitEachGesture
             }
+            // 1. Check if finger grabbed either blue selection handle (draggable in Edit Style & Keyboard mode)
+            val curInfo = vm.textInfo
+            val curSel = vm.textField.selection
+            val curLen = curInfo?.text?.length ?: 0
+            val s0 = curSel.min.coerceIn(0, curLen)
+            val e0 = curSel.max.coerceIn(0, curLen)
+            val handleReach = 28.dp.toPx()
+            val grabbedHandle: Int = if (curInfo != null && s0 != e0) {
+                val cStart = TextRenderer.caretAligned(curInfo, s0)
+                val cEnd = TextRenderer.caretAligned(curInfo, e0)
+                val hStart = vm.canvasToWindow(Offset(cStart[0], cStart[1]))
+                val hEnd = vm.canvasToWindow(Offset(cEnd[0], cEnd[2]))
+                val dStart = (down.position - hStart).getDistance()
+                val dEnd = (down.position - hEnd).getDistance()
+                when {
+                    dStart <= handleReach && dStart <= dEnd -> 1
+                    dEnd <= handleReach -> 2
+                    else -> 0
+                }
+            } else 0
+
+            if (grabbedHandle != 0) {
+                down.consume()
+                val fixedEnd = if (grabbedHandle == 1) e0 else s0
+                while (true) {
+                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (!c.pressed) break
+                    vm.textOffsetAt(c.position)?.let { idx ->
+                        vm.selectTextRange(fixedEnd, idx)
+                    }
+                    c.consume()
+                }
+                return@awaitEachGesture
+            }
+
             touchedText()
-            // dragged past the slop, the text follows; let go before that, a tap chooses letters
+            // 2. Inside text box: quick drag moves text; hold (300ms) + drag selects text like Android; tap places caret/selects word
             var last = down.position
             var moving = false
+            var selecting = false
+            var anchorIdx = vm.textOffsetAt(down.position) ?: s0
             while (true) {
                 val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                 if (!c.pressed) {
-                    if (!moving) tapped(c.uptimeMillis)
+                    if (!moving && !selecting) tapped(c.uptimeMillis)
                     break
                 }
-                moving = moving || (c.position - down.position).getDistance() > viewConfiguration.touchSlop
+                val dist = (c.position - down.position).getDistance()
+                val heldMs = c.uptimeMillis - down.uptimeMillis
+                if (!moving && !selecting && heldMs >= 300L && dist <= viewConfiguration.touchSlop * 1.5f) {
+                    selecting = true
+                    anchorIdx = vm.textOffsetAt(down.position) ?: anchorIdx
+                    vm.selectTextRange(anchorIdx, anchorIdx)
+                }
+                if (selecting) {
+                    vm.textOffsetAt(c.position)?.let { idx ->
+                        vm.selectTextRange(anchorIdx, idx)
+                    }
+                    c.consume()
+                    continue
+                }
+                moving = moving || dist > viewConfiguration.touchSlop
                 if (moving) {
                     vm.moveText(last, c.position)
                     last = c.position
@@ -354,12 +424,11 @@ private fun TextBox(vm: CanvasViewModel, info: TextInfo) {
     val selection = vm.textField.selection
     val length = info.text.length
     val (start, end) = selection.min.coerceIn(0, length) to selection.max.coerceIn(0, length)
-    // the caret at each end, and the chosen letters ringed (the core's, on the canvas)
-    val caretStart = remember(info, start) { TextRenderer.caret(info, start) }
-    val caretEnd = remember(info, end) { TextRenderer.caret(info, end) }
-    val chosen = remember(info, start, end) {
-        if (info.vertical || start == end) null
-        else TextRenderer.chosen(info, start, end, BoxLine.toArgb())?.let(::ringBitmap)
+    // Pixel-aligned carets & selection highlight from the exact same StaticLayout as rendered text
+    val caretStart = remember(info, start) { TextRenderer.caretAligned(info, start) }
+    val caretEnd = remember(info, end) { TextRenderer.caretAligned(info, end) }
+    val selRects = remember(info, start, end) {
+        if (start == end) emptyList() else TextRenderer.selectionRects(info, start, end)
     }
     Canvas(Modifier.fillMaxSize()) {
         val path = Path().apply {
@@ -371,25 +440,26 @@ private fun TextBox(vm: CanvasViewModel, info: TextInfo) {
         for (side in listOf(corners[0] + (corners[3] - corners[0]) / 2f, corners[1] + (corners[2] - corners[1]) / 2f)) {
             drawCircle(BoxOutline, SideDot.toPx() / 2f, side)
         }
-        // the caret, or the selected letters ringed in blue with a handle at each end (the text as
-        // the core lays it out; vertical text spreads its letters apart, so it shows none)
-        if (info.vertical) return@Canvas
-        val m = vm.viewMatrix
-        val toWindow = android.graphics.Matrix().apply { setValues(floatArrayOf(m[0], m[2], m[4], m[1], m[3], m[5], 0f, 0f, 1f)) }
         fun at(caret: FloatArray?, bottom: Boolean): Offset? = caret?.let { vm.canvasToWindow(Offset(it[0], if (bottom) it[2] else it[1])) }
         if (start == end) {
             val (top, bottom) = (at(caretStart, false) ?: return@Canvas) to (at(caretStart, true) ?: return@Canvas)
             drawLine(BoxLine, top, bottom, 2.dp.toPx())
             return@Canvas
         }
-        chosen?.let { (bitmap, x, y) ->
-            drawIntoCanvas { c ->
-                val canvas = c.nativeCanvas
-                canvas.save()
-                canvas.concat(toWindow)
-                canvas.drawBitmap(bitmap, x, y, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
-                canvas.restore()
+        val selColor = BoxLine.copy(alpha = 0.28f)
+        for (r in selRects) {
+            val p0 = vm.canvasToWindow(Offset(r.left, r.top))
+            val p1 = vm.canvasToWindow(Offset(r.right, r.top))
+            val p2 = vm.canvasToWindow(Offset(r.right, r.bottom))
+            val p3 = vm.canvasToWindow(Offset(r.left, r.bottom))
+            val rp = Path().apply {
+                moveTo(p0.x, p0.y)
+                lineTo(p1.x, p1.y)
+                lineTo(p2.x, p2.y)
+                lineTo(p3.x, p3.y)
+                close()
             }
+            drawPath(rp, selColor)
         }
         val top = at(caretStart, false) ?: return@Canvas
         val bottom = at(caretEnd, true) ?: return@Canvas
@@ -420,7 +490,7 @@ internal fun picturePixelsFit(width: Long, height: Long, bytes: Int): Boolean =
 /** Above the keyboard: Edit style on the right. */
 @Composable
 private fun TextBar(vm: CanvasViewModel) {
-    Row(Modifier.fillMaxWidth().height(44.dp).background(KeyboardBar).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(44.dp).then(rememberFrost(0.dp, BarGlass(pastLeft = 12.dp, pastRight = 12.dp))).background(if (Pc.disableLiquidGlass) KeyboardBar else SheetBar).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Spacer(Modifier.weight(1f))
         Text(tr("Edit style"), color = SheetInk, fontSize = 15.sp, modifier = Modifier.clickable { vm.openTextStyle() }.padding(8.dp))
     }
@@ -434,13 +504,28 @@ private fun TextBar(vm: CanvasViewModel) {
 @Composable
 private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
     var page by remember { mutableIntStateOf(0) }
+    var fontBrowserOpen by remember { androidx.compose.runtime.mutableStateOf(false) }
+    var clipboardOpen by remember { androidx.compose.runtime.mutableStateOf(false) }
     val sheetWide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp >= WIDE_SHEET
     val importFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) vm.importFonts(uris)
     }
+    val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    if (fontBrowserOpen) {
+        FontBrowserDialog(vm) { fontBrowserOpen = false }
+    }
+    if (clipboardOpen) {
+        ClipboardPopup(vm) { clipboardOpen = false }
+    }
     // wide, the cards end 33 above the bottom
     Column(
-        Modifier.fillMaxWidth().height(if (sheetWide) 521.dp else 561.dp).background(SheetFill)
+        Modifier
+            .fillMaxWidth()
+            .height(if (sheetWide) 521.dp else 561.dp)
+            .then(rememberFrost(24.dp, BarGlass(pastBottom = 24.dp, pastLeft = 12.dp, pastRight = 12.dp)))
+            .clip(sheetShape)
+            .background(SheetFill)
+            .border(0.75.dp, if (Pc.light) Color(0x66FFFFFF) else Color(0x28FFFFFF), sheetShape)
             // a touch on the sheet between its controls stays in it: it doesn't end the editing
             .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
     ) {
@@ -452,10 +537,59 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
                 Spacer(Modifier.width(7.dp))
                 SheetIcon(PcIcons.TextCopy, tr("Copy"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = false) }
                 Spacer(Modifier.width(7.dp))
-                SheetIcon(PcIcons.TextPaste, tr("Paste"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.pasteText() }
+                SheetIcon(PcIcons.TextPaste, tr("Clipboard"), Modifier.size(41.dp, 40.dp), 40.dp) { clipboardOpen = true }
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                Modifier
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SheetCapsule)
+                    .clickable { vm.selectAllText() }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(tr("Select All"), color = SheetInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SheetCapsule)
+                    .padding(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (vm.textStyleApplyAll) Pc.Accent else Color.Transparent)
+                        .clickable { vm.textStyleApplyAll = true }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(tr("All"), color = if (vm.textStyleApplyAll) Color.White else CapsuleInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (!vm.textStyleApplyAll) Pc.Accent else Color.Transparent)
+                        .clickable { vm.textStyleApplyAll = false }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(tr("Selected"), color = if (!vm.textStyleApplyAll) Color.White else CapsuleInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
             }
             Spacer(Modifier.weight(1f))
             Row(Modifier.height(43.dp).clip(CircleShape).background(SheetCapsule), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    tr("Browse"), color = Pc.Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { fontBrowserOpen = true }.padding(horizontal = 14.dp),
+                )
                 Text(
                     tr("Import"), color = CapsuleInk, fontSize = 15.sp,
                     modifier = Modifier.clickable { importFont.launch(arrayOf("font/ttf", "font/otf", "font/sfnt", "font/collection", "application/font-sfnt", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream")) }.padding(horizontal = 14.dp),
@@ -472,7 +606,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
             val wide = maxWidth >= WIDE_SHEET
             Row(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
                 if (wide) {
-                    FontCard(vm, info, Modifier.weight(263.5f))
+                    FontCard(vm, info, Modifier.weight(263.5f)) { fontBrowserOpen = true }
                     Spacer(Modifier.width(2.dp))
                     StyleCard(vm, info, Modifier.weight(184.5f))
                     Spacer(Modifier.width(5.dp))
@@ -480,7 +614,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
                     Spacer(Modifier.width(5.dp))
                     AttributesCard(vm, info, Modifier.weight(325f), wide = true)
                 } else if (page == 0) {
-                    FontCard(vm, info, Modifier.weight(424.5f))
+                    FontCard(vm, info, Modifier.weight(424.5f)) { fontBrowserOpen = true }
                     Spacer(Modifier.width(2.dp))
                     StyleCard(vm, info, Modifier.weight(297.5f))
                 } else {
@@ -521,12 +655,27 @@ private fun shownLook(vm: CanvasViewModel, info: TextInfo): TextRunInfo = vm.tex
 )
 
 @Composable
-private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) {
+private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier, onBrowseFonts: () -> Unit) {
     val look = shownLook(vm, info)
     // Font and Style are one card split by a line: square where they meet
     Card(tr("Font"), modifier, RoundedCornerShape(topStart = CardCorner, bottomStart = CardCorner)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 17.dp, bottom = 6.dp)
+                .height(35.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Pc.Accent.copy(alpha = 0.14f))
+                .clickable(onClick = onBrowseFonts)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Aa+", color = Pc.Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Text(tr("More · Show All Fonts"), color = Pc.Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
         LazyColumn(
-            Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(9.dp),
+            Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 4.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(9.dp),
             flingBehavior = rememberScrollFling(),
             overscrollEffect = rememberScrollEdges(),
         ) {
@@ -613,9 +762,34 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                 if (wide) Spacer(Modifier.weight(1f))
                 Switch(info.allCaps, enabled = true)
             }
-            // 3. Fill & Stroke: Toggle Show/Hide + Color Box + Ketebalan (pt) tepat di bawah masing-masing
-            val fillCol = Color(info.r.coerceIn(0f, 1f), info.g.coerceIn(0f, 1f), info.b.coerceIn(0f, 1f))
+            // 3. Fill & Stroke: Toggle Show/Hide + Color Box (standalone popup di atas tombol) + Ketebalan (pt)
+            val fillCol = Color(look.r.coerceIn(0f, 1f), look.g.coerceIn(0f, 1f), look.b.coerceIn(0f, 1f))
             val strokeCol = Color(info.strokeR.coerceIn(0f, 1f), info.strokeG.coerceIn(0f, 1f), info.strokeB.coerceIn(0f, 1f))
+            var activeColorPopup by remember { androidx.compose.runtime.mutableStateOf<Int>(0) } // 0 = none, 1 = Fill, 2 = Stroke
+            val fillAnchor = remember { androidx.compose.runtime.mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+            val strokeAnchor = remember { androidx.compose.runtime.mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+
+            if (activeColorPopup == 1) {
+                TextColorOverlayPopup(
+                    title = tr("Fill Color"),
+                    initialColor = fillCol,
+                    anchorRect = fillAnchor.value,
+                    onColorChange = { c ->
+                        vm.applyTextFillColor(c.red, c.green, c.blue)
+                    },
+                    onClose = { activeColorPopup = 0 },
+                )
+            } else if (activeColorPopup == 2) {
+                TextColorOverlayPopup(
+                    title = tr("Stroke Color"),
+                    initialColor = strokeCol,
+                    anchorRect = strokeAnchor.value,
+                    onColorChange = { c ->
+                        vm.changeText { it.copy(strokeR = c.red, strokeG = c.green, strokeB = c.blue, strokeEnabled = true, outline = true) }
+                    },
+                    onClose = { activeColorPopup = 0 },
+                )
+            }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 // Kolom Kiri: Fill (Toggle + Color Box + Weight pt di bawahnya)
@@ -648,17 +822,21 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                         Box(
                             Modifier
                                 .size(28.dp)
+                                .onGloballyPositioned { coords ->
+                                    val pos = coords.positionInWindow()
+                                    fillAnchor.value = androidx.compose.ui.geometry.Rect(pos.x, pos.y, pos.x + coords.size.width, pos.y + coords.size.height)
+                                }
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (info.fillEnabled) fillCol else fillCol.copy(alpha = 0.35f))
                                 .drawBehind {
                                     drawRoundRect(
-                                        color = if (vm.textColorTarget == io.github.artcraftandroid.procraft.canvas.CanvasViewModel.TextColorTarget.FILL && vm.panel == io.github.artcraftandroid.procraft.canvas.Panel.COLOR) Pc.Accent else Color.White,
+                                        color = if (activeColorPopup == 1) Pc.Accent else Color.White,
                                         style = Stroke(width = 2.dp.toPx()),
                                         cornerRadius = CornerRadius(6.dp.toPx()),
                                     )
                                 }
                                 .clickable {
-                                    vm.openTextColorPicker(io.github.artcraftandroid.procraft.canvas.CanvasViewModel.TextColorTarget.FILL)
+                                    activeColorPopup = if (activeColorPopup == 1) 0 else 1
                                 },
                         )
                     }
@@ -707,17 +885,21 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                         Box(
                             Modifier
                                 .size(28.dp)
+                                .onGloballyPositioned { coords ->
+                                    val pos = coords.positionInWindow()
+                                    strokeAnchor.value = androidx.compose.ui.geometry.Rect(pos.x, pos.y, pos.x + coords.size.width, pos.y + coords.size.height)
+                                }
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(SheetCapsule)
                                 .drawBehind {
                                     drawRoundRect(
-                                        color = if (info.strokeEnabled) strokeCol else strokeCol.copy(alpha = 0.35f),
+                                        color = if (activeColorPopup == 2) Pc.Accent else if (info.strokeEnabled) strokeCol else strokeCol.copy(alpha = 0.35f),
                                         style = Stroke(width = 3.dp.toPx()),
                                         cornerRadius = CornerRadius(6.dp.toPx()),
                                     )
                                 }
                                 .clickable {
-                                    vm.openTextColorPicker(io.github.artcraftandroid.procraft.canvas.CanvasViewModel.TextColorTarget.STROKE)
+                                    activeColorPopup = if (activeColorPopup == 2) 0 else 2
                                 },
                         )
                     }
@@ -875,6 +1057,274 @@ private fun PtMiniStepper(valuePt: Float, onMinus: () -> Unit, onPlus: () -> Uni
             contentAlignment = Alignment.Center,
         ) {
             Text("+", color = SheetInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+
+@Composable
+private fun ClipboardPopup(vm: CanvasViewModel, onClose: () -> Unit) {
+    val clips = remember { vm.currentClipboardItems() }
+    val isLight = Pc.light
+    val bg = if (isLight) Color(0xF2F5F7FA) else Color(0xF0202227)
+    val itemBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF2C2E35)
+    val ink = if (isLight) Color(0xFF141518) else Color(0xFFF2F3F5)
+    val subInk = if (isLight) Color(0xFF666A73) else Color(0xFF9EA2AB)
+    val atOrigin = remember {
+        object : androidx.compose.ui.window.PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: androidx.compose.ui.unit.IntRect,
+                windowSize: androidx.compose.ui.unit.IntSize,
+                layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                popupContentSize: androidx.compose.ui.unit.IntSize,
+            ) = androidx.compose.ui.unit.IntOffset.Zero
+        }
+    }
+    PcPopup(
+        atOrigin,
+        onDismissRequest = onClose,
+        properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color(0x70000000))
+                .clickable(onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier
+                    .width(420.dp)
+                    .height(340.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(bg)
+                    .border(1.dp, if (isLight) Color(0x66FFFFFF) else Color(0x2AFFFFFF), RoundedCornerShape(22.dp))
+                    .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } }
+                    .padding(16.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("Clipboard"), color = ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(tr("Close"), color = Pc.Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.clickable(onClick = onClose).padding(6.dp))
+                }
+                Spacer(Modifier.height(10.dp))
+                if (clips.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(tr("Clipboard is empty"), color = subInk, fontSize = 14.sp)
+                    }
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(clips) { clipText ->
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(itemBg)
+                                    .clickable {
+                                        vm.pasteTextString(clipText)
+                                        onClose()
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                            ) {
+                                Text(clipText, color = ink, fontSize = 14.sp, maxLines = 3)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun TextColorOverlayPopup(
+    title: String,
+    initialColor: Color,
+    anchorRect: androidx.compose.ui.geometry.Rect,
+    onColorChange: (Color) -> Unit,
+    onClose: () -> Unit,
+) {
+    val initHsv = remember(initialColor) {
+        FloatArray(3).also { android.graphics.Color.colorToHSV(initialColor.toArgb(), it) }
+    }
+    var hue by remember { androidx.compose.runtime.mutableFloatStateOf(initHsv[0]) }
+    var sat by remember { androidx.compose.runtime.mutableFloatStateOf(initHsv[1]) }
+    var bri by remember { androidx.compose.runtime.mutableFloatStateOf(initHsv[2]) }
+
+    fun emitColor(h: Float, s: Float, v: Float) {
+        val argb = android.graphics.Color.HSVToColor(floatArrayOf(h.coerceIn(0f, 360f), s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))
+        onColorChange(Color(argb))
+    }
+
+    val currentColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, bri)))
+    val hexText = remember(currentColor) {
+        String.format("#%02X%02X%02X", (currentColor.red * 255).roundToInt(), (currentColor.green * 255).roundToInt(), (currentColor.blue * 255).roundToInt())
+    }
+    val isLight = Pc.light
+    val bg = if (isLight) Color(0xF0F5F7FA) else Color(0xEE1F2126)
+    val ink = if (isLight) Color(0xFF141518) else Color(0xFFF2F3F5)
+    val borderCol = if (isLight) Color(0x70FFFFFF) else Color(0x30FFFFFF)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+
+    val positionProvider = remember(anchorRect, density) {
+        object : androidx.compose.ui.window.PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: androidx.compose.ui.unit.IntRect,
+                windowSize: androidx.compose.ui.unit.IntSize,
+                layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                popupContentSize: androidx.compose.ui.unit.IntSize,
+            ): androidx.compose.ui.unit.IntOffset {
+                val gap = with(density) { 10.dp.roundToPx() }
+                val margin = with(density) { 12.dp.roundToPx() }
+                val cx = if (anchorRect.width > 0f) ((anchorRect.left + anchorRect.right) / 2f).roundToInt() else windowSize.width - popupContentSize.width / 2 - margin
+                val x = (cx - popupContentSize.width / 2).coerceIn(margin, (windowSize.width - popupContentSize.width - margin).coerceAtLeast(margin))
+                val topY = if (anchorRect.height > 0f) anchorRect.top.roundToInt() - popupContentSize.height - gap else windowSize.height / 3
+                val y = topY.coerceIn(margin, (windowSize.height - popupContentSize.height - margin).coerceAtLeast(margin))
+                return androidx.compose.ui.unit.IntOffset(x, y)
+            }
+        }
+    }
+
+    val quickSwatches = remember {
+        listOf(
+            Color(0xFF000000), Color(0xFFFFFFFF), Color(0xFFFF3B30), Color(0xFFFF9500),
+            Color(0xFFFFCC00), Color(0xFF34C759), Color(0xFF007AFF), Color(0xFFAF52DE),
+        )
+    }
+
+    PcPopup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = onClose,
+        properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
+    ) {
+        Column(
+            Modifier
+                .width(248.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(bg)
+                .border(1.dp, borderCol, RoundedCornerShape(20.dp))
+                .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } }
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Header: title + preview swatch + hex + close
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(currentColor)
+                        .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(title, color = ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(hexText, color = ink.copy(alpha = 0.65f), fontSize = 11.sp, modifier = Modifier.padding(end = 8.dp))
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(ink.copy(alpha = 0.10f))
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("✕", color = ink, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // 2D Saturation-Value area
+            val huePure = Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, 1f, 1f)))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(132.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            sat = (down.position.x / size.width).coerceIn(0f, 1f)
+                            bri = (1f - down.position.y / size.height).coerceIn(0f, 1f)
+                            emitColor(hue, sat, bri)
+                            while (true) {
+                                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                sat = (c.position.x / size.width).coerceIn(0f, 1f)
+                                bri = (1f - c.position.y / size.height).coerceIn(0f, 1f)
+                                emitColor(hue, sat, bri)
+                                c.consume()
+                            }
+                        }
+                    },
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    drawRect(brush = androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(Color.White, huePure)))
+                    drawRect(brush = androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color.Black)))
+                    val cx = sat * size.width
+                    val cy = (1f - bri) * size.height
+                    drawCircle(Color.Black.copy(alpha = 0.55f), radius = 8.dp.toPx(), center = Offset(cx, cy), style = Stroke(2.5.dp.toPx()))
+                    drawCircle(Color.White, radius = 6.5.dp.toPx(), center = Offset(cx, cy), style = Stroke(2.dp.toPx()))
+                }
+            }
+
+            // Hue rainbow bar
+            val rainbow = remember {
+                listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(22.dp)
+                    .clip(CircleShape)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            hue = ((down.position.x / size.width).coerceIn(0f, 1f)) * 360f
+                            emitColor(hue, sat, bri)
+                            while (true) {
+                                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                hue = ((c.position.x / size.width).coerceIn(0f, 1f)) * 360f
+                                emitColor(hue, sat, bri)
+                                c.consume()
+                            }
+                        }
+                    },
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    drawRoundRect(
+                        brush = androidx.compose.ui.graphics.Brush.horizontalGradient(rainbow),
+                        cornerRadius = CornerRadius(size.height / 2f),
+                    )
+                    val hx = ((hue / 360f).coerceIn(0f, 1f)) * size.width
+                    drawCircle(Color.White, radius = 9.dp.toPx(), center = Offset(hx, size.height / 2f))
+                    drawCircle(huePure, radius = 6.5.dp.toPx(), center = Offset(hx, size.height / 2f))
+                }
+            }
+
+            // Quick swatches
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                for (sw in quickSwatches) {
+                    Box(
+                        Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(sw)
+                            .border(1.dp, ink.copy(alpha = 0.25f), CircleShape)
+                            .clickable {
+                                val arr = FloatArray(3)
+                                android.graphics.Color.colorToHSV(sw.toArgb(), arr)
+                                hue = arr[0]
+                                sat = arr[1]
+                                bri = arr[2]
+                                onColorChange(sw)
+                            },
+                    )
+                }
+            }
         }
     }
 }

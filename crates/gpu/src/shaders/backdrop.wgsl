@@ -146,9 +146,9 @@ fn fs_frost(in: FrostVertOut) -> @location(0) vec4<f32> {
     let tex_px = max(vec2<f32>(textureDimensions(src_tex)) * scale_k, vec2<f32>(1.0));
     let base_uv = (in.pixel_pos - origin) / tex_px;
 
-    // Depth/bezel tipis hanya di bibir luar (~4-7 dp), tengah langsung fast-path tanpa 4x SDF
+    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel + crisp 2.2 dp specular rim, zero inner shadow
     let dpr = clamp(min(screen.x, screen.y) / 800.0, 1.0, 3.0);
-    let bezel = clamp(min(min_half * 0.22, 8.0 * dpr), 6.0, 20.0);
+    let bezel = max(min(9.0 * dpr, min_half * 0.56), 3.0 * dpr);
     let t = clamp(-d / bezel, 0.0, 1.0);
     let u_edge = 1.0 - t;
 
@@ -159,33 +159,44 @@ fn fs_frost(in: FrostVertOut) -> @location(0) vec4<f32> {
         let n2d = liquid_normal(p, half_size, radius);
         let u2 = u_edge * u_edge;
         let bend = u2 / sqrt(max(1.0 - u2 * 0.90, 0.10));
-        let refract_px = bezel * 1.65 * clamp(bend, 0.0, 3.0);
+        let refract_amp = min(14.5 * dpr, min_half * 0.85);
+        let refract_px = refract_amp * clamp(bend, 0.0, 2.8);
         sample_uv = clamp(base_uv - (n2d * refract_px) / tex_px, vec2<f32>(0.0), vec2<f32>(1.0));
 
-        let soft_rim = (u2 * u_edge) * smoothstep(0.0, 2.5, -d);
+        // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
+        let rim_w = max(2.2 * dpr, 2.0);
+        let rim_t = 1.0 - clamp(-d / rim_w, 0.0, 1.0);
+        let crisp_rim = (rim_t * rim_t) * smoothstep(0.0, max(0.85 * dpr, 0.8), -d);
+        let wide_sheen = (u2 * u_edge) * smoothstep(0.0, max(1.2 * dpr, 1.0), -d);
+
         let dk = max(dot(n2d, KEY_DIR), 0.0);
         let db = max(dot(n2d, BOUNCE_DIR), 0.0);
-        let spec_main = dk * dk * 0.26;
-        let spec_bounce = db * db * sqrt(db) * 0.11;
-        highlight = (spec_main + spec_bounce + 0.018) * soft_rim * select(0.95, 0.82, is_light);
+        let dir_spec = dk * dk * select(0.46, 0.42, is_light) + db * db * sqrt(max(db, 0.0)) * select(0.22, 0.20, is_light);
+        let fresnel_ring = select(0.14, 0.20, is_light);
+        highlight = (dir_spec + fresnel_ring) * crisp_rim + (dir_spec * 0.22 + 0.015) * wide_sheen;
     }
 
     var glass_rgb = textureSampleLevel(src_tex, src_smp, sample_uv, 0.0).rgb;
 
-    // Boost saturasi agar warna di balik kaca tetap hidup
+    // Keep underlying colors vivid and clear behind the glass
     let luma = dot(glass_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sat_boost = select(1.32, 1.24, is_light);
-    glass_rgb = mix(vec3<f32>(luma), glass_rgb, sat_boost);
+    let sat_boost = select(1.28, 1.18, is_light);
+    glass_rgb = clamp(mix(vec3<f32>(luma), glass_rgb, sat_boost), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // Kecerahan seimbang: sedikit angkat di dark mode, redam silau tipis di light mode
-    let bright_gain = select(1.06, 0.95, is_light);
-    let bright_lift = select(0.015, 0.0, is_light);
-    glass_rgb = clamp(glass_rgb * bright_gain + vec3<f32>(bright_lift), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
+    let tint_rgb = select(vec3<f32>(0.05, 0.05, 0.07), vec3<f32>(0.98, 0.985, 1.00), is_light);
+    let tint_amt = select(0.26, 0.23, is_light);
+    glass_rgb = mix(glass_rgb, tint_rgb, tint_amt);
 
-    // Blend abu-abu netral tipis
-    let mid_gray = vec3<f32>(0.50, 0.50, 0.52);
-    let gray_blend = select(0.16, 0.15, is_light);
-    glass_rgb = mix(glass_rgb, mid_gray, gray_blend);
+    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    let post_luma = dot(glass_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (!is_light) {
+        let glare = smoothstep(0.66, 0.96, post_luma);
+        glass_rgb = mix(glass_rgb, vec3<f32>(0.06, 0.06, 0.08), glare * 0.16);
+    } else {
+        let deep = 1.0 - smoothstep(0.08, 0.28, post_luma);
+        glass_rgb = mix(glass_rgb, vec3<f32>(0.96, 0.97, 0.99), deep * 0.14);
+    }
 
     glass_rgb = clamp(glass_rgb + vec3<f32>(highlight), vec3<f32>(0.0), vec3<f32>(1.0));
 

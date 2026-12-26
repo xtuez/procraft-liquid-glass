@@ -38,7 +38,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -46,6 +45,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.scale
@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -62,11 +63,17 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.zIndex
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.Screen
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.ui.geometry.Size
+import androidx.compose.runtime.mutableIntStateOf
 import kotlin.math.roundToInt
 
 private fun zLerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
@@ -76,6 +83,17 @@ private fun zSmoothstep(edge0: Float, edge1: Float, x: Float): Float {
     return t * t * (3f - 2f * t)
 }
 
+// Unified background parameters shared 1:1 between GalleryHostForZoom & OpeningBackdropLayer
+private const val BG_RECESSED_SCALE = 0.935f
+// At 1/4 resolution, 3.0 dp radius visually matches ~12 dp blur at full resolution (1/16th pixels).
+private const val BG_BAKED_BLUR_DP = 3.0f
+private const val BG_EDGE_FEATHER_DP = 28f
+private const val BG_DIM_LIGHT = 0.10f
+private const val BG_DIM_DARK = 0.24f
+
+private fun bgScaleFor(bgP: Float): Float = zLerp(1f, BG_RECESSED_SCALE, bgP.coerceIn(0f, 1f))
+private fun bgDimFor(bgP: Float, isLight: Boolean): Float = (if (isLight) BG_DIM_LIGHT else BG_DIM_DARK) * bgP.coerceIn(0f, 1f)
+
 // Simple unified Bezier graphs: Size & Position flow smoothly alongside the 3-keyframe tilt
 private val OpenSizeGraph = CubicBezierEasing(0.38f, 0.00f, 0.42f, 1.00f)
 private val OpenPosGraph = CubicBezierEasing(0.38f, 0.00f, 0.42f, 1.00f)
@@ -84,28 +102,209 @@ private val ClosePosGraph = CubicBezierEasing(0.38f, 0.00f, 0.42f, 1.00f)
 private val RevealMaskGraph = CubicBezierEasing(0.42f, 0.00f, 0.58f, 1.00f)
 private val UiEmergeGraph = CubicBezierEasing(0.35f, 0.00f, 0.25f, 1.00f)
 
-// Value Graph 3-keyframe: KF1 (0.0 -> 0) -> KF2 (0.5 -> peak) -> KF3 (1.0 -> 0)
-// Segmen naik: keluar cepat lalu ease-in panjang ke puncak (~61% influence)
-// Segmen turun: S-curve mulus (~41% keluar puncak, ~39% masuk flat)
-private val TiltRiseGraph = CubicBezierEasing(0.02f, 0.00f, 0.39f, 1.00f)
-private val TiltFallGraph = CubicBezierEasing(0.41f, 0.00f, 0.61f, 1.00f)
+// Value Graph 3-keyframe: KF1 (0.0 -> 0) -> KF2 (0.24 -> peak) -> KF3 (1.0 -> 0)
+private const val TILT_PEAK_T = 0.24f
+private val TiltRiseGraph = CubicBezierEasing(0.02f, 0.00f, 0.23f, 1.00f)
+private val TiltFallGraph = CubicBezierEasing(0.32f, 0.00f, 0.72f, 1.00f)
 
-private fun smoothThreeKeyBell(t: Float, peakT: Float = 0.50f): Float {
+private fun closeElasticProgress(t: Float): Float {
+    val c = (t / CLOSE_MOVE_END_T).coerceIn(0f, 1f)
+    val inv = 1f - c
+    return 1f - inv * inv * inv // easeOutCubic: arrives at thumbnail slot by t=CLOSE_MOVE_END_T
+}
+
+private fun closeElasticDipWave(t: Float): Float {
     val c = t.coerceIn(0f, 1f)
-    return if (c <= 0.5f) {
-        TiltRiseGraph.transform(c * 2f)
+    val inv = 1f - c
+    // C1-smooth asymmetric bell (peak 1.0 at t=0.40, long gentle recovery tail from 0.40 -> 1.00, zero bounce > 1.0)
+    return (c * c * inv * inv * inv) / 0.03456f
+}
+
+private fun closeElasticDepth(fromW: Float, fromH: Float, cellW: Float, cellH: Float, isInterrupt: Boolean): Float {
+    val ref = minOf(cellW, cellH).coerceAtLeast(1f)
+    val excess = maxOf(fromW - cellW, fromH - cellH)
+    if (excess <= 0f) return 0f
+    val span = if (isInterrupt) ref * 2.5f else ref
+    return (excess / span).coerceIn(0f, 1f)
+}
+
+private fun closeElasticSize(
+    t: Float,
+    fromW: Float,
+    fromH: Float,
+    cellW: Float,
+    cellH: Float,
+    depth: Float,
+): Pair<Float, Float> {
+    val c = t.coerceIn(0f, 1f)
+    val e = closeElasticProgress(c)
+    val w = closeElasticDipWave(c) * CLOSE_ELASTIC_DIP * depth
+    val minW = minOf(fromW, cellW * 0.60f).coerceAtLeast(1f)
+    val minH = minOf(fromH, cellH * 0.60f).coerceAtLeast(1f)
+    val curW = (zLerp(fromW, cellW, e) - cellW * w).coerceAtLeast(minW)
+    val curH = (zLerp(fromH, cellH, e) - cellH * w).coerceAtLeast(minH)
+    return curW to curH
+}
+
+private fun smoothThreeKeyBell(t: Float, peakT: Float = TILT_PEAK_T): Float {
+    val c = t.coerceIn(0f, 1f)
+    val p = peakT.coerceIn(0.05f, 0.95f)
+    return if (c <= p) {
+        TiltRiseGraph.transform(c / p)
     } else {
-        1f - TiltFallGraph.transform((c - 0.5f) * 2f)
+        1f - TiltFallGraph.transform((c - p) / (1f - p))
     }
 }
 
 private const val OPEN_DURATION_SEC = 0.48f
-private const val CLOSE_DURATION_SEC = 0.48f
+private const val CLOSE_DURATION_SEC = 0.72f
+// Simple single-dip elastic close (slow calm recovery from ~0.83x -> 1.00x over ~360 ms; 0f = non-elastic)
+private const val CLOSE_ELASTIC_DIP = 0.20f
+private const val CLOSE_MOVE_END_T = 0.55f
 private const val REVEAL_START_T = 0.35f
 private const val REVEAL_DURATION_SEC = 0.31f
-private const val WIDE_CAMERA_DISTANCE = 10.5f
+private const val WIDE_CAMERA_DISTANCE = 4.5f
 
-// GPU 1-pass SDF feathered rounded-box wipe + wipe fade-in (API 33+ AGSL)
+// 3D tilt intensity (mudah di-tweak; nilai lebih besar = perspektif lebih tegas)
+private const val OPEN_TILT_X_DEG = 30.0f
+private const val OPEN_TILT_Y_DEG = 12.0f
+private const val OPEN_INTERRUPT_TILT_X_DEG = 22.0f
+private const val OPEN_INTERRUPT_TILT_Y_DEG = 11.0f
+private const val CLOSE_TILT_X_DEG = 26.0f
+private const val CLOSE_TILT_Y_DEG = 11.0f
+private const val CLOSE_INTERRUPT_TILT_X_DEG = 18.0f
+private const val CLOSE_INTERRUPT_TILT_Y_DEG = 10.0f
+private const val TILT_SHADOW_ALPHA = 0.30f
+private const val TILT_SHADOW_OFFSET_DP = 12f
+
+// Quantized cache for card corner shapes (avoids per-frame RoundedCornerShape allocations)
+private object CornerShapeCache {
+    private const val STEP = 2f
+    private const val MAX_BUCKET = 256
+    private val cache = arrayOfNulls<RoundedCornerShape>(MAX_BUCKET + 1)
+
+    fun get(px: Float): RoundedCornerShape {
+        val bucket = (px / STEP).roundToInt().coerceIn(0, MAX_BUCKET)
+        return cache[bucket] ?: RoundedCornerShape(bucket * STEP).also { cache[bucket] = it }
+    }
+}
+
+/**
+ * Shared snapshot + pre-baked 1/4-res blur layers reused across GalleryHostForZoom & OpeningBackdropLayer.
+ * Blur is baked once per snapshot version (fixed radius) and crossfaded via alpha & scale only.
+ */
+@Stable
+class GalleryBackdropLayers(
+    val snapLayer: GraphicsLayer,
+    val blurredLayer: GraphicsLayer,
+) {
+    var bakedVersion: Int = -1
+    var bakedSrcW: Int = 0
+    var bakedSrcH: Int = 0
+    var bakedW: Int = 1
+    var bakedH: Int = 1
+    var bakedBgArgb: Int = 0
+    var snapStackPath: String? = null
+    var snapUiKey: String = ""
+    var snapScrollSig: Int = Int.MIN_VALUE
+    var snapHasHoles: Boolean = true
+    var pendingCleanSnap: Boolean = false
+    private var fixedBlurEffect: androidx.compose.ui.graphics.RenderEffect? = null
+    private var fixedBlurDensity: Float = -1f
+
+    fun ensureBlurEffect(densityPx: Float): androidx.compose.ui.graphics.RenderEffect? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        if (fixedBlurEffect == null || fixedBlurDensity != densityPx) {
+            val r = (BG_BAKED_BLUR_DP * densityPx).coerceAtLeast(1f)
+            fixedBlurEffect = RenderEffect
+                .createBlurEffect(r, r, Shader.TileMode.CLAMP)
+                .asComposeRenderEffect()
+            fixedBlurDensity = densityPx
+        }
+        return fixedBlurEffect
+    }
+
+    private var featherBgArgb: Int = 0
+    private var featherW: Float = -1f
+    private var featherH: Float = -1f
+    private var featherPx: Float = -1f
+    private var featherTop: Brush? = null
+    private var featherBottom: Brush? = null
+    private var featherLeft: Brush? = null
+    private var featherRight: Brush? = null
+
+    fun drawEdgeFeather(scope: DrawScope, bg: Color, bgP: Float, densityPx: Float) {
+        val alpha = zSmoothstep(0f, 0.18f, bgP)
+        if (alpha <= 0.004f) return
+        val w = scope.size.width
+        val h = scope.size.height
+        if (w <= 1f || h <= 1f) return
+        val fPx = (BG_EDGE_FEATHER_DP * densityPx).coerceIn(1f, minOf(w, h) * 0.25f)
+        val bgArgb = bg.toArgb()
+        if (featherTop == null || featherBgArgb != bgArgb || featherW != w || featherH != h || featherPx != fPx) {
+            val clear = bg.copy(alpha = 0f)
+            featherTop = Brush.verticalGradient(0f to bg, 1f to clear, startY = 0f, endY = fPx)
+            featherBottom = Brush.verticalGradient(0f to clear, 1f to bg, startY = h - fPx, endY = h)
+            featherLeft = Brush.horizontalGradient(0f to bg, 1f to clear, startX = 0f, endX = fPx)
+            featherRight = Brush.horizontalGradient(0f to clear, 1f to bg, startX = w - fPx, endX = w)
+            featherBgArgb = bgArgb
+            featherW = w
+            featherH = h
+            featherPx = fPx
+        }
+        scope.drawRect(featherTop!!, topLeft = Offset.Zero, size = Size(w, fPx), alpha = alpha)
+        scope.drawRect(featherBottom!!, topLeft = Offset(0f, h - fPx), size = Size(w, fPx), alpha = alpha)
+        scope.drawRect(featherLeft!!, topLeft = Offset.Zero, size = Size(fPx, h), alpha = alpha)
+        scope.drawRect(featherRight!!, topLeft = Offset(w - fPx, 0f), size = Size(fPx, h), alpha = alpha)
+    }
+}
+
+@Composable
+fun rememberGalleryBackdropLayers(): GalleryBackdropLayers {
+    val snap = rememberGraphicsLayer()
+    val blurred = rememberGraphicsLayer()
+    return remember(snap, blurred) { GalleryBackdropLayers(snap, blurred) }
+}
+
+private fun DrawScope.bakeBlurIfNeeded(
+    backdrop: GalleryBackdropLayers,
+    snapVersion: Int,
+    densityPx: Float,
+    galleryBg: Color,
+) {
+    val sw = backdrop.snapLayer.size.width
+    val sh = backdrop.snapLayer.size.height
+    if (sw <= 0 || sh <= 0) return
+    val bgArgb = galleryBg.toArgb()
+    if (backdrop.bakedVersion == snapVersion &&
+        backdrop.bakedSrcW == sw &&
+        backdrop.bakedSrcH == sh &&
+        backdrop.bakedBgArgb == bgArgb
+    ) {
+        return
+    }
+    val bw = (sw / 4).coerceAtLeast(1)
+    val bh = (sh / 4).coerceAtLeast(1)
+    backdrop.blurredLayer.record(size = IntSize(bw, bh)) {
+        drawRect(galleryBg)
+        scale(
+            scaleX = bw.toFloat() / sw.toFloat(),
+            scaleY = bh.toFloat() / sh.toFloat(),
+            pivot = Offset.Zero,
+        ) {
+            drawLayer(backdrop.snapLayer)
+        }
+    }
+    backdrop.blurredLayer.renderEffect = backdrop.ensureBlurEffect(densityPx)
+    backdrop.bakedW = bw
+    backdrop.bakedH = bh
+    backdrop.bakedSrcW = sw
+    backdrop.bakedSrcH = sh
+    backdrop.bakedBgArgb = bgArgb
+    backdrop.bakedVersion = snapVersion
+}
+
+// GPU 1-pass SDF feathered rounded-box wipe + wipe fade-in (API 33+ AGSL; never chained with blur)
 private const val FEATHER_WIPE_AGSL = """
 uniform shader content;
 uniform float4 uRect;
@@ -130,7 +329,7 @@ half4 main(float2 fragCoord) {
 private object FeatherWipeEffect {
     fun createShader(): RuntimeShader = RuntimeShader(FEATHER_WIPE_AGSL)
 
-    fun buildEffect(
+    fun buildPlatformEffect(
         shaderObj: Any,
         left: Float,
         top: Float,
@@ -139,13 +338,13 @@ private object FeatherWipeEffect {
         corner: Float,
         feather: Float,
         wipeStrength: Float,
-    ): androidx.compose.ui.graphics.RenderEffect {
+    ): RenderEffect {
         val s = shaderObj as RuntimeShader
         s.setFloatUniform("uRect", left, top, right, bottom)
         s.setFloatUniform("uCorner", corner)
         s.setFloatUniform("uFeather", feather.coerceAtLeast(1f))
         s.setFloatUniform("uWipeStrength", wipeStrength.coerceIn(0f, 1f))
-        return RenderEffect.createRuntimeShaderEffect(s, "content").asComposeRenderEffect()
+        return RenderEffect.createRuntimeShaderEffect(s, "content")
     }
 }
 
@@ -182,6 +381,7 @@ private class OpenBackdropState {
 private class FlightClock {
     var rawT by mutableFloatStateOf(0f)
     var cardHandoff by mutableFloatStateOf(0f)
+    var dismissAlpha by mutableFloatStateOf(1f)
 }
 
 /** Compatibility wrapper if referenced externally. */
@@ -191,73 +391,315 @@ fun ZoomingGallery(vm: CanvasViewModel, overlay: Boolean) {
 }
 
 /**
- * Hosts [GalleryScreen] when `vm.screen == Screen.GALLERY`:
- * - Idle: zero overhead.
- * - On tap (`vm.gallerySnapReq`): captures 1 clean unscaled GPU snapshot on the exact same frame.
- * - Closing: recesses & dims smoothly in layer/draw phase (0 recompositions) driven by `vm.zoomBgProgress`.
+ * Permanently mounted (warm) host for [GalleryScreen]:
+ * - Idle (`zoomBgProgress <= 0.004`): draws live gallery with zero extra overhead.
+ * - On tap (`vm.gallerySnapReq`): captures 1 clean unscaled snapshot and pre-bakes 1/4-res blur once.
+ * - Animating on GALLERY (open/close/interrupt/spam): crossfades cached snap + pre-baked 1/4-res blur
+ *   via alpha & scale only — skipping live gallery draw & AGSL glass pills unless scrolling or stack changed.
+ * - On CANVAS: skips drawing completely (`0 GPU cost`) while staying warm for Frame-0 close.
  */
 @Composable
-fun GalleryHostForZoom(vm: CanvasViewModel, snapLayer: GraphicsLayer) {
+fun GalleryHostForZoom(vm: CanvasViewModel, backdrop: GalleryBackdropLayers) {
+    val showLive = vm.screen == Screen.GALLERY
     val snapReq = vm.gallerySnapReq
     val bg = Pc.GalleryBackground
+    val bgArgb = bg.toArgb()
     val isLight = Pc.light
     val snappedFor = remember { arrayOfNulls<Any>(1) }
+    val hostOriginRef = remember { arrayOf(Offset.Zero) }
+    var cleanSnapTick by remember { mutableIntStateOf(0) }
+    var lastCleanKey by remember { mutableStateOf("") }
 
-    Box(Modifier.fillMaxSize().background(bg)) {
+    // Capture 1 clean snapshot (ALL cards visible, zero holes, zero blur cost yet) 140ms after gallery settles idle.
+    // Subsequent spam opens/closes reuse this clean snapshot with zero re-record and zero blur re-bake!
+    LaunchedEffect(vm, bgArgb) {
+        snapshotFlow {
+            val idle = vm.screen == Screen.GALLERY &&
+                !vm.hasGalleryFlights &&
+                vm.zoomBgProgress <= 0.004f &&
+                !vm.activeGalleryGrid.isScrollInProgress
+            val scrollSig = (vm.activeGalleryGrid.firstVisibleItemIndex * 100_000) + vm.activeGalleryGrid.firstVisibleItemScrollOffset
+            val keyStr = "${vm.gallerySnapUiKey}|$scrollSig|${vm.windowPx.width}x${vm.windowPx.height}|$bgArgb"
+            Triple(idle, keyStr, backdrop.snapHasHoles)
+        }.collectLatest { (idle, keyStr, hasHoles) ->
+            if (!idle) return@collectLatest
+            if (!hasHoles && keyStr == lastCleanKey && backdrop.snapLayer.size.width > 0 && backdrop.bakedBgArgb == bgArgb) {
+                return@collectLatest
+            }
+            kotlinx.coroutines.delay(140L)
+            if (vm.screen == Screen.GALLERY &&
+                !vm.hasGalleryFlights &&
+                vm.zoomBgProgress <= 0.004f &&
+                !vm.activeGalleryGrid.isScrollInProgress
+            ) {
+                lastCleanKey = keyStr
+                backdrop.pendingCleanSnap = true
+                cleanSnapTick++
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(if (showLive) bg else Color.Transparent)) {
         Box(
             Modifier
                 .fillMaxSize()
+                .onGloballyPositioned {
+                    val o = it.positionInWindow()
+                    hostOriginRef[0] = o
+                    vm.galleryHostOrigin = o
+                    updateGalleryHostOrigin(o)
+                }
                 .graphicsLayer {
+                    if (!showLive) {
+                        alpha = 0f
+                        renderEffect = null
+                        return@graphicsLayer
+                    }
+                    alpha = 1f
+                    renderEffect = null
                     val bgP = vm.zoomBgProgress.coerceIn(0f, 1f)
-                    val s = zLerp(1f, 0.945f, bgP)
+                    val s = bgScaleFor(bgP)
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin.Center
                 }
                 .drawWithContent {
-                    if (snapReq != null && snappedFor[0] !== snapReq) {
-                        snapLayer.record {
+                    val _tick = cleanSnapTick
+                    val curScrollSig = (vm.activeGalleryGrid.firstVisibleItemIndex * 100_000) + vm.activeGalleryGrid.firstVisibleItemScrollOffset
+                    val sameOrientation = backdrop.snapLayer.size.width > 0 &&
+                        backdrop.snapLayer.size.height > 0 &&
+                        ((size.width > size.height) == (backdrop.snapLayer.size.width > backdrop.snapLayer.size.height))
+                    val sameStack = backdrop.snapStackPath == vm.openStack?.dir?.path
+                    val hasReusableClean = sameOrientation &&
+                        sameStack &&
+                        backdrop.bakedBgArgb == bgArgb &&
+                        backdrop.snapUiKey == vm.gallerySnapUiKey &&
+                        backdrop.snapScrollSig == curScrollSig &&
+                        !backdrop.snapHasHoles
+                    val hasMidSpamSnap = sameOrientation &&
+                        sameStack &&
+                        backdrop.bakedBgArgb == bgArgb &&
+                        backdrop.snapScrollSig == curScrollSig &&
+                        vm.galleryFlights.size > 1
+
+                    var justSnapped = false
+                    // 1. Idle clean snapshot (all cards visible + 1/4-res blur pre-baked)
+                    if (showLive && backdrop.pendingCleanSnap && !vm.hasGalleryFlights && vm.zoomBgProgress <= 0.004f) {
+                        val rw = size.width.roundToInt().coerceAtLeast(1)
+                        val rh = size.height.roundToInt().coerceAtLeast(1)
+                        backdrop.snapLayer.record(size = IntSize(rw, rh)) {
                             drawRect(bg)
                             this@drawWithContent.drawContent()
                         }
+                        backdrop.snapStackPath = vm.openStack?.dir?.path
+                        backdrop.snapUiKey = vm.gallerySnapUiKey
+                        backdrop.snapScrollSig = curScrollSig
+                        backdrop.bakedBgArgb = bgArgb
+                        backdrop.snapHasHoles = false
+                        backdrop.pendingCleanSnap = false
+                        val nextVer = vm.gallerySnapVersion + 1
+                        vm.gallerySnapVersion = nextVer
+                        bakeBlurIfNeeded(backdrop, nextVer, density, bg)
+                        drawLayer(backdrop.snapLayer)
+                        return@drawWithContent
+                    }
+
+                    // 2. Tap snapshot request: reuse clean/mid-spam snapshot directly (0 re-record, 0 hitch!)
+                    if (snapReq != null && snappedFor[0] !== snapReq) {
+                        if (hasReusableClean || hasMidSpamSnap) {
+                            bakeBlurIfNeeded(backdrop, vm.gallerySnapVersion, density, bg)
+                        } else {
+                            val rw = size.width.roundToInt().coerceAtLeast(1)
+                            val rh = size.height.roundToInt().coerceAtLeast(1)
+                            backdrop.snapLayer.record(size = IntSize(rw, rh)) {
+                                drawRect(bg)
+                                this@drawWithContent.drawContent()
+                            }
+                            backdrop.snapStackPath = vm.openStack?.dir?.path
+                            backdrop.snapUiKey = vm.gallerySnapUiKey
+                            backdrop.snapScrollSig = curScrollSig
+                            backdrop.snapHasHoles = vm.hasGalleryFlights
+                            val nextVer = vm.gallerySnapVersion + 1
+                            vm.gallerySnapVersion = nextVer
+                            bakeBlurIfNeeded(backdrop, nextVer, density, bg)
+                            justSnapped = true
+                        }
                         snappedFor[0] = snapReq
-                        vm.gallerySnapVersion++
                         snapReq.complete(Unit)
                     }
-                    drawContent()
+                    if (!showLive) return@drawWithContent
+
                     val bgP = vm.zoomBgProgress.coerceIn(0f, 1f)
-                    if (bgP > 0.004f) {
-                        val dimAlpha = (if (isLight) 0.12f else 0.36f) * bgP
-                        if (dimAlpha > 0.004f) {
-                            drawRect(Color.Black.copy(alpha = dimAlpha))
-                        }
+                    if (bgP <= 0.004f && !vm.hasGalleryFlights) {
+                        drawContent()
+                        return@drawWithContent
                     }
+
+                    val isScrolling = vm.activeGalleryGrid.isScrollInProgress
+                    var validSnap = sameOrientation &&
+                        sameStack &&
+                        backdrop.bakedBgArgb == bgArgb &&
+                        backdrop.snapScrollSig == curScrollSig &&
+                        backdrop.snapLayer.size.width > 0
+
+                    // Handle widget cold-start or post-rotation close by capturing & baking once
+                    if (!justSnapped && !validSnap && !isScrolling) {
+                        val rw = size.width.roundToInt().coerceAtLeast(1)
+                        val rh = size.height.roundToInt().coerceAtLeast(1)
+                        backdrop.snapLayer.record(size = IntSize(rw, rh)) {
+                            drawRect(bg)
+                            this@drawWithContent.drawContent()
+                        }
+                        backdrop.snapStackPath = vm.openStack?.dir?.path
+                        backdrop.snapUiKey = vm.gallerySnapUiKey
+                        backdrop.snapScrollSig = curScrollSig
+                        backdrop.snapHasHoles = vm.hasGalleryFlights
+                        val nextVer = vm.gallerySnapVersion + 1
+                        vm.gallerySnapVersion = nextVer
+                        bakeBlurIfNeeded(backdrop, nextVer, density, bg)
+                        validSnap = true
+                    } else if (validSnap && bgP > 0.004f && backdrop.bakedVersion != vm.gallerySnapVersion) {
+                        bakeBlurIfNeeded(backdrop, vm.gallerySnapVersion, density, bg)
+                    }
+
+                    if (!isScrolling && validSnap) {
+                        val srcW = backdrop.snapLayer.size.width.coerceAtLeast(1).toFloat()
+                        val srcH = backdrop.snapLayer.size.height.coerceAtLeast(1).toFloat()
+                        if (bgP < 0.992f || backdrop.bakedVersion < 0) {
+                            scale(scaleX = size.width / srcW, scaleY = size.height / srcH, pivot = Offset.Zero) {
+                                drawLayer(backdrop.snapLayer)
+                            }
+                            // Mask only active in-flight slots on the sharp layer so lifting cards never show ghosts
+                            if (!backdrop.snapHasHoles && vm.galleryFlights.isNotEmpty()) {
+                                val orig = hostOriginRef[0]
+                                val cr = CornerRadius(10f * density, 10f * density)
+                                for (i in 0 until vm.galleryFlights.size) {
+                                    val fl = vm.galleryFlights[i]
+                                    if (fl.landed || fl.fromStackPath != vm.openStack?.dir?.path) continue
+                                    val fc = fl.cell.translate(-orig).inflate(4f)
+                                    drawRoundRect(
+                                        color = bg,
+                                        topLeft = Offset(fc.left, fc.top),
+                                        size = Size(fc.width.coerceAtLeast(1f), fc.height.coerceAtLeast(1f)),
+                                        cornerRadius = cr,
+                                    )
+                                }
+                            }
+                        }
+                        if (bgP > 0.004f && backdrop.bakedVersion >= 0) {
+                            backdrop.blurredLayer.alpha = bgP
+                            scale(
+                                scaleX = size.width / backdrop.bakedW.coerceAtLeast(1).toFloat(),
+                                scaleY = size.height / backdrop.bakedH.coerceAtLeast(1).toFloat(),
+                                pivot = Offset.Zero,
+                            ) {
+                                drawLayer(backdrop.blurredLayer)
+                            }
+                        }
+                    } else {
+                        drawContent()
+                    }
+
+                    backdrop.drawEdgeFeather(this, bg, bgP, density)
                 },
         ) {
             GalleryScreen(vm)
+        }
+        if (showLive) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawBehind {
+                        val dimAlpha = bgDimFor(vm.zoomBgProgress.coerceIn(0f, 1f), isLight)
+                        if (dimAlpha > 0.004f) {
+                            drawRect(Color.Black.copy(alpha = dimAlpha))
+                        }
+                    },
+            )
         }
     }
 }
 
 /**
- * Parallel, interruptible multi-flight 120fps transition overlay:
- * - Pre-allocates & reuses AGSL shader + blur GraphicsLayer across all rapid spam switches (0 main-thread compiles).
- * - Multiple closing flights glide concurrently while the gallery stays 100% interactive.
- * - 3-keyframe smooth 3D tilt flows cleanly from 0° -> peak -> flat 0° at the very end of the flight.
+ * Parallel, interruptible multi-flight transition overlay:
+ * - Single continuous critically-damped spring drives gallery scale, pre-baked blur alpha, and dim.
+ * - No full-res live blur, no RenderEffect.createChainEffect(wipe, blur), no shadow clipping, cached shapes.
  */
 @Composable
-fun ZoomOverlay(vm: CanvasViewModel, gallerySnapLayer: GraphicsLayer) {
-    // Always intercept Back during IO opening or mid-flight opening so the user can cancel & switch immediately
+fun ZoomOverlay(vm: CanvasViewModel, backdrop: GalleryBackdropLayers) {
     BackHandler(enabled = vm.opening || vm.activeOpeningFlight != null) {
         vm.interruptOpening()
+    }
+
+    // Persistent unified spring controller: stays alive across all spam cycles, sleeps at 0% CPU when settled.
+    LaunchedEffect(Unit) {
+        var pos = if (vm.screen == Screen.CANVAS) 1f else 0f
+        var vel = 0f
+        vm.zoomBgProgress = pos
+
+        while (true) {
+            val targetNow = if (vm.activeOpeningFlight != null || vm.screen == Screen.CANVAS) 1f else 0f
+            if (abs(targetNow - pos) < 0.001f && abs(vel) < 0.006f) {
+                if (pos != targetNow) {
+                    pos = targetNow
+                    vm.zoomBgProgress = pos
+                }
+                vel = 0f
+                snapshotFlow {
+                    val t = if (vm.activeOpeningFlight != null || vm.screen == Screen.CANVAS) 1f else 0f
+                    abs(t - pos) >= 0.001f
+                }.first { it }
+            }
+
+            val pace = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+            if (pace <= 0.01f) {
+                val t = if (vm.activeOpeningFlight != null || vm.screen == Screen.CANVAS) 1f else 0f
+                pos = t
+                vel = 0f
+                vm.zoomBgProgress = pos
+                continue
+            }
+
+            val paceDiv = pace.coerceIn(0.25f, 4f)
+            var lastNs = withFrameNanos { it }
+            while (true) {
+                val nowNs = withFrameNanos { it }
+                val rawDt = (nowNs - lastNs) / 1_000_000_000f
+                lastNs = nowNs
+                val dt = (rawDt / paceDiv).coerceIn(0.001f, 0.033f)
+
+                val target = if (vm.activeOpeningFlight != null || vm.screen == Screen.CANVAS) 1f else 0f
+                val omega = if (target > pos) 13.5f else 11.5f
+                val accel = omega * omega * (target - pos) - 2f * omega * vel
+                vel += accel * dt
+                val next = pos + vel * dt
+                pos = when {
+                    next <= 0f -> {
+                        if (vel < 0f) vel = 0f
+                        0f
+                    }
+                    next >= 1f -> {
+                        if (vel > 0f) vel = 0f
+                        1f
+                    }
+                    else -> next
+                }
+                vm.zoomBgProgress = pos
+
+                if (abs(target - pos) < 0.001f && abs(vel) < 0.008f) {
+                    pos = target
+                    vel = 0f
+                    vm.zoomBgProgress = pos
+                    break
+                }
+            }
+        }
     }
 
     val density = LocalDensity.current
     val densityPx = density.density
 
-    // Persistent GPU resources reused across every open/close spam cycle (0 shader recompiles!)
-    val blurredSnapLayer = rememberGraphicsLayer()
-    val blurBakedKey = remember { arrayOfNulls<Any>(1) }
+    // Persistent GPU resources reused across every open/close spam cycle
     val wipeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { FeatherWipeEffect.createShader() }.getOrNull()
@@ -305,8 +747,6 @@ fun ZoomOverlay(vm: CanvasViewModel, gallerySnapLayer: GraphicsLayer) {
         openBackdrop.liveReady = false
     }
 
-    // Only block touches while an opening card is actively covering the canvas;
-    // closing flights NEVER block touches so the user can immediately tap another project in parallel!
     val blockTouches = openingFlight != null && !openBackdrop.liveReady
 
     BoxWithConstraints(
@@ -328,33 +768,41 @@ fun ZoomOverlay(vm: CanvasViewModel, gallerySnapLayer: GraphicsLayer) {
         val winW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val winH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-        // Layer 1: Persistent blurred recessed gallery backdrop with AGSL feathered wipe (no key unmount!)
-        if (openingFlight != null) {
-            OpeningBackdropLayer(
-                vm = vm,
-                z = openingFlight,
-                openBackdrop = openBackdrop,
-                gallerySnapLayer = gallerySnapLayer,
-                blurredSnapLayer = blurredSnapLayer,
-                blurBakedKey = blurBakedKey,
-                wipeShader = wipeShader,
-                fallbackPunchPaint = fallbackPunchPaint,
-                fallbackRectF = fallbackRectF,
-                rootOriginRef = rootOriginRef,
-                winW = winW,
-                winH = winH,
-                densityPx = densityPx,
-            )
+        // Layer 1: Keep cached gallery backdrop solidly mounted on CANVAS both during opening
+        // and during mid-open interrupt reverse-close so the black SurfaceView can never flash through.
+        val hasReverseClose = openingFlight == null && flights.any { !it.opening && it.startPose != null }
+        if (vm.screen == Screen.CANVAS) {
+            if (openingFlight != null) {
+                OpeningBackdropLayer(
+                    vm = vm,
+                    z = openingFlight,
+                    openBackdrop = openBackdrop,
+                    backdrop = backdrop,
+                    wipeShader = wipeShader,
+                    fallbackPunchPaint = fallbackPunchPaint,
+                    fallbackRectF = fallbackRectF,
+                    rootOriginRef = rootOriginRef,
+                    winW = winW,
+                    winH = winH,
+                    densityPx = densityPx,
+                )
+            } else if (hasReverseClose) {
+                ReverseCloseBackdropLayer(vm = vm, backdrop = backdrop)
+            }
         }
 
-        // Layer 2: All concurrent closing flights (glide cleanly beneath any new opening flight)
-        for (i in 0 until flights.size) {
-            val f = flights[i]
-            if (!f.opening) {
-                key(f.id) {
+        // Layer 2: All concurrent closing flights.
+        // Filter sebelum loop supaya key(f.id) menjadi panggilan terluar (tanpa if pembungkus),
+        // sehingga Compose tidak pernah dispose/reset kartu lain ke t=0f saat flight lebih awal selesai.
+        val closingFlights = flights.filter { !it.opening }
+        for (i in 0 until closingFlights.size) {
+            val f = closingFlights[i]
+            key(f.id) {
+                Box(Modifier.fillMaxSize().zIndex(1f + i * 0.01f)) {
                     ClosingFlightCard(
                         vm = vm,
                         z = f,
+                        backdrop = backdrop,
                         openBackdrop = openBackdrop,
                         rootOriginRef = rootOriginRef,
                         rimBrush = rimBrush,
@@ -366,19 +814,21 @@ fun ZoomOverlay(vm: CanvasViewModel, gallerySnapLayer: GraphicsLayer) {
             }
         }
 
-        // Layer 3: Active opening flight on top of everything
+        // Layer 3: Active opening flight on top
         if (openingFlight != null) {
             key(openingFlight.id) {
-                OpeningFlightCard(
-                    vm = vm,
-                    z = openingFlight,
-                    openBackdrop = openBackdrop,
-                    rootOriginRef = rootOriginRef,
-                    rimBrush = rimBrush,
-                    winW = winW,
-                    winH = winH,
-                    densityPx = densityPx,
-                )
+                Box(Modifier.fillMaxSize().zIndex(100f)) {
+                    OpeningFlightCard(
+                        vm = vm,
+                        z = openingFlight,
+                        openBackdrop = openBackdrop,
+                        rootOriginRef = rootOriginRef,
+                        rimBrush = rimBrush,
+                        winW = winW,
+                        winH = winH,
+                        densityPx = densityPx,
+                    )
+                }
             }
         }
     }
@@ -389,9 +839,7 @@ private fun OpeningBackdropLayer(
     vm: CanvasViewModel,
     z: CanvasViewModel.GalleryZoom,
     openBackdrop: OpenBackdropState,
-    gallerySnapLayer: GraphicsLayer,
-    blurredSnapLayer: GraphicsLayer,
-    blurBakedKey: Array<Any?>,
+    backdrop: GalleryBackdropLayers,
     wipeShader: Any?,
     fallbackPunchPaint: Paint,
     fallbackRectF: RectF,
@@ -414,20 +862,28 @@ private fun OpeningBackdropLayer(
                 val fade = openBackdrop.backdropFade.coerceIn(0f, 1f)
                 alpha = (1f - fade).coerceIn(0f, 1f)
                 val rev = openBackdrop.revealP.coerceIn(0f, 1f)
+
                 if (useAgsl) {
-                    if (rev > 0.004f && fade < 0.996f) {
+                    // Wipe-only RenderEffect (never chained with blur — blur is pre-baked at 1/4 res)
+                    renderEffect = if (fade < 0.996f) {
                         val t = openBackdrop.rawT.coerceIn(0f, 1f)
                         val uSize = OpenSizeGraph.transform(t)
-                        val uPos = OpenPosGraph.transform(t)
                         val orig = rootOriginRef[0]
                         val cell = z.cell.translate(-orig)
-                        val startW = (startPose?.width ?: (if (!z.picturePreTurned && odd) cell.height else cell.width)).coerceAtLeast(1f)
-                        val startH = (startPose?.height ?: (if (!z.picturePreTurned && odd) cell.width else cell.height)).coerceAtLeast(1f)
+                        val startScale = bgScaleFor(z.startBgProgress)
+                        val winCenter = Offset(winW * 0.5f, winH * 0.5f)
+                        val baseStartW = (if (!z.picturePreTurned && odd) cell.height else cell.width).coerceAtLeast(1f) * startScale
+                        val baseStartH = (if (!z.picturePreTurned && odd) cell.width else cell.height).coerceAtLeast(1f) * startScale
+                        val startW = (startPose?.width ?: baseStartW).coerceAtLeast(1f)
+                        val startH = (startPose?.height ?: baseStartH).coerceAtLeast(1f)
                         val endW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
                         val endH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
+                        val isZoomedOpen = startPose == null && (endW > winW * 1.02f || endH > winH * 1.02f)
+                        val uPos = if (isZoomedOpen) uSize else OpenPosGraph.transform(t)
                         val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
                         val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
-                        val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else cell.center
+                        val baseStartCenter = winCenter + (cell.center - winCenter) * startScale
+                        val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else baseStartCenter
                         val curCenter = lerp(startCenter, canvasPlace.centre - orig, uPos)
 
                         val maskE = RevealMaskGraph.transform(rev)
@@ -443,9 +899,10 @@ private fun OpeningBackdropLayer(
                         val mRight = zLerp(cRight, winW + featherPx, maskE)
                         val mBottom = zLerp(cBottom, winH + featherPx, maskE)
                         val mCorner = zLerp(44f, 16f, maskE) * densityPx
-                        val wipeStrength = zSmoothstep(0.0f, 0.45f, rev)
+                        val liveValid = vm.session != null && !vm.isLeaving && vm.activeOpeningFlight === z && vm.isArtworkOpen(z.folderName)
+                        val wipeStrength = if (!liveValid || rev <= 0.004f) 0f else zSmoothstep(0.0f, 0.45f, rev)
 
-                        renderEffect = FeatherWipeEffect.buildEffect(
+                        FeatherWipeEffect.buildPlatformEffect(
                             shaderObj = wipeShader!!,
                             left = mLeft,
                             top = mTop,
@@ -454,88 +911,78 @@ private fun OpeningBackdropLayer(
                             corner = mCorner,
                             feather = featherPx,
                             wipeStrength = wipeStrength,
-                        )
+                        ).asComposeRenderEffect()
                     } else {
-                        renderEffect = null
+                        null
                     }
                 } else {
-                    compositingStrategy = if (rev > 0.004f) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                    renderEffect = null
+                    compositingStrategy = CompositingStrategy.Offscreen
                 }
             }
             .drawBehind {
                 if (openBackdrop.backdropFade >= 0.996f) return@drawBehind
-                val t = openBackdrop.rawT.coerceIn(0f, 1f)
-                val uSize = OpenSizeGraph.transform(t)
-                val orig = rootOriginRef[0]
-                val cell = z.cell.translate(-orig)
-
-                val bgProgress = zLerp(z.startBgProgress.coerceIn(0f, 1f), 1f, zSmoothstep(0.0f, 0.65f, uSize))
-                z.livePose.bgProgress = bgProgress * (1f - openBackdrop.backdropFade.coerceIn(0f, 1f))
-                val sw = gallerySnapLayer.size.width
-                val sh = gallerySnapLayer.size.height
+                val bgP = vm.zoomBgProgress.coerceIn(0f, 1f)
+                bakeBlurIfNeeded(backdrop, vm.gallerySnapVersion, density, galleryBg)
+                val sw = backdrop.snapLayer.size.width
+                val sh = backdrop.snapLayer.size.height
                 if (sw <= 0 || sh <= 0) {
-                    if (vm.screen != Screen.GALLERY) drawRect(galleryBg)
+                    drawRect(galleryBg)
                     return@drawBehind
                 }
 
                 drawRect(galleryBg)
-                val bgScale = zLerp(1f, 0.945f, bgProgress)
-                val bgDimAlpha = (if (isLight) 0.08f else 0.16f) * bgProgress
+                val bgScale = bgScaleFor(bgP)
+                val bgDimAlpha = bgDimFor(bgP, isLight)
 
                 scale(bgScale, bgScale, pivot = center) {
-                    val bakeTag = "${vm.gallerySnapVersion}:${z.folderName}:${sw}x${sh}"
-                    if (blurBakedKey[0] != bakeTag) {
-                        val bw = (sw / 4).coerceAtLeast(1)
-                        val bh = (sh / 4).coerceAtLeast(1)
-                        blurredSnapLayer.record(size = IntSize(bw, bh)) {
-                            scale(0.25f, 0.25f, pivot = Offset.Zero) {
-                                drawLayer(gallerySnapLayer)
-                                drawRect(
-                                    color = galleryBg,
-                                    topLeft = Offset(cell.left - 4f, cell.top - 4f),
-                                    size = Size(cell.width + 8f, cell.height + 10f),
-                                )
-                            }
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            blurredSnapLayer.renderEffect = RenderEffect
-                                .createBlurEffect(3.8f * densityPx, 3.8f * densityPx, Shader.TileMode.CLAMP)
-                                .asComposeRenderEffect()
-                        }
-                        blurBakedKey[0] = bakeTag
-                    }
-                    drawLayer(gallerySnapLayer)
-                    drawRect(
-                        color = galleryBg,
-                        topLeft = Offset(cell.left - 4f, cell.top - 4f),
-                        size = Size(cell.width + 8f, cell.height + 10f),
-                    )
-                    if (bgProgress > 0.01f) {
-                        blurredSnapLayer.alpha = bgProgress
+                    if (bgP < 0.992f || backdrop.bakedVersion < 0) {
                         scale(
-                            scaleX = size.width / (sw / 4f).coerceAtLeast(1f),
-                            scaleY = size.height / (sh / 4f).coerceAtLeast(1f),
+                            scaleX = size.width / sw.toFloat(),
+                            scaleY = size.height / sh.toFloat(),
                             pivot = Offset.Zero,
                         ) {
-                            drawLayer(blurredSnapLayer)
+                            drawLayer(backdrop.snapLayer)
                         }
                     }
-                    if (bgDimAlpha > 0.004f) {
-                        drawRect(Color.Black.copy(alpha = bgDimAlpha))
+                    if (bgP > 0.004f && backdrop.bakedVersion >= 0) {
+                        backdrop.blurredLayer.alpha = bgP
+                        scale(
+                            scaleX = size.width / backdrop.bakedW.coerceAtLeast(1).toFloat(),
+                            scaleY = size.height / backdrop.bakedH.coerceAtLeast(1).toFloat(),
+                            pivot = Offset.Zero,
+                        ) {
+                            drawLayer(backdrop.blurredLayer)
+                        }
                     }
+                    backdrop.drawEdgeFeather(this, galleryBg, bgP, density)
+                }
+                if (bgDimAlpha > 0.004f) {
+                    drawRect(Color.Black.copy(alpha = bgDimAlpha))
                 }
 
                 // API < 33 fallback: feathered DST_OUT punch with fade-in
                 val rev = openBackdrop.revealP.coerceIn(0f, 1f)
-                if (!useAgsl && rev > 0.004f) {
-                    val uPos = OpenPosGraph.transform(t)
-                    val startW = (startPose?.width ?: (if (!z.picturePreTurned && odd) cell.height else cell.width)).coerceAtLeast(1f)
-                    val startH = (startPose?.height ?: (if (!z.picturePreTurned && odd) cell.width else cell.height)).coerceAtLeast(1f)
+                val liveValid = vm.session != null && !vm.isLeaving && vm.activeOpeningFlight === z && vm.isArtworkOpen(z.folderName)
+                if (!useAgsl && liveValid && rev > 0.004f) {
+                    val t = openBackdrop.rawT.coerceIn(0f, 1f)
+                    val uSize = OpenSizeGraph.transform(t)
+                    val orig = rootOriginRef[0]
+                    val cell = z.cell.translate(-orig)
+                    val startScale = bgScaleFor(z.startBgProgress)
+                    val winCenter = Offset(winW * 0.5f, winH * 0.5f)
+                    val baseStartW = (if (!z.picturePreTurned && odd) cell.height else cell.width).coerceAtLeast(1f) * startScale
+                    val baseStartH = (if (!z.picturePreTurned && odd) cell.width else cell.height).coerceAtLeast(1f) * startScale
+                    val startW = (startPose?.width ?: baseStartW).coerceAtLeast(1f)
+                    val startH = (startPose?.height ?: baseStartH).coerceAtLeast(1f)
                     val endW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
                     val endH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
+                    val isZoomedOpen = startPose == null && (endW > winW * 1.02f || endH > winH * 1.02f)
+                    val uPos = if (isZoomedOpen) uSize else OpenPosGraph.transform(t)
                     val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
                     val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
-                    val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else cell.center
+                    val baseStartCenter = winCenter + (cell.center - winCenter) * startScale
+                    val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else baseStartCenter
                     val curCenter = lerp(startCenter, canvasPlace.centre - orig, uPos)
 
                     val maskE = RevealMaskGraph.transform(rev)
@@ -558,6 +1005,53 @@ private fun OpeningBackdropLayer(
 }
 
 @Composable
+private fun ReverseCloseBackdropLayer(
+    vm: CanvasViewModel,
+    backdrop: GalleryBackdropLayers,
+) {
+    val isLight = Pc.light
+    val galleryBg = Pc.GalleryBackground
+    Box(
+        Modifier
+            .fillMaxSize()
+            .drawBehind {
+                val bgP = vm.zoomBgProgress.coerceIn(0f, 1f)
+                val sw = backdrop.snapLayer.size.width
+                val sh = backdrop.snapLayer.size.height
+                drawRect(galleryBg)
+                if (sw <= 0 || sh <= 0) return@drawBehind
+                val bgScale = bgScaleFor(bgP)
+                val bgDimAlpha = bgDimFor(bgP, isLight)
+                scale(bgScale, bgScale, pivot = center) {
+                    if (bgP < 0.992f || backdrop.bakedVersion < 0) {
+                        scale(
+                            scaleX = size.width / sw.toFloat(),
+                            scaleY = size.height / sh.toFloat(),
+                            pivot = Offset.Zero,
+                        ) {
+                            drawLayer(backdrop.snapLayer)
+                        }
+                    }
+                    if (bgP > 0.004f && backdrop.bakedVersion >= 0) {
+                        backdrop.blurredLayer.alpha = bgP
+                        scale(
+                            scaleX = size.width / backdrop.bakedW.coerceAtLeast(1).toFloat(),
+                            scaleY = size.height / backdrop.bakedH.coerceAtLeast(1).toFloat(),
+                            pivot = Offset.Zero,
+                        ) {
+                            drawLayer(backdrop.blurredLayer)
+                        }
+                    }
+                    backdrop.drawEdgeFeather(this, galleryBg, bgP, density)
+                }
+                if (bgDimAlpha > 0.004f) {
+                    drawRect(Color.Black.copy(alpha = bgDimAlpha))
+                }
+            },
+    )
+}
+
+@Composable
 private fun OpeningFlightCard(
     vm: CanvasViewModel,
     z: CanvasViewModel.GalleryZoom,
@@ -568,7 +1062,7 @@ private fun OpeningFlightCard(
     winH: Float,
     densityPx: Float,
 ) {
-    val clock = remember(z.id) { FlightClock() }
+    val clock = remember(z.id) { FlightClock().apply { rawT = z.lastRawT } }
     var drawn by remember(z.id) { mutableStateOf(false) }
 
     DisposableEffect(z.id) {
@@ -608,28 +1102,48 @@ private fun OpeningFlightCard(
         }
 
         val paceDiv = pace.coerceIn(0.25f, 4f)
-        val totalSec = if (z.startPose != null) zLerp(0.42f, OPEN_DURATION_SEC, 1f - z.startBgProgress.coerceIn(0f, 0.7f)) else OPEN_DURATION_SEC
-        var elapsed = 0f
-        var revealElapsed = 0f
-        var lastNs = withFrameNanos { it }
+        if (z.durationSec <= 0f) {
+            z.durationSec = if (z.startPose != null) zLerp(0.38f, OPEN_DURATION_SEC, 1f - z.startBgProgress.coerceIn(0f, 0.7f)) else OPEN_DURATION_SEC
+        }
+        var revealStartNs = 0L
+        val firstNs = withFrameNanos { it }
+        if (z.startNs == 0L) z.startNs = firstNs
+        var prevFrameNs = firstNs
+        var prevT = 0f
+        var shiftedNs = 0L
+        var maxGapNs = 0L
+        var maxGapT = 0f
 
         while (true) {
             val nowNs = withFrameNanos { it }
-            val rawDt = (nowNs - lastNs) / 1_000_000_000f
-            lastNs = nowNs
-            val dt = (rawDt / paceDiv).coerceIn(0.001f, 0.033f)
-
-            elapsed += dt
-            val t = (elapsed / totalSec).coerceIn(0f, 1f)
+            val gapNs = (nowNs - prevFrameNs).coerceAtLeast(0L)
+            prevFrameNs = nowNs
+            if (gapNs > maxGapNs) {
+                maxGapNs = gapNs
+                maxGapT = prevT
+            }
+            // Cegah kartu langsung melompat ke ujung jika ada hitch CPU/GPU selama penerbangan (120 Hz)
+            if (gapNs > 22_000_000L && prevT < 0.90f && shiftedNs < 600_000_000L) {
+                val shift = (gapNs - 8_333_333L).coerceAtMost(600_000_000L - shiftedNs)
+                z.startNs += shift
+                shiftedNs += shift
+            }
+            val elapsed = ((nowNs - z.startNs).coerceAtLeast(0L) / 1_000_000_000f) / paceDiv
+            val t = (elapsed / z.durationSec).coerceIn(0f, 1f)
+            prevT = t
+            z.lastRawT = t
             clock.rawT = t
             openBackdrop.rawT = t
 
-            if (drawn && t >= REVEAL_START_T) {
-                revealElapsed += dt
-                val rev = (revealElapsed / REVEAL_DURATION_SEC).coerceIn(0f, 1f)
+            if (vm.session == null || vm.isLeaving) {
+                openBackdrop.revealP = 0f
+                openBackdrop.backdropFade = 0f
+            } else if (drawn && t >= REVEAL_START_T) {
+                if (revealStartNs == 0L) revealStartNs = nowNs
+                val revElapsed = ((nowNs - revealStartNs).coerceAtLeast(0L) / 1_000_000_000f) / paceDiv
+                val rev = (revElapsed / REVEAL_DURATION_SEC).coerceIn(0f, 1f)
                 openBackdrop.revealP = rev
                 openBackdrop.backdropFade = zSmoothstep(0.10f, 0.92f, rev)
-                // Crossfade artwork card cleanly only once 3D tilt is finishing its smooth ease-out to flat
                 clock.cardHandoff = zSmoothstep(0.75f, 1.00f, rev) * zSmoothstep(0.88f, 1.00f, t)
                 vm.canvasUiReveal = UiEmergeGraph.transform(rev)
                 if (rev >= 0.78f && !openBackdrop.liveReady) {
@@ -639,6 +1153,12 @@ private fun OpeningFlightCard(
             if (t >= 1f && openBackdrop.revealP >= 0.999f) break
         }
 
+        if (maxGapNs > 16_000_000L) {
+            io.github.artcraftandroid.procraft.AppLog.w(
+                "open_perf",
+                "flight maxGap=${maxGapNs / 1_000_000L}ms at t=${"%.2f".format(maxGapT)} (shifted=${shiftedNs / 1_000_000L}ms)",
+            )
+        }
         vm.canvasUiReveal = 1f
         vm.finishGalleryFlight(z)
     }
@@ -647,6 +1167,7 @@ private fun OpeningFlightCard(
     val odd = Math.floorMod(z.turns, 2) == 1
     val canvasPlace = z.canvas
     val startPose = z.startPose
+    val startBgScale = bgScaleFor(z.startBgProgress)
     val baseTurn = Math.floorMod(z.turns, 4) * (PI / 2.0).toFloat()
     var deltaAngle = canvasPlace.angle - baseTurn
     while (deltaAngle > PI) deltaAngle -= (2.0 * PI).toFloat()
@@ -660,8 +1181,9 @@ private fun OpeningFlightCard(
     val fitK = minOf(winW / aspectW, winH / aspectH).coerceAtMost(1f)
     val layWdp = with(density) { (aspectW * fitK).coerceAtLeast(1f).toDp() }
     val layHdp = with(density) { (aspectH * fitK).coerceAtLeast(1f).toDp() }
+    val winCenter = Offset(winW * 0.5f, winH * 0.5f)
 
-    // Shadow behind opening card
+    // Opening 3D Artwork Card (pure tilt, cached quantized RoundedCornerShape, zero peel)
     Box(
         Modifier
             .size(layWdp, layHdp)
@@ -670,92 +1192,32 @@ private fun OpeningFlightCard(
                 val lh = size.height.coerceAtLeast(1f)
                 val t = clock.rawT.coerceIn(0f, 1f)
                 val uSize = OpenSizeGraph.transform(t)
-                val uPos = OpenPosGraph.transform(t)
-                val roundEnv = smoothThreeKeyBell(t, peakT = 0.42f)
-                val cardAlpha = (1f - clock.cardHandoff).coerceIn(0f, 1f)
-                val shadowAlpha = 0.28f * roundEnv * cardAlpha
-                alpha = shadowAlpha
-                if (shadowAlpha <= 0.004f) return@graphicsLayer
-
-                val orig = rootOriginRef[0]
-                val cell = z.cell.translate(-orig)
-                val startW = (startPose?.width ?: (if (!z.picturePreTurned && odd) cell.height else cell.width)).coerceAtLeast(1f)
-                val startH = (startPose?.height ?: (if (!z.picturePreTurned && odd) cell.width else cell.height)).coerceAtLeast(1f)
-                val endW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
-                val endH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
-                val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
-                val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
-                val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else cell.center
-                val curCenter = lerp(startCenter, canvasPlace.centre - orig, uPos)
-
-                val nx = ((cell.center.x - winW * 0.5f) / (winW * 0.5f)).coerceIn(-1f, 1f)
-                val tiltBell = smoothThreeKeyBell(t, peakT = 0.44f)
-                val rotX: Float
-                val rotY: Float
-                val drawAngleDeg: Float
-                val screenCornerPx: Float
-                if (startPose != null) {
-                    val decay = 1f - TiltFallGraph.transform(t)
-                    rotX = startPose.rotX * decay + 6.5f * tiltBell
-                    rotY = startPose.rotY * decay - nx * 3.4f * tiltBell
-                    drawAngleDeg = zLerp(startPose.rotZ, targetCanvasAngleDeg, uSize)
-                    screenCornerPx = zLerp(startPose.cornerPx, 0f, TiltFallGraph.transform(t))
-                } else {
-                    rotX = 8.5f * tiltBell
-                    rotY = -nx * 3.2f * tiltBell
-                    drawAngleDeg = zLerp(startCellAngleDeg, targetCanvasAngleDeg, uSize)
-                    val baseCornerDp = zLerp(8f, 0f, zSmoothstep(0.55f, 1.0f, t))
-                    val maxCornerDp = (minOf(cardW, cardH) * 0.44f / densityPx).coerceAtLeast(0f)
-                    screenCornerPx = (baseCornerDp + 26f * roundEnv).coerceIn(0f, maxCornerDp) * densityPx
-                }
-
-                val sx = (cardW / lw).coerceAtLeast(0.01f) * 1.022f
-                val sy = (cardH / lh).coerceAtLeast(0.01f) * 1.022f
-                val avgScale = (sx + sy) * 0.5f
-                val localCornerPx = (screenCornerPx / avgScale).coerceIn(0f, minOf(lw, lh) * 0.48f)
-
-                scaleX = sx
-                scaleY = sy
-                translationX = curCenter.x - lw * 0.5f
-                translationY = curCenter.y - lh * 0.5f + 10f * densityPx * roundEnv
-                rotationX = rotX
-                rotationY = rotY
-                rotationZ = drawAngleDeg
-                cameraDistance = WIDE_CAMERA_DISTANCE * this.density
-                transformOrigin = TransformOrigin.Center
-                clip = true
-                shape = RoundedCornerShape(localCornerPx)
-            }
-            .background(Color.Black),
-    )
-
-    // Opening 3D Artwork Card
-    Box(
-        Modifier
-            .size(layWdp, layHdp)
-            .graphicsLayer {
-                val lw = size.width.coerceAtLeast(1f)
-                val lh = size.height.coerceAtLeast(1f)
-                val t = clock.rawT.coerceIn(0f, 1f)
-                val uSize = OpenSizeGraph.transform(t)
-                val uPos = OpenPosGraph.transform(t)
                 val cardAlpha = (1f - clock.cardHandoff).coerceIn(0f, 1f)
                 alpha = cardAlpha
 
                 val orig = rootOriginRef[0]
                 val cell = z.cell.translate(-orig)
-                val startW = (startPose?.width ?: (if (!z.picturePreTurned && odd) cell.height else cell.width)).coerceAtLeast(1f)
-                val startH = (startPose?.height ?: (if (!z.picturePreTurned && odd) cell.width else cell.height)).coerceAtLeast(1f)
+                val baseStartW = (if (!z.picturePreTurned && odd) cell.height else cell.width).coerceAtLeast(1f) * startBgScale
+                val baseStartH = (if (!z.picturePreTurned && odd) cell.width else cell.height).coerceAtLeast(1f) * startBgScale
+                val startW = (startPose?.width ?: baseStartW).coerceAtLeast(1f)
+                val startH = (startPose?.height ?: baseStartH).coerceAtLeast(1f)
                 val endW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
                 val endH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
                 val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
                 val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
-                val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else cell.center
+
+                val isZoomedOpen = startPose == null && (endW > winW * 1.02f || endH > winH * 1.02f)
+                val uPos = if (isZoomedOpen) uSize else OpenPosGraph.transform(t)
+                val baseStartCenter = winCenter + (cell.center - winCenter) * startBgScale
+                val startCenter = if (startPose != null) Offset(startPose.centerX, startPose.centerY) else baseStartCenter
                 val curCenter = lerp(startCenter, canvasPlace.centre - orig, uPos)
 
+                val visRatio = maxOf(cardW / winW, cardH / winH)
+                val roundGate = 1f - zSmoothstep(0.85f, 1.12f, visRatio)
                 val nx = ((cell.center.x - winW * 0.5f) / (winW * 0.5f)).coerceIn(-1f, 1f)
-                val tiltBell = smoothThreeKeyBell(t, peakT = 0.44f)
-                val roundEnv = smoothThreeKeyBell(t, peakT = 0.42f)
+                val ny = ((cell.center.y - winH * 0.5f) / (winH * 0.5f)).coerceIn(-1f, 1f)
+                val tiltBell = smoothThreeKeyBell(t, peakT = TILT_PEAK_T)
+                val roundEnv = (smoothThreeKeyBell(t, peakT = TILT_PEAK_T) * roundGate).coerceIn(0f, 1f)
                 val rotX: Float
                 val rotY: Float
                 val drawAngleDeg: Float
@@ -763,22 +1225,24 @@ private fun OpeningFlightCard(
                 val mirrorScaleX: Float
                 if (startPose != null) {
                     val decay = 1f - TiltFallGraph.transform(t)
-                    rotX = startPose.rotX * decay + 6.5f * tiltBell
-                    rotY = startPose.rotY * decay - nx * 3.4f * tiltBell
+                    rotX = startPose.rotX * decay + ny * OPEN_INTERRUPT_TILT_X_DEG * tiltBell
+                    rotY = startPose.rotY * decay - nx * OPEN_INTERRUPT_TILT_Y_DEG * tiltBell
                     drawAngleDeg = zLerp(startPose.rotZ, targetCanvasAngleDeg, uSize)
                     screenCornerPx = zLerp(startPose.cornerPx, 0f, TiltFallGraph.transform(t))
                     mirrorScaleX = zLerp(startPose.mirrorX, targetMirrorX, uSize)
                 } else {
-                    rotX = 8.5f * tiltBell
-                    rotY = -nx * 3.2f * tiltBell
+                    val tiltGate = 1f - zSmoothstep(1.25f, 1.85f, visRatio)
+                    val tiltEnv = (tiltBell * tiltGate).coerceIn(0f, 1f)
+                    rotX = ny * OPEN_TILT_X_DEG * tiltEnv
+                    rotY = -nx * OPEN_TILT_Y_DEG * tiltEnv
                     drawAngleDeg = zLerp(startCellAngleDeg, targetCanvasAngleDeg, uSize)
-                    val baseCornerDp = zLerp(8f, 0f, zSmoothstep(0.55f, 1.0f, t))
+                    val baseCornerDp = zLerp(8f * startBgScale, 0f, zSmoothstep(0.55f, 1.0f, t)) * roundGate
                     val maxCornerDp = (minOf(cardW, cardH) * 0.44f / densityPx).coerceAtLeast(0f)
                     screenCornerPx = (baseCornerDp + 26f * roundEnv).coerceIn(0f, maxCornerDp) * densityPx
                     mirrorScaleX = if (canvasPlace.mirrored) (1f - 2f * uSize) else 1f
                 }
 
-                // Publish exact live pose (0 allocations) so mid-flight Back reverses seamlessly from this frame
+                // Publish exact live pose (0 allocations) so mid-flight Back reverses seamlessly
                 val lp = z.livePose
                 lp.centerX = curCenter.x
                 lp.centerY = curCenter.y
@@ -789,9 +1253,13 @@ private fun OpeningFlightCard(
                 lp.rotZ = drawAngleDeg
                 lp.cornerPx = screenCornerPx
                 lp.mirrorX = mirrorScaleX
+                lp.bgProgress = vm.zoomBgProgress
                 lp.valid = true
 
-                if (cardAlpha <= 0.004f) return@graphicsLayer
+                if (cardAlpha <= 0.004f) {
+                    renderEffect = null
+                    return@graphicsLayer
+                }
 
                 val sx = (cardW / lw).coerceAtLeast(0.01f)
                 val sy = (cardH / lh).coerceAtLeast(0.01f)
@@ -807,33 +1275,14 @@ private fun OpeningFlightCard(
                 rotationZ = drawAngleDeg
                 cameraDistance = WIDE_CAMERA_DISTANCE * this.density
                 transformOrigin = TransformOrigin.Center
-                clip = localCornerPx > 0.25f
-                if (localCornerPx > 0.25f) {
-                    shape = RoundedCornerShape(localCornerPx)
+                renderEffect = null
+                val shouldClip = localCornerPx > 1f
+                clip = shouldClip
+                if (shouldClip) {
+                    shape = CornerShapeCache.get(localCornerPx)
                 }
             }
-            .background(Color.White)
-            .drawWithContent {
-                drawContent()
-                val t = clock.rawT.coerceIn(0f, 1f)
-                val roundEnv = smoothThreeKeyBell(t, peakT = 0.42f)
-                val cardAlpha = (1f - clock.cardHandoff).coerceIn(0f, 1f)
-                val rimAlpha = 0.28f * roundEnv * cardAlpha
-                if (rimAlpha > 0.008f) {
-                    val lw = size.width.coerceAtLeast(1f)
-                    val lh = size.height.coerceAtLeast(1f)
-                    val lp = z.livePose
-                    val avgScale = ((lp.width / lw) + (lp.height / lh)) * 0.5f
-                    val safeScale = avgScale.coerceAtLeast(0.05f)
-                    val localCornerPx = (lp.cornerPx / safeScale).coerceIn(0f, minOf(lw, lh) * 0.48f)
-                    drawRoundRect(
-                        brush = rimBrush,
-                        alpha = rimAlpha,
-                        cornerRadius = CornerRadius(localCornerPx, localCornerPx),
-                        style = Stroke(width = (1.15f * densityPx / safeScale).coerceAtLeast(0.5f)),
-                    )
-                }
-            },
+            .background(Color.White),
     ) {
         val pic = z.picture
         if (pic != null) {
@@ -852,6 +1301,7 @@ private fun OpeningFlightCard(
 private fun ClosingFlightCard(
     vm: CanvasViewModel,
     z: CanvasViewModel.GalleryZoom,
+    backdrop: GalleryBackdropLayers,
     openBackdrop: OpenBackdropState,
     rootOriginRef: Array<Offset>,
     rimBrush: Brush,
@@ -859,36 +1309,52 @@ private fun ClosingFlightCard(
     winH: Float,
     densityPx: Float,
 ) {
-    val clock = remember(z.id) { FlightClock() }
+    val clock = remember(z.id) { FlightClock().apply { rawT = z.lastRawT } }
+    val odd = Math.floorMod(z.turns, 2) == 1
+    val startPose = z.startPose
+    val winCenter = Offset(winW * 0.5f, winH * 0.5f)
+
+    // Distance-scaled duration & wobble so short mid-open cancels snap cleanly home instead of lingering
+    val (closeTotalSec, closeRemFrac) = remember(z.id) {
+        if (startPose == null) {
+            CLOSE_DURATION_SEC to 1f
+        } else {
+            val startBg = z.startBgProgress.coerceIn(0f, 1f)
+            val cellLocal = z.cell.translate(-rootOriginRef[0])
+            val sScale = bgScaleFor(startBg)
+            val cellW0 = (if (!z.picturePreTurned && odd) cellLocal.height else cellLocal.width).coerceAtLeast(1f) * sScale
+            val cellH0 = (if (!z.picturePreTurned && odd) cellLocal.width else cellLocal.height).coerceAtLeast(1f) * sScale
+            val cellC0 = winCenter + (cellLocal.center - winCenter) * sScale
+            val sizeDiff = maxOf(abs(startPose.width - cellW0) / winW, abs(startPose.height - cellH0) / winH)
+            val winDiag = hypot(winW, winH).coerceAtLeast(1f)
+            val posDiff = hypot(startPose.centerX - cellC0.x, startPose.centerY - cellC0.y) / winDiag
+            val remFrac = (maxOf(sizeDiff, posDiff * 1.4f) / 0.65f).coerceIn(0.18f, 1f)
+            zLerp(0.46f, 0.64f, remFrac) to remFrac
+        }
+    }
 
     DisposableEffect(z.id) {
         onDispose {
             z.closeCoverDrawn.complete(Unit)
-            z.livePose.bgProgress = 0f
-            vm.updateClosingBgProgress()
             vm.clearWideColorIfGallery()
         }
     }
 
     LaunchedEffect(z.id) {
         val pace = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
-        val startBg = z.startBgProgress.coerceIn(0f, 1f)
-        z.livePose.bgProgress = startBg
-        vm.updateClosingBgProgress()
 
         if (pace <= 0.01f) {
             z.closeCoverDrawn.complete(Unit)
+            z.lastRawT = 1f
             clock.rawT = 1f
+            z.landed = true
             if (z.startPose == null) {
                 snapshotFlow { vm.screen == Screen.GALLERY || vm.activeOpeningFlight != null }.first { it }
             }
-            z.livePose.bgProgress = 0f
             vm.finishGalleryFlight(z)
             return@LaunchedEffect
         }
 
-        // Normal close: paint 1 cover frame over live canvas -> swap to GALLERY -> start gliding immediately
-        // Reversed close (from mid-open Back): already on GALLERY & covered -> starts moving on next frame (0ms)
         if (z.startPose == null) {
             withFrameNanos { }
             z.closeCoverDrawn.complete(Unit)
@@ -896,32 +1362,62 @@ private fun ClosingFlightCard(
         }
 
         val paceDiv = pace.coerceIn(0.25f, 4f)
-        val totalSec = if (z.startPose != null) zLerp(0.36f, CLOSE_DURATION_SEC, startBg.coerceIn(0.2f, 1f)) else CLOSE_DURATION_SEC
-        var elapsed = 0f
-        var lastNs = withFrameNanos { it }
+        if (z.durationSec <= 0f) z.durationSec = closeTotalSec
+        val firstNs = withFrameNanos { it }
+        if (z.startNs == 0L) z.startNs = firstNs
+        var prevFrameNs = firstNs
+        var prevT = z.lastRawT
+        var shiftedNs = 0L
+        var dismissStartNs = 0L
+        var forceDismiss = false
 
         while (true) {
             val nowNs = withFrameNanos { it }
-            val rawDt = (nowNs - lastNs) / 1_000_000_000f
-            lastNs = nowNs
-            val dt = (rawDt / paceDiv).coerceIn(0.001f, 0.033f)
-
-            elapsed += dt
-            val t = (elapsed / totalSec).coerceIn(0f, 1f)
+            val gapNs = (nowNs - prevFrameNs).coerceAtLeast(0L)
+            prevFrameNs = nowNs
+            // Cegah kartu penutup loncat langsung ke akhir saat ada frame hitch (120 Hz)
+            if (gapNs > 22_000_000L && prevT < 0.90f && shiftedNs < 600_000_000L) {
+                val shift = (gapNs - 8_333_333L).coerceAtMost(600_000_000L - shiftedNs)
+                z.startNs += shift
+                shiftedNs += shift
+            }
+            val elapsed = ((nowNs - z.startNs).coerceAtLeast(0L) / 1_000_000_000f) / paceDiv
+            val t = (elapsed / z.durationSec).coerceIn(0f, 1f)
+            prevT = t
+            z.lastRawT = t
             clock.rawT = t
 
-            val closeE = CloseSizeGraph.transform(t)
-            z.livePose.bgProgress = (startBg * (1f - closeE)).coerceIn(0f, 1f)
-            vm.updateClosingBgProgress()
+            val stackChanged = vm.screen == Screen.GALLERY && vm.openStack?.dir?.path != z.fromStackPath
+            if (stackChanged) forceDismiss = true
+            val visKey = "${z.fromStackPath.orEmpty()}|${z.folderName.orEmpty()}"
+            val offScreen = vm.screen == Screen.GALLERY &&
+                !forceDismiss &&
+                z.folderName != null &&
+                t > 0.05f &&
+                visKey !in vm.visibleThumbKeys
+
+            if (forceDismiss || offScreen) {
+                if (dismissStartNs == 0L) dismissStartNs = nowNs
+            } else if (dismissStartNs != 0L) {
+                dismissStartNs = 0L
+                clock.dismissAlpha = 1f
+            }
+
+            if (dismissStartNs != 0L) {
+                val dElapsed = ((nowNs - dismissStartNs).coerceAtLeast(0L) / 1_000_000_000f) / paceDiv
+                clock.dismissAlpha = (1f - dElapsed / 0.16f).coerceIn(0f, 1f)
+                if (clock.dismissAlpha <= 0.004f) {
+                    clock.dismissAlpha = 0f
+                    break
+                }
+            }
+
             if (t >= 1f) break
         }
 
-        z.livePose.bgProgress = 0f
-        vm.updateClosingBgProgress()
-
-        // If another artwork is currently opening on top, rest seamlessly in the thumbnail slot
-        // until the opening backdrop finishes fading away (avoids an empty-slot flash in the snapshot).
-        if (vm.activeOpeningFlight != null && openBackdrop.backdropFade < 0.99f) {
+        z.landed = true
+        // Only hold motionless in its own slot if the snapshot itself has holes; clean snapshots already have intact thumbnails
+        if (clock.dismissAlpha > 0.01f && backdrop.snapHasHoles && vm.activeOpeningFlight != null && openBackdrop.backdropFade < 0.99f) {
             snapshotFlow { vm.activeOpeningFlight == null || openBackdrop.backdropFade >= 0.99f }.first { it }
         }
 
@@ -929,9 +1425,7 @@ private fun ClosingFlightCard(
     }
 
     val density = LocalDensity.current
-    val odd = Math.floorMod(z.turns, 2) == 1
     val canvasPlace = z.canvas
-    val startPose = z.startPose
     val baseTurn = Math.floorMod(z.turns, 4) * (PI / 2.0).toFloat()
     var deltaAngle = canvasPlace.angle - baseTurn
     while (deltaAngle > PI) deltaAngle -= (2.0 * PI).toFloat()
@@ -939,14 +1433,15 @@ private fun ClosingFlightCard(
     val targetCellAngleDeg = Math.toDegrees((if (z.picturePreTurned) 0.0 else baseTurn.toDouble())).toFloat()
     val startCanvasAngleDeg = Math.toDegrees((if (z.picturePreTurned) deltaAngle.toDouble() else (baseTurn + deltaAngle).toDouble())).toFloat()
 
-    // Safe viewport-clamped layout size so zoomed-in closes never get clamped/offset
     val aspectW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
     val aspectH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
     val fitK = minOf(winW / aspectW, winH / aspectH).coerceAtMost(1f)
     val layWdp = with(density) { (aspectW * fitK).coerceAtLeast(1f).toDp() }
     val layHdp = with(density) { (aspectH * fitK).coerceAtLeast(1f).toDp() }
+    val minParallelFade = remember(z.id) { floatArrayOf(z.minParallelFade) }
+    val lastGoodCellRef = remember(z.id) { arrayOf(z.cell) }
 
-    // Shadow behind closing card
+    // Closing 3D Artwork Card (pure tilt + elastic zoom-out 1.0 -> 0.5 -> 1.04 -> 1.0)
     Box(
         Modifier
             .size(layWdp, layHdp)
@@ -954,117 +1449,53 @@ private fun ClosingFlightCard(
                 val lw = size.width.coerceAtLeast(1f)
                 val lh = size.height.coerceAtLeast(1f)
                 val t = clock.rawT.coerceIn(0f, 1f)
-                val e = CloseSizeGraph.transform(t)
-                val uSize = 1f - e
-                val orig = rootOriginRef[0]
-                val cell = z.cell.translate(-orig)
-                val cellW = (if (!z.picturePreTurned && odd) cell.height else cell.width).coerceAtLeast(1f)
-                val cellH = (if (!z.picturePreTurned && odd) cell.width else cell.height).coerceAtLeast(1f)
-                val fullW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
-                val fullH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
-
-                val cardW = if (startPose != null) zLerp(startPose.width, cellW, e).coerceAtLeast(1f) else zLerp(cellW, fullW, uSize).coerceAtLeast(1f)
-                val cardH = if (startPose != null) zLerp(startPose.height, cellH, e).coerceAtLeast(1f) else zLerp(cellH, fullH, uSize).coerceAtLeast(1f)
-
-                val visRatio = maxOf(cardW / winW, cardH / winH)
-                val roundGate = 1f - zSmoothstep(0.85f, 1.12f, visRatio)
-                val roundBell = smoothThreeKeyBell(t, peakT = 0.44f)
-                val roundEnv = if (startPose != null) {
-                    (1f - TiltFallGraph.transform(t)) * roundGate
-                } else {
-                    (roundBell * roundGate).coerceIn(0f, 1f)
-                }
-                val parallelFade = if (openBackdrop.ownerId != -1L) (1f - openBackdrop.backdropFade).coerceIn(0f, 1f) else 1f
-                val shadowAlpha = 0.28f * roundEnv * parallelFade
-                alpha = shadowAlpha
-                if (shadowAlpha <= 0.004f) return@graphicsLayer
-
-                val isZoomedClose = startPose == null && (fullW > winW * 1.02f || fullH > winH * 1.02f)
-                val ePos = if (isZoomedClose) e else ClosePosGraph.transform(t)
-                val curCenter = if (startPose != null) {
-                    lerp(Offset(startPose.centerX, startPose.centerY), cell.center, ePos)
-                } else {
-                    lerp(cell.center, canvasPlace.centre - orig, 1f - ePos)
-                }
-
-                val nx = ((cell.center.x - winW * 0.5f) / (winW * 0.5f)).coerceIn(-1f, 1f)
-                val tiltBell = smoothThreeKeyBell(t, peakT = 0.44f)
-                val rotX: Float
-                val rotY: Float
-                val drawAngleDeg: Float
-                val screenCornerPx: Float
-                if (startPose != null) {
-                    val decay = 1f - TiltFallGraph.transform(t)
-                    rotX = startPose.rotX * decay - 5.2f * tiltBell
-                    rotY = startPose.rotY * decay + nx * 2.8f * tiltBell
-                    drawAngleDeg = zLerp(startPose.rotZ, targetCellAngleDeg, e)
-                    screenCornerPx = zLerp(startPose.cornerPx, 8f * densityPx, TiltFallGraph.transform(t))
-                } else {
-                    val tiltGate = 1f - zSmoothstep(1.25f, 1.85f, visRatio)
-                    val tiltEnv = (tiltBell * tiltGate).coerceIn(0f, 1f)
-                    rotX = -7.5f * tiltEnv
-                    rotY = nx * 3.0f * tiltEnv
-                    drawAngleDeg = zLerp(targetCellAngleDeg, startCanvasAngleDeg, uSize)
-                    val baseCornerDp = zLerp(0f, 8f, zSmoothstep(0.0f, 0.45f, t)) * roundGate
-                    val maxCornerDp = (minOf(cardW, cardH) * 0.44f / densityPx).coerceAtLeast(0f)
-                    screenCornerPx = (baseCornerDp + 26f * roundEnv).coerceIn(0f, maxCornerDp) * densityPx
-                }
-
-                val sx = (cardW / lw).coerceAtLeast(0.01f) * 1.022f
-                val sy = (cardH / lh).coerceAtLeast(0.01f) * 1.022f
-                val avgScale = (sx + sy) * 0.5f
-                val localCornerPx = (screenCornerPx / avgScale).coerceIn(0f, minOf(lw, lh) * 0.48f)
-
-                scaleX = sx
-                scaleY = sy
-                translationX = curCenter.x - lw * 0.5f
-                translationY = curCenter.y - lh * 0.5f + 10f * densityPx * roundEnv
-                rotationX = rotX
-                rotationY = rotY
-                rotationZ = drawAngleDeg
-                cameraDistance = WIDE_CAMERA_DISTANCE * this.density
-                transformOrigin = TransformOrigin.Center
-                clip = true
-                shape = RoundedCornerShape(localCornerPx)
-            }
-            .background(Color.Black),
-    )
-
-    // Closing 3D Artwork Card
-    Box(
-        Modifier
-            .size(layWdp, layHdp)
-            .graphicsLayer {
-                val lw = size.width.coerceAtLeast(1f)
-                val lh = size.height.coerceAtLeast(1f)
-                val t = clock.rawT.coerceIn(0f, 1f)
-                val e = CloseSizeGraph.transform(t)
-                val uSize = 1f - e
-                val parallelFade = if (openBackdrop.ownerId != -1L) (1f - openBackdrop.backdropFade).coerceIn(0f, 1f) else 1f
-                alpha = parallelFade
+                val ePhase = closeElasticProgress(t)
+                val uSize = 1f - ePhase
+                val rawParallelFade = if (openBackdrop.ownerId != -1L) (1f - zSmoothstep(0.28f, 0.98f, openBackdrop.backdropFade)).coerceIn(0f, 1f) else minParallelFade[0]
+                val parallelFade = minOf(minParallelFade[0], rawParallelFade)
+                minParallelFade[0] = parallelFade
+                z.minParallelFade = parallelFade
+                val alphaNow = parallelFade * clock.dismissAlpha
+                alpha = alphaNow
 
                 val orig = rootOriginRef[0]
-                val cell = z.cell.translate(-orig)
-                val cellW = (if (!z.picturePreTurned && odd) cell.height else cell.width).coerceAtLeast(1f)
-                val cellH = (if (!z.picturePreTurned && odd) cell.width else cell.height).coerceAtLeast(1f)
+                val sameStack = vm.openStack?.dir?.path == z.fromStackPath
+                val visKey = "${z.fromStackPath.orEmpty()}|${z.folderName.orEmpty()}"
+                val rawCell = if (vm.screen == Screen.GALLERY && sameStack && z.folderName != null && visKey in vm.visibleThumbKeys) {
+                    val targetRatio = (z.cell.width / z.cell.height.coerceAtLeast(1f)).coerceAtLeast(0.01f)
+                    val updated = vm.thumbBoxAt[z.folderName]?.let { fittedIn(it, targetRatio) }
+                        ?: vm.thumbAt[z.folderName]
+                        ?: lastGoodCellRef[0]
+                    lastGoodCellRef[0] = updated
+                    updated
+                } else {
+                    lastGoodCellRef[0]
+                }
+                val cell = rawCell.translate(-orig)
+                val liveBgScale = bgScaleFor(vm.zoomBgProgress)
+                val cellW = (if (!z.picturePreTurned && odd) cell.height else cell.width).coerceAtLeast(1f) * liveBgScale
+                val cellH = (if (!z.picturePreTurned && odd) cell.width else cell.height).coerceAtLeast(1f) * liveBgScale
+                val cellCenter = winCenter + (cell.center - winCenter) * liveBgScale
                 val fullW = (if (z.picturePreTurned && odd) canvasPlace.size.height else canvasPlace.size.width).coerceAtLeast(1f)
                 val fullH = (if (z.picturePreTurned && odd) canvasPlace.size.width else canvasPlace.size.height).coerceAtLeast(1f)
-
-                val cardW = if (startPose != null) zLerp(startPose.width, cellW, e).coerceAtLeast(1f) else zLerp(cellW, fullW, uSize).coerceAtLeast(1f)
-                val cardH = if (startPose != null) zLerp(startPose.height, cellH, e).coerceAtLeast(1f) else zLerp(cellH, fullH, uSize).coerceAtLeast(1f)
+                val fromW = startPose?.width ?: fullW
+                val fromH = startPose?.height ?: fullH
+                val (cardW, cardH) = closeElasticSize(t, fromW, fromH, cellW, cellH, closeElasticDepth(fromW, fromH, cellW, cellH, startPose != null))
+                val sizeRatio = (cardW / cellW.coerceAtLeast(1f)).coerceIn(0.40f, 1f)
 
                 val isZoomedClose = startPose == null && (fullW > winW * 1.02f || fullH > winH * 1.02f)
-                val ePos = if (isZoomedClose) e else ClosePosGraph.transform(t)
+                val ePos = ePhase
                 val curCenter = if (startPose != null) {
-                    lerp(Offset(startPose.centerX, startPose.centerY), cell.center, ePos)
+                    lerp(Offset(startPose.centerX, startPose.centerY), cellCenter, ePos)
                 } else {
-                    lerp(cell.center, canvasPlace.centre - orig, 1f - ePos)
+                    lerp(cellCenter, canvasPlace.centre - orig, 1f - ePos)
                 }
 
                 val visRatio = maxOf(cardW / winW, cardH / winH)
                 val roundGate = 1f - zSmoothstep(0.85f, 1.12f, visRatio)
                 val nx = ((cell.center.x - winW * 0.5f) / (winW * 0.5f)).coerceIn(-1f, 1f)
-                val tiltBell = smoothThreeKeyBell(t, peakT = 0.44f)
+                val ny = ((cell.center.y - winH * 0.5f) / (winH * 0.5f)).coerceIn(-1f, 1f)
+                val tiltBell = smoothThreeKeyBell(t, peakT = TILT_PEAK_T)
 
                 val rotX: Float
                 val rotY: Float
@@ -1073,25 +1504,25 @@ private fun ClosingFlightCard(
                 val mirrorScaleX: Float
                 if (startPose != null) {
                     val decay = 1f - TiltFallGraph.transform(t)
-                    rotX = startPose.rotX * decay - 5.2f * tiltBell
-                    rotY = startPose.rotY * decay + nx * 2.8f * tiltBell
-                    drawAngleDeg = zLerp(startPose.rotZ, targetCellAngleDeg, e)
-                    screenCornerPx = zLerp(startPose.cornerPx, 8f * densityPx, TiltFallGraph.transform(t))
-                    mirrorScaleX = zLerp(startPose.mirrorX, 1f, e)
+                    val extraTilt = closeRemFrac
+                    rotX = startPose.rotX * decay - ny * CLOSE_INTERRUPT_TILT_X_DEG * extraTilt * tiltBell
+                    rotY = startPose.rotY * decay + nx * CLOSE_INTERRUPT_TILT_Y_DEG * extraTilt * tiltBell
+                    drawAngleDeg = zLerp(startPose.rotZ, targetCellAngleDeg, ePhase)
+                    screenCornerPx = zLerp(startPose.cornerPx, 8f * densityPx * liveBgScale, TiltFallGraph.transform(t)) * sizeRatio
+                    mirrorScaleX = zLerp(startPose.mirrorX, 1f, ePhase)
                 } else {
                     val tiltGate = 1f - zSmoothstep(1.25f, 1.85f, visRatio)
                     val tiltEnv = (tiltBell * tiltGate).coerceIn(0f, 1f)
                     val roundEnv = (tiltBell * roundGate).coerceIn(0f, 1f)
-                    rotX = -7.5f * tiltEnv
-                    rotY = nx * 3.0f * tiltEnv
+                    rotX = -ny * CLOSE_TILT_X_DEG * tiltEnv
+                    rotY = nx * CLOSE_TILT_Y_DEG * tiltEnv
                     drawAngleDeg = zLerp(targetCellAngleDeg, startCanvasAngleDeg, uSize)
-                    val baseCornerDp = zLerp(0f, 8f, zSmoothstep(0.0f, 0.45f, t)) * roundGate
+                    val baseCornerDp = zLerp(0f, 8f * liveBgScale, zSmoothstep(0.0f, 0.45f, t)) * roundGate * sizeRatio
                     val maxCornerDp = (minOf(cardW, cardH) * 0.44f / densityPx).coerceAtLeast(0f)
-                    screenCornerPx = (baseCornerDp + 26f * roundEnv).coerceIn(0f, maxCornerDp) * densityPx
+                    screenCornerPx = (baseCornerDp + 26f * roundEnv * sizeRatio).coerceIn(0f, maxCornerDp) * densityPx
                     mirrorScaleX = if (canvasPlace.mirrored) (1f - 2f * uSize) else 1f
                 }
 
-                // Publish exact live pose so re-tapping this same artwork mid-close catches it cleanly in mid-air
                 val lp = z.livePose
                 lp.centerX = curCenter.x
                 lp.centerY = curCenter.y
@@ -1102,9 +1533,13 @@ private fun ClosingFlightCard(
                 lp.rotZ = drawAngleDeg
                 lp.cornerPx = screenCornerPx
                 lp.mirrorX = mirrorScaleX
+                lp.bgProgress = vm.zoomBgProgress
                 lp.valid = true
 
-                if (parallelFade <= 0.004f) return@graphicsLayer
+                if (alphaNow <= 0.004f) {
+                    renderEffect = null
+                    return@graphicsLayer
+                }
 
                 val sx = (cardW / lw).coerceAtLeast(0.01f)
                 val sy = (cardH / lh).coerceAtLeast(0.01f)
@@ -1120,40 +1555,14 @@ private fun ClosingFlightCard(
                 rotationZ = drawAngleDeg
                 cameraDistance = WIDE_CAMERA_DISTANCE * this.density
                 transformOrigin = TransformOrigin.Center
-                clip = localCornerPx > 0.25f
-                if (localCornerPx > 0.25f) {
-                    shape = RoundedCornerShape(localCornerPx)
+                renderEffect = null
+                val shouldClip = localCornerPx > 1f
+                clip = shouldClip
+                if (shouldClip) {
+                    shape = CornerShapeCache.get(localCornerPx)
                 }
             }
-            .background(Color.White)
-            .drawWithContent {
-                drawContent()
-                val t = clock.rawT.coerceIn(0f, 1f)
-                val lp = z.livePose
-                val visRatio = maxOf(lp.width / winW, lp.height / winH)
-                val roundGate = 1f - zSmoothstep(0.85f, 1.12f, visRatio)
-                val roundBell = smoothThreeKeyBell(t, peakT = 0.44f)
-                val roundEnv = if (startPose != null) {
-                    (1f - TiltFallGraph.transform(t)) * roundGate
-                } else {
-                    (roundBell * roundGate).coerceIn(0f, 1f)
-                }
-                val parallelFade = if (openBackdrop.ownerId != -1L) (1f - openBackdrop.backdropFade).coerceIn(0f, 1f) else 1f
-                val rimAlpha = 0.28f * roundEnv * parallelFade
-                if (rimAlpha > 0.008f) {
-                    val lw = size.width.coerceAtLeast(1f)
-                    val lh = size.height.coerceAtLeast(1f)
-                    val avgScale = ((lp.width / lw) + (lp.height / lh)) * 0.5f
-                    val safeScale = avgScale.coerceAtLeast(0.05f)
-                    val localCornerPx = (lp.cornerPx / safeScale).coerceIn(0f, minOf(lw, lh) * 0.48f)
-                    drawRoundRect(
-                        brush = rimBrush,
-                        alpha = rimAlpha,
-                        cornerRadius = CornerRadius(localCornerPx, localCornerPx),
-                        style = Stroke(width = (1.15f * densityPx / safeScale).coerceAtLeast(0.5f)),
-                    )
-                }
-            },
+            .background(Color.White),
     ) {
         val pic = z.picture
         if (pic != null) {

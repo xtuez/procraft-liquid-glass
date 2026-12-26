@@ -82,10 +82,13 @@ pub struct Imported {
     /// Its imported picture (a PNG, as stored), and the turn it is shown at (one of the system's
     /// eight image orientations; 0 is upright).
     pub reference_picture: Option<(Vec<u8>, i64)>,
+    /// Optional embedded undo history (`ProCraft/history.json`).
+    pub history_json: Option<Vec<u8>>,
 }
 
 /// Where a package keeps the Reference window's picture (some writers put it at the top).
 const REFERENCE_PICTURE: &str = "ReferenceImage/ReferenceImage.png";
+const PROCRAFT_HISTORY: &str = "ProCraft/history.json";
 
 /// Why a package couldn't be read.
 #[derive(Debug, PartialEq, Eq)]
@@ -190,6 +193,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
         pixels,
         reference: read_reference(&root),
         reference_picture,
+        history_json: zip.read(PROCRAFT_HISTORY),
         name: root.string("name").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled Artwork".to_owned()),
         author: root.string("authorName").unwrap_or_default(),
         strokes: root.int("strokeCount").and_then(|s| u64::try_from(s).ok()).unwrap_or(0),
@@ -816,6 +820,8 @@ pub struct Export<'a> {
     /// How the canvas shows: turned this many quarter turns clockwise (its pixels kept as they
     /// are; the preview should be turned so).
     pub turns: u32,
+    /// Optional embedded undo history (`ProCraft/history.json`).
+    pub history_json: Option<&'a [u8]>,
 }
 
 /// The Reference window as a package keeps it. The format keeps the window's kind under
@@ -983,6 +989,9 @@ fn write_into<W: std::io::Write>(e: &Export<'_>, zip: &mut ZipWriter<W>) {
     zip.add("QuickLook/Thumbnail.png", e.thumbnail_png);
     if let Some(png) = e.reference_picture {
         zip.add(REFERENCE_PICTURE, png);
+    }
+    if let Some(hist) = e.history_json {
+        zip.add(PROCRAFT_HISTORY, hist);
     }
 }
 
@@ -1537,6 +1546,7 @@ mod tests {
             reference,
             reference_picture: picture,
             turns: 0,
+            history_json: None,
         })
     }
 
@@ -1651,6 +1661,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         });
 
         let back = read(&bytes).unwrap();
@@ -1692,6 +1703,7 @@ mod tests {
                 reference: None,
                 reference_picture: None,
                 turns: 0,
+                history_json: None,
             }))
             .unwrap()
             .document
@@ -1758,6 +1770,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         });
         // the picture's 6 tiles, the mask's one, none for the clear layer
         let zip = ZipReader::new(&bytes).unwrap();
@@ -1804,6 +1817,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         });
         let zip = ZipReader::new(&bytes).unwrap();
         let mut older = ZipWriter::new();
@@ -1861,6 +1875,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         });
         let back = read(&bytes).unwrap();
         let d = &back.document;
@@ -1903,6 +1918,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         });
         let back = read(&bytes).unwrap();
         let kinds = |d: &Document| d.layers().iter().map(|l| l.kind.clone()).collect::<Vec<_>>();
@@ -1939,6 +1955,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         });
         let zip = ZipReader::new(&bytes).unwrap();
         let archive = Archive::read(&zip.read("Document.archive").unwrap()).unwrap();
@@ -1975,6 +1992,7 @@ mod tests {
                 reference: None,
                 reference_picture: None,
                 turns: 0,
+                history_json: None,
             })
         };
         if let Some(a) = doc.animation.as_mut() {
@@ -2096,6 +2114,7 @@ mod tests {
             reference: None,
             reference_picture: None,
             turns: 0,
+            history_json: None,
         };
         let back = read(&write(&export)).unwrap();
         let layer = back.document.layers().iter().find(|l| l.text.is_some()).unwrap();
@@ -2132,6 +2151,7 @@ mod tests {
                 reference: None,
                 reference_picture: None,
                 turns: 0,
+                history_json: None,
             }))
             .unwrap()
             .document
@@ -2233,6 +2253,7 @@ mod tests {
                 reference: None,
                 reference_picture: None,
                 turns: 0,
+                history_json: None,
             })
         };
         let t = TimeLapse {
@@ -2342,6 +2363,7 @@ mod tests {
                 reference: None,
                 reference_picture: None,
                 turns: 0,
+                history_json: None,
             });
             std::fs::write(out, package).unwrap();
         }

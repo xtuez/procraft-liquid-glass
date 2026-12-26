@@ -710,6 +710,75 @@ pub fn read_brushes_file(
         .map(|read| std::sync::Arc::new(BrushesRead(std::sync::Mutex::new(Some(read)))))
 }
 
+/// Reads ibisPaint brush QR codes from one or more image files directly in core (no plugin needed),
+/// including multiple QR codes inside a single image, deduplicated by raw QR payload bytes.
+#[uniffi::export]
+pub fn read_ibis_qr_files(
+    paths: Vec<String>,
+    set_name: Option<String>,
+    reading: Option<std::sync::Arc<BrushFileReading>>,
+) -> Option<std::sync::Arc<BrushesRead>> {
+    let reading = reading.unwrap_or_default();
+    reading.told(None);
+    *reading.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::brush_pictures::spill_folder();
+    let total = paths.len().max(1);
+    reading.begin(total);
+
+    let mut seen_codes: Vec<Vec<u8>> = Vec::new();
+    let mut ibis_list: Vec<procraft_engine::ibis::IbisBrush> = Vec::new();
+
+    for path_str in &paths {
+        if reading.cancelled() {
+            return None;
+        }
+        if let Ok(bytes) = std::fs::read(path_str)
+            && let Some((w, h, channels, pixels)) = decode_picture(&bytes)
+        {
+            let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
+            for raw_code in procraft_engine::ibis::read_picture_codes(w, h, &grey) {
+                if !seen_codes.iter().any(|prev| *prev == raw_code)
+                    && let Some(parsed) = procraft_engine::ibis::read_code(&raw_code)
+                {
+                    seen_codes.push(raw_code);
+                    ibis_list.push(parsed);
+                }
+            }
+        }
+        reading.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    if reading.cancelled() {
+        return None;
+    }
+    if ibis_list.is_empty() {
+        reading.told(Some((None, crate::tr(NO_QR_CODES).to_owned())));
+        return None;
+    }
+
+    let brushes: Vec<Brush> = ibis_list.iter().map(ibis_brush).collect();
+    let count = brushes.len();
+    let head = if count == 1 {
+        crate::tr("1 ibisPaint brush imported from QR.").to_owned()
+    } else {
+        crate::trf("{0} ibisPaint brushes imported from QR.", &[("0", &count)])
+    };
+    let notice = match ibis_note(&ibis_list) {
+        Some(extra) => format!("{head} {extra}"),
+        None => head,
+    };
+    reading.told(Some((None, notice)));
+
+    let chosen_name = set_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ibisPaint QR".to_owned());
+
+    // `file: None` bypasses WASM brush engine plugins completely (100% built-in).
+    let read = ReadBrushes::Set { name: chosen_name, brushes, file: None, note: None };
+    Some(std::sync::Arc::new(BrushesRead(std::sync::Mutex::new(Some(read)))))
+}
+
+
 #[uniffi::export]
 impl CanvasSession {
     /// The brush engines of plugins on make brushes of `read`'s file too (another app's), joined to

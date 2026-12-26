@@ -54,6 +54,10 @@ import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel.DropBand
 import io.github.artcraftandroid.procraft.core.PressTurn
 import kotlin.math.roundToInt
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.platform.LocalDensity
 
 /**
  * A colour that can be dragged out onto the canvas to fill there (the colour button, or a swatch
@@ -194,15 +198,45 @@ fun DropBandUi(vm: CanvasViewModel) {
     }
     if (band == DropBand.NONE && shown.value <= 0f) return
     val what = kept[0]
-    val ink = if (Pc.light) Color(0xFF222222) else Color(0xFFC5C5C5)
+    val ink = if (Pc.light) Color(0xFF222222) else Color.White
     val blue = Pc.tinted(if (Pc.light) Color(0xFF0A8CFD) else Color(0xFF0076FD))
-    BoxWithConstraints(Modifier.offset(y = Pc.barShown).fillMaxWidth().clipToBounds()) {
-        val width = maxWidth
-        Column(Modifier.graphicsLayer { translationY = -(1f - shown.value) * size.height }) {
-            Box(Modifier.fillMaxWidth().height(32.dp).background(if (Pc.light) BandLight else BandDark), contentAlignment = Alignment.Center) {
+    val pillCorner = if (vm.dropSliding) 18.dp else 18.dp
+    val slidePx = with(LocalDensity.current) { 12.dp.toPx() }
+    val dy = -(1f - shown.value) * slidePx
+    val pillMod = if (Pc.disableLiquidGlass) {
+        Modifier
+            .shadow(6.dp, RoundedCornerShape(pillCorner))
+            .clip(RoundedCornerShape(pillCorner))
+            .background(if (Pc.light) BandLight else BandDark)
+    } else {
+        Modifier
+            .then(rememberFrost(pillCorner, BarGlass(shown = shown.value, moved = Offset(0f, dy))))
+            .clip(RoundedCornerShape(pillCorner))
+            .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), RoundedCornerShape(pillCorner))
+    }
+    Box(
+        Modifier.offset(y = Pc.barShown + 8.dp).fillMaxWidth(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Box(
+            Modifier
+                .graphicsLayer {
+                    alpha = shown.value
+                    translationY = dy
+                    val sc = 0.94f + 0.06f * shown.value
+                    scaleX = sc
+                    scaleY = sc
+                }
+                .then(pillMod),
+        ) {
+            Column(
+                Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("ColorDrop"), color = ink, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                    Spacer(Modifier.width(13.dp))
+                    Text(tr("ColorDrop"), color = ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Spacer(Modifier.width(10.dp))
                     if (what == DropBand.FILLING) {
                         // the tick ends filling
                         Box(Modifier.size(20.dp).clip(CircleShape).background(blue).press { vm.endFilling() }) {
@@ -218,21 +252,29 @@ fun DropBandUi(vm: CanvasViewModel) {
                         }
                     } else {
                         Box(
-                            Modifier.size(101.dp, 20.dp).clip(RoundedCornerShape(10.dp)).background(blue).press { vm.continueFilling() },
+                            Modifier.height(22.dp).clip(CircleShape).background(blue).press { vm.continueFilling() }.padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(tr("Continue filling"), color = Color.White, fontSize = 11.7.sp, maxLines = 1)
+                            Text(tr("Continue filling"), color = Color.White, fontSize = 11.7.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                         }
                     }
                 }
-            }
-            if (vm.dropSliding) {
-                Box(Modifier.fillMaxWidth().height(24.dp).background(if (Pc.light) RowLight else RowDark), contentAlignment = Alignment.Center) {
-                    Text(tr("Threshold {0}%", (vm.dropThreshold * 100).roundToInt()), color = ink, fontSize = 14.4.sp, maxLines = 1)
+                if (vm.dropSliding) {
+                    Text(
+                        tr("Threshold {0}%", (vm.dropThreshold * 100).roundToInt()),
+                        color = ink.copy(alpha = 0.88f),
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        modifier = Modifier.padding(top = 2.dp, bottom = 1.dp),
+                    )
                 }
             }
             if (what == DropBand.DRAGGING || what == DropBand.FILLING) {
-                Box(Modifier.width(width * vm.dropThreshold).height(4.dp).background(blue))
+                Canvas(Modifier.matchParentSize()) {
+                    val barH = 3.dp.toPx()
+                    val w = size.width * vm.dropThreshold.coerceIn(0f, 1f)
+                    drawRect(blue, Offset(0f, size.height - barH), androidx.compose.ui.geometry.Size(w, barH))
+                }
             }
         }
     }

@@ -129,7 +129,7 @@ impl CanvasSession {
             let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
             canvas.render_finished(gpu, &mut st.doc);
             let pending = canvas.start_composite_thumbnail_without(gpu, &mut st.doc, max_side.max(1), &private);
-            (pending, st.doc.picture_icc(), proof_table(&st.doc), st.turns)
+            (pending, st.doc.picture_icc(), proof_table(&st.doc), 0)
         };
         let t = pending.pixels().ok()?;
         let (w, h, mut rgba) = turned(t.width, t.height, straight_alpha(&t.rgba), turns);
@@ -235,6 +235,178 @@ pub(crate) const PLUGIN_DATA: &str = "plugin-data.bin";
 /// The view an artwork was left with, as earlier versions kept it: of it only its turn counts now
 /// (`rotation`, radians clockwise on screen), less what of that was the view turning with the
 /// device (`followed`); where on the canvas it was and its zoom are not kept.
+const LAST_VIEW_FILE: &str = "last_view.json";
+
+/// Navigasi kanvas terakhir yang disimpan terpisah dari `artwork.json` agar tidak mengubah
+/// metadata/mtime `artwork.json` maupun memicu invalidasi `PreviewCache` / disk cache.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedView {
+    #[serde(default)]
+    pub(crate) v: u32,
+    pub(crate) doc_w: u32,
+    pub(crate) doc_h: u32,
+    pub(crate) cx: f32,
+    pub(crate) cy: f32,
+    pub(crate) zoom: f32,
+    pub(crate) rotation: f32,
+    pub(crate) win_w: u32,
+    pub(crate) win_h: u32,
+    #[serde(default)]
+    pub(crate) followed: f32,
+    #[serde(default)]
+    pub(crate) mirror_x: bool,
+}
+
+impl SavedView {
+    pub(crate) fn from_view(
+        view: &procraft_engine::view::View,
+        doc: (u32, u32),
+        window: (u32, u32),
+        screen_follow: f32,
+    ) -> Option<Self> {
+        if doc.0 == 0 || doc.1 == 0 || window.0 <= 1 || window.1 <= 1 {
+            return None;
+        }
+        let mid = procraft_engine::geom::Vec2::new(window.0 as f32 / 2.0, window.1 as f32 / 2.0);
+        let centre = view.screen_to_canvas(mid)?;
+        let m = view.to_screen();
+        let zoom = m.c.hypot(m.d);
+        let rotation = (-m.c).atan2(m.d);
+        let mirror_x = m.a * m.d - m.b * m.c < 0.0;
+        let followed = if screen_follow.is_finite() { screen_follow } else { 0.0 };
+        if !(centre.is_finite() && zoom.is_finite() && zoom > 0.0 && rotation.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            v: 1,
+            doc_w: doc.0,
+            doc_h: doc.1,
+            cx: centre.x,
+            cy: centre.y,
+            zoom: zoom.clamp(procraft_engine::view::MIN_ZOOM, procraft_engine::view::MAX_ZOOM),
+            rotation,
+            win_w: window.0,
+            win_h: window.1,
+            followed,
+            mirror_x,
+        })
+    }
+
+    pub(crate) fn to_view(
+        self,
+        doc: (u32, u32),
+        window: (u32, u32),
+    ) -> Option<(procraft_engine::view::View, f32)> {
+        if self.doc_w != doc.0 || self.doc_h != doc.1 || self.win_w == 0 || self.win_h == 0 {
+            return None;
+        }
+        if !(self.cx.is_finite()
+            && self.cy.is_finite()
+            && self.zoom.is_finite()
+            && self.zoom > 0.0
+            && self.rotation.is_finite())
+        {
+            return None;
+        }
+        let (dw, dh) = (doc.0.max(1) as f32, doc.1.max(1) as f32);
+        if self.cx < -dw || self.cx > dw * 2.0 || self.cy < -dh || self.cy > dh * 2.0 {
+            return None;
+        }
+        let same_window = (window.0 as i32 - self.win_w as i32).abs() <= 2
+            && (window.1 as i32 - self.win_h as i32).abs() <= 2;
+        let zoom_scale = if same_window {
+            1.0
+        } else {
+            let old_min = self.win_w.min(self.win_h).max(1) as f32;
+            let new_min = window.0.min(window.1).max(1) as f32;
+            (new_min / old_min).clamp(0.25, 4.0)
+        };
+        let zoom = (self.zoom * zoom_scale)
+            .clamp(procraft_engine::view::MIN_ZOOM, procraft_engine::view::MAX_ZOOM);
+        let (sin, cos) = self.rotation.sin_cos();
+        let sx = if self.mirror_x { -zoom } else { zoom };
+        let sy = zoom;
+        let a = cos * sx;
+        let b = sin * sx;
+        let c = -sin * sy;
+        let d = cos * sy;
+        let mid_x = window.0.max(1) as f32 / 2.0;
+        let mid_y = window.1.max(1) as f32 / 2.0;
+        let e = mid_x - (a * self.cx + c * self.cy);
+        let f = mid_y - (b * self.cx + d * self.cy);
+        let affine = procraft_engine::geom::Affine { a, b, c, d, e, f };
+        if !affine.is_finite() || affine.inverse().is_none() {
+            return None;
+        }
+        let followed = if self.followed.is_finite() { self.followed } else { 0.0 };
+        Some((procraft_engine::view::View::from_affine(affine), followed))
+    }
+}
+
+fn read_last_view(dir: &Path, doc_w: u32, doc_h: u32) -> Option<SavedView> {
+    let bytes = fs::read(dir.join(LAST_VIEW_FILE)).ok()?;
+    let sv: SavedView = serde_json::from_slice(&bytes).ok()?;
+    (sv.doc_w == doc_w && sv.doc_h == doc_h && sv.win_w > 0 && sv.win_h > 0).then_some(sv)
+}
+
+fn write_last_view(dir: &Path, sv: &SavedView) {
+    let Ok(bytes) = serde_json::to_vec(sv) else { return };
+    let target = dir.join(LAST_VIEW_FILE);
+    let tmp = dir.join("last_view.json.tmp");
+    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+impl CanvasSession {
+    pub(crate) fn save_last_view(&self, dir: &Path) {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            return;
+        }
+        let decision = {
+            let st = self.shared.lock();
+            if st.scene.is_some() || st.window_size.0 <= 1 || st.window_size.1 <= 1 {
+                return;
+            }
+            let view = st.guide_before.as_ref().map_or(st.view, |(_, before)| *before);
+            let Some(view) = view else { return };
+            let ref_turns = if st.turns_follow_view { 0 } else { view.quarter_turns() };
+            let fitted = if st.guide_before.is_some() {
+                procraft_engine::view::View::fit_turned(
+                    (st.doc.width(), st.doc.height()),
+                    st.window_size,
+                    [0.0; 4],
+                    ref_turns,
+                )
+            } else {
+                procraft_engine::view::View::fit_turned(
+                    (st.doc.width(), st.doc.height()),
+                    st.window_size,
+                    st.kept_clear(),
+                    ref_turns,
+                )
+            };
+            if crate::views_alike(&view, &fitted) {
+                None
+            } else {
+                SavedView::from_view(
+                    &view,
+                    (st.doc.width(), st.doc.height()),
+                    st.window_size,
+                    st.screen_follow,
+                )
+            }
+        };
+        match decision {
+            Some(sv) => write_last_view(dir, &sv),
+            None => {
+                let _ = fs::remove_file(dir.join(LAST_VIEW_FILE));
+            }
+        }
+    }
+
+}
+
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
 struct LeftView {
     #[serde(default)]
@@ -562,8 +734,8 @@ impl crate::State {
         // the time on it up to now saved with it
         self.count_tracked_time();
         let model = self.model_snapshot()?;
-        // the gallery's turn, as the canvas is left
-        self.turns = self.shown_turns();
+        // Gallery thumbnails stay upright (0°); exact canvas rotation persists in last_view.json
+        self.turns = 0;
         let mut file = ArtworkFile {
             format: FORMAT.to_owned(),
             version: VERSION,
@@ -1742,6 +1914,8 @@ impl CanvasSession {
         }
         let scene = file.model.as_ref().map(|m| crate::scene3d::open_saved_model(&dir, m)).transpose()?;
         let changes = file.changes;
+        let (doc_w, doc_h) = (doc.width(), doc.height());
+        let pending_view = read_last_view(&dir, doc_w, doc_h);
         let session = CanvasSession::with_document(doc, file.name, Vec::new());
         // its files are as the last save left them: one unchanged since isn't written again
         let reference_picture = fs::read(dir.join(crate::reference_window::REFERENCE_PICTURE)).ok();
@@ -1776,6 +1950,7 @@ impl CanvasSession {
             st.layer_data_unread.extend(data_unread);
             st.info = file.info;
             st.turns = turns;
+            st.pending_view = pending_view;
             st.scene = scene.map(Box::new);
             st.reference_window = file.reference.unwrap_or_default();
             st.reference_picture = reference_picture.map(Arc::new);
@@ -1799,6 +1974,8 @@ impl CanvasSession {
         let saved = self.save_into(Path::new(&dir));
         if let Err(e) = &saved {
             log::error!("saving the artwork: {e}");
+        } else {
+            self.save_last_view(Path::new(&dir));
         }
         saved
     }
@@ -2032,6 +2209,15 @@ impl CanvasSession {
             st.reference_picture = imported.reference_picture.map(|(png, turn)| {
                 Arc::new(crate::reference_window::kept_picture(crate::reference_window::upright(png, turn)))
             });
+            if let Some(bytes) = imported.history_json {
+                #[derive(serde::Deserialize)]
+                struct ReadHist {
+                    history: ProjectHistory,
+                }
+                if let Ok(parsed) = serde_json::from_slice::<ReadHist>(&bytes) {
+                    st.opened_history = Some(Arc::new(parsed.history));
+                }
+            }
         }
         Ok(session)
     }
@@ -2196,6 +2382,14 @@ impl CanvasSession {
         let count = doc.layers().iter().filter(|l| l.kind != LayerKind::Group).count();
         let mut pixels = ExportLayers::new(self, run, edits, count, (0.1, 0.9));
         pixels.tells = !idle_only;
+        let history_bytes: Option<Vec<u8>> = self
+            .shared
+            .saving
+            .lock()
+            .ok()
+            .map(|s| s.folder().to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|dir| fs::read(dir.join(history_file::FILE)).ok());
         let export = procraft_engine::native::Export {
             document: &doc,
             pixels: &pixels,
@@ -2210,6 +2404,7 @@ impl CanvasSession {
             reference: Some(&reference),
             reference_picture: reference_picture.as_deref().map(Vec::as_slice),
             turns: u32::from(turns),
+            history_json: history_bytes.as_deref(),
         };
         run.stage("writing the file", "")?;
         write_file_atomically(Path::new(path), |out| procraft_engine::native::write_to(&export, out).map(|_| ()))?;
@@ -3191,7 +3386,7 @@ fn png_bytes(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u8>
     {
         let mut encoder =
             png::Encoder::with_info(&mut out, info).map_err(|e| file_error(crate::message!("saving"), e))?;
-        encoder.set_compression(png::Compression::Fast);
+        encoder.set_compression(png::Compression::Balanced);
         let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
         writer.write_image_data(rgba).map_err(|e| file_error(crate::message!("saving"), e))?;
         writer.finish().map_err(|e| file_error(crate::message!("saving"), e))?;
@@ -4415,4 +4610,40 @@ mod slow_save_tests {
             )
         );
     }
+}
+
+
+/// Losslessly re-crops (painted_extent) and re-compresses (Balanced PNG) all layer PNGs in `dir`.
+/// Returns total bytes saved.
+#[uniffi::export]
+pub fn optimize_artwork_storage(dir: String) -> u64 {
+    let dir = PathBuf::from(dir);
+    let Ok(text) = fs::read_to_string(dir.join("artwork.json")) else { return 0 };
+    let Ok(file) = serde_json::from_str::<ArtworkFile>(&text) else { return 0 };
+    let w = file.document.width();
+    let h = file.document.height();
+    let mut saved: u64 = 0;
+    for id in file.document.pixel_layer_ids() {
+        let path = layer_path(&dir, id);
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let old_len = meta.len();
+        if old_len <= 256 {
+            continue;
+        }
+        let Ok(f) = fs::File::open(&path) else { continue };
+        let Ok(rgba) = decode_png_into(BufReader::new(f), w, h, true) else { continue };
+        let hash = pixels_hash(&rgba);
+        let tmp = path.with_extension("opt.tmp");
+        if write_layer_checked(&tmp, w, h, &rgba, hash).is_ok() {
+            if let Ok(new_meta) = fs::metadata(&tmp)
+                && new_meta.len() < old_len
+                && fs::rename(&tmp, &path).is_ok()
+            {
+                saved = saved.saturating_add(old_len - new_meta.len());
+                continue;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    saved
 }

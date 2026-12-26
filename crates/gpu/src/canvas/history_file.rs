@@ -278,17 +278,30 @@ impl Canvas {
         let redo = load_steps(history.redo)?;
         let selection = history.selection.map(|s| s.unpack(area).ok_or_else(invalid)).transpose()?;
         let stores = history.stores.into_iter().map(|(id, s)| Ok((id, store(s)?))).collect::<Result<_, GpuError>>()?;
-        let layers = history
-            .layers
-            .into_iter()
-            .map(|(id, p)| {
-                let pixels = p.unpack(area * 4).ok_or_else(invalid)?;
-                Ok((id, ReadyToPark::of(&pixels, self.width, self.height)))
-            })
-            .collect::<Result<Vec<_>, GpuError>>()?;
-
-        for (id, pixels) in layers {
-            self.park_ready(id, pixels);
+        let t_hist = std::time::Instant::now();
+        let total_hist = history.layers.len();
+        let mut skipped = 0usize;
+        let mut to_park = Vec::new();
+        for (id, p) in history.layers {
+            if self.layers.contains_key(&id) || self.parked.contains_key(&id) {
+                skipped += 1;
+                continue;
+            }
+            let pixels = p.unpack(area * 4).ok_or_else(invalid)?;
+            to_park.push((id, ReadyToPark::of(&pixels, self.width, self.height)));
+        }
+        let parked_count = to_park.len();
+        for (id, ready) in to_park {
+            // Undo-only layers are not in the active composite: park quietly without
+            // calling touched() or invalidate() so the installed composite snapshot stays intact.
+            self.parked.insert(id, ready.parked);
+            self.pictures.insert(id, ready.pictures);
+        }
+        if total_hist > 0 {
+            log::info!(
+                "open_perf: restore_history layers={total_hist} skipped={skipped} parked={parked_count} in {:?}",
+                t_hist.elapsed()
+            );
         }
         self.undo = undo;
         self.redo = redo;

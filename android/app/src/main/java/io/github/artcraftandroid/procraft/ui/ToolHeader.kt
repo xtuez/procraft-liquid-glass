@@ -53,13 +53,17 @@ val LightToolHeader = ToolHeaderColors(Color(0xFF333333), Color(0xFF232323), Col
  * buttons and the round blue Done.
  */
 @Composable
-fun ToolHeader(title: String, buttons: List<ToolButton>, onDone: () -> Unit, modifier: Modifier = Modifier, colors: ToolHeaderColors = DarkToolHeader) {
+fun ToolHeader(title: String, buttons: List<ToolButton>, onDone: () -> Unit, modifier: Modifier = Modifier, colors: ToolHeaderColors = DarkToolHeader, leadingActions: (@Composable () -> Unit)? = null) {
     // it fades in over the top bar as its mode begins
     val shown = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
     androidx.compose.runtime.LaunchedEffect(Unit) { shown.animateTo(1f, Motion.toolHeaderIn()) }
     Box(modifier.fillMaxWidth().height(ToolHeaderHeight).graphicsLayer { alpha = shown.value }.background(colors.band)) {
         Text(title, color = HeaderLabel, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 32.dp, top = 27.dp))
         Row(Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (leadingActions != null) {
+                leadingActions()
+                Spacer(Modifier.width(10.dp))
+            }
             if (buttons.isNotEmpty()) {
                 Row(Modifier.height(43.dp).clip(CircleShape).background(colors.capsule).border(1.dp, colors.edge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
                     for (b in buttons) {

@@ -48,6 +48,7 @@ pub mod motion;
 pub mod native;
 pub mod outline;
 pub mod outside;
+pub mod overlap;
 pub mod palette;
 pub mod par;
 pub mod parts_separation;
