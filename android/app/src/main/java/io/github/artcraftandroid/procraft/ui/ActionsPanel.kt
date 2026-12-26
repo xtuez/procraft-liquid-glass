@@ -90,6 +90,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import java.io.File
 import io.github.artcraftandroid.procraft.core.PanelRow
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import io.github.artcraftandroid.procraft.core.GuideType
 
 private val ActionsWidth = 486.dp
 
@@ -1894,4 +1900,159 @@ private fun shareSheet(context: Context, send: Intent, files: List<File>, mime: 
     val save = ours(io.github.artcraftandroid.procraft.SaveToDeviceActivity.intent(context, files, mime), tr("Save to device"))
     val choices = listOfNotNull(gallery, save).toTypedArray<android.os.Parcelable>()
     return Intent.createChooser(send, null).putExtra(Intent.EXTRA_INITIAL_INTENTS, choices)
+}
+
+/** Standalone Guides popover for Bottom Interface top-right pill: circular checklist toggles for each guide type. */
+@Composable
+fun GuidesPopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Modifier) {
+    val g = vm.guide
+    val guideOn = g?.on == true
+    val activeKind = g?.kind ?: GuideType.GRID
+    val items = listOf(
+        Triple(GuideType.GRID, tr("2D Grid"), PcIcons.GuideGrid),
+        Triple(GuideType.ISOMETRIC, tr("Isometric"), PcIcons.GuideIsometric),
+        Triple(GuideType.PERSPECTIVE, tr("Perspective"), PcIcons.ChromaPerspective),
+        Triple(GuideType.SYMMETRY, tr("Symmetry"), PcIcons.GuideSymmetry),
+    )
+    Popover(332.dp, arrowX, modifier) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .kineticVerticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    tr("Guides"),
+                    color = Pc.PanelTitle,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(Modifier.clickable { vm.setGuideEnabled(!guideOn) }) {
+                    Switch(guideOn, enabled = true)
+                }
+            }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Pc.ActionsGroup),
+            ) {
+                items.forEachIndexed { i, (kind, label, icon) ->
+                    if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    val checked = guideOn && activeKind == kind
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .clickable {
+                                if (checked) {
+                                    vm.setGuideEnabled(false)
+                                } else {
+                                    vm.setGuideEnabled(true)
+                                    vm.chooseGuideKind(kind)
+                                }
+                            }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = null,
+                            tint = if (checked) Pc.Accent else Pc.ActionsRow,
+                            modifier = Modifier.size(26.dp),
+                        )
+                        Text(
+                            label,
+                            color = Pc.ActionsRow,
+                            fontSize = 16.sp,
+                            fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(if (checked) Pc.Accent else Color.Transparent)
+                                .border(
+                                    1.5.dp,
+                                    if (checked) Pc.Accent else Pc.ActionsRow.copy(alpha = 0.36f),
+                                    CircleShape,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (checked) {
+                                Canvas(Modifier.size(12.dp)) {
+                                    val p = Path().apply {
+                                        moveTo(size.width * 0.16f, size.height * 0.52f)
+                                        lineTo(size.width * 0.42f, size.height * 0.78f)
+                                        lineTo(size.width * 0.86f, size.height * 0.24f)
+                                    }
+                                    drawPath(p, Color.White, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Group(
+                listOf(
+                    Toggle(tr("Assisted Drawing"), g?.assisted == true) { vm.setGuideAssisted(it) },
+                    Act(tr("Edit Drawing Guide")) { vm.openGuideEditor() },
+                ),
+            )
+        }
+    }
+}
+
+/** Standalone Pressure & Smoothing popover for Bottom Interface top-right pill. */
+@Composable
+fun PressurePopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Modifier) {
+    Popover(376.dp, arrowX, modifier) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .kineticVerticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+        ) {
+            Text(
+                tr("Pressure & Smoothing"),
+                color = Pc.PanelTitle,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
+            )
+            Group(
+                listOf(
+                    Slide(tr("Stabilization"), percent(vm.inputStabilization), vm.inputStabilization, 64.dp) { vm.changeInput(stabilization = it) },
+                    Slide(tr("Motion Filtering"), percent(vm.inputMotionFiltering), vm.inputMotionFiltering, 64.dp) { vm.changeInput(motion = it) },
+                    Slide(tr("Motion Filtering Expression"), percent(vm.inputMotionExpression), vm.inputMotionExpression, 64.dp) { vm.changeInput(expression = it) },
+                ),
+            )
+            Spacer(Modifier.height(14.dp))
+            val tipChange: ((Boolean) -> Unit)? = if (vm.inputMotionFiltering > 0f) ({ on -> vm.changeInput(tipAttached = on) }) else null
+            Group(listOf(Toggle(tr("Tip Attachment"), vm.inputTipAttached, onChange = tipChange)))
+            Spacer(Modifier.height(18.dp))
+            Text(
+                tr("App Pressure Sensitivity"),
+                color = Pc.SlideLabel,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 10.dp).height(19.dp),
+            )
+            Box(Modifier.padding(horizontal = 4.dp).fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(CurveFill)) {
+                PressureCurve(vm.inputCurve, Modifier.fillMaxSize(), grid = CurveGrid, edge = CurveEdge, line = CurveLine) { vm.changeInput(curve = it) }
+            }
+            Spacer(Modifier.height(18.dp))
+            Group(listOf(Act(tr("Reset all")) { vm.resetInput() }))
+        }
+    }
 }

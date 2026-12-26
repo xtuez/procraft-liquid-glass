@@ -1,12 +1,11 @@
 package io.github.artcraftandroid.procraft.ui
 
 import io.github.artcraftandroid.procraft.tr
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -37,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -44,39 +43,30 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
-import io.github.artcraftandroid.procraft.core.GestureOption
 import io.github.artcraftandroid.procraft.canvas.GestureOptions
+import io.github.artcraftandroid.procraft.canvas.GestureSettings
 import io.github.artcraftandroid.procraft.canvas.heading
 import io.github.artcraftandroid.procraft.canvas.title
+import io.github.artcraftandroid.procraft.core.GestureOption
 import io.github.artcraftandroid.procraft.core.GesturePurpose
-import io.github.artcraftandroid.procraft.canvas.GestureSettings
 
-private val ScreenFill get() = if (Pc.light) Color(0xFFF3F3F3) else Color(0xFF1F1F1F)
-private val RailFill get() = if (Pc.light) Color(0xFFEBEBEB) else Color(0xFF272727)
-private val CardFill get() = if (Pc.light) Color(0xFFFFFFFF) else Color(0xFF252525)
-private val Ink get() = if (Pc.light) Color(0xFF414141) else Color(0xFFC1C1C1)
-private val Detail get() = if (Pc.light) Color(0xFF6A6A6A) else Color(0xFF9A9A9A)
-private val RailIdle get() = if (Pc.light) Color(0xFF3F3F3F) else Color(0xFFAAAAAA)
-private val Track get() = if (Pc.light) Color(0xFFE5E5E5) else Color(0xFF414141)
-// a delay whose way of touching is off: a dark line and a dim knob, no blue
-private val TrackOff get() = if (Pc.light) Color(0xFFE9E9EB) else Color(0xFF1D1D1D)
-private val KnobOff get() = if (Pc.light) Color(0xFFD0D0D0) else Color(0xFF333333)
 private val DoneBlue get() = Pc.tinted(Color(0xFF0190FF))
-
-/** Where a wide screen's page starts and ends, beside the card of what gestures can do. */
-private val WideContentStart = 358.dp
-private val WideContentEnd = 28.dp
-private val CardEdge get() = if (Pc.light) Color(0xFFDADADA) else Color(0xFF373737)
-private val PageInk get() = if (Pc.light) Color(0xFF3E3E3E) else Color(0xFF797979)
+private val ScrollHintInk get() = if (Pc.light) Color(0x55000000) else Color(0x70FFFFFF)
 
 /**
  * A thin bar at a scrolling list's right edge, as far down as the list is scrolled: shown for a
- * moment when the list first shows (if there is more of it than its box holds) and while it moves,
- * then fading out, so a list longer than its box is seen to scroll. Put before `verticalScroll`.
+ * moment when the list first shows and while it moves, then fading out.
  */
 @Composable
 private fun Modifier.scrollHint(state: androidx.compose.foundation.ScrollState): Modifier {
@@ -109,35 +99,6 @@ private fun Modifier.scrollHint(state: androidx.compose.foundation.ScrollState):
     }
 }
 
-private val ScrollHintInk get() = if (Pc.light) Color(0x66000000) else Color(0x80FFFFFF)
-
-/** What gestures can do, by icon and name on a card headed "Gesture controls" (a wide screen's). */
-@Composable
-private fun GesturePagesCard(page: GesturePurpose, onPage: (GesturePurpose) -> Unit) {
-    val shape = RoundedCornerShape(20.dp)
-    val scroll = rememberScrollState()
-    Column(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(320.dp).fillMaxHeight().clip(shape).background(RailFill).border(1.dp, CardEdge, shape)) {
-        Text(tr("Gesture controls"), color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
-        Column(
-            Modifier.scrollHint(scroll).kineticVerticalScroll(scroll).padding(start = 8.dp, end = 8.dp, top = 17.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            for (p in GesturePurpose.entries) {
-                val chosen = p == page
-                Row(
-                    Modifier.fillMaxWidth().height(53.dp).clip(CircleShape).background(if (chosen) Pc.Accent else Color.Transparent).clickable { onPage(p) },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.width(54.dp), contentAlignment = Alignment.Center) {
-                        Icon(icon(p), contentDescription = null, tint = if (chosen) Color.White else RailIdle, modifier = Modifier.requiredSize(37.dp))
-                    }
-                    Text(p.title, color = if (chosen) Color.White else PageInk, fontSize = 17.sp, maxLines = 1)
-                }
-            }
-        }
-    }
-}
-
 private fun icon(p: GesturePurpose): ImageVector = when (p) {
     GesturePurpose.SMUDGE -> PcIcons.Smudge
     GesturePurpose.ERASE -> PcIcons.Erase
@@ -154,127 +115,344 @@ private fun icon(p: GesturePurpose): ImageVector = when (p) {
 }
 
 /**
- * Gesture controls, full screen: a rail of what gestures can do and, for the one chosen, a card of
- * switches for the ways of touching that do it (a delay under the held ones), and Done.
+ * Gesture controls as a centered floating Liquid Glass Frosted window matching Browse Fonts:
+ * real AGSL backdrop blur over the canvas & underlying UI, translucent glass cards, and crisp ink.
  */
 @Composable
 fun GestureControls(vm: CanvasViewModel) {
-    // it opens on the page it was last on
     var page by vm::gesturePage
     var resetting by remember { mutableStateOf(false) }
     val settings = vm.gestures
-    BackHandler { vm.gestureControlsOpen = false }
-    // on a wide screen what gestures can do is named on a card, the page and its title to its right
     val screen = androidx.compose.ui.platform.LocalConfiguration.current
     val wide = screen.screenWidthDp > screen.screenHeightDp
-    Box(Modifier.fillMaxSize().background(ScreenFill).pointerInput(Unit) { detectTapGestures { } }) {
-        if (wide) {
-            GesturePagesCard(page) { page = it }
-        } else {
-            val rail = rememberScrollState()
-            Column(Modifier.width(81.dp).fillMaxHeight().background(RailFill).scrollHint(rail).kineticVerticalScroll(rail).padding(start = 8.dp, top = 46.dp, bottom = 20.dp)) {
-                for (p in GesturePurpose.entries) {
-                    val chosen = p == page
-                    Box(
-                        Modifier.size(65.dp, 53.dp).clip(CircleShape).background(if (chosen) Pc.Accent else Color.Transparent).clickable { page = p },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        // each drawn in a padded frame, fitted 37 across
-                        Icon(icon(p), contentDescription = p.title, tint = if (chosen) Color.White else RailIdle, modifier = Modifier.requiredSize(37.dp))
-                    }
-                    Spacer(Modifier.height(3.dp))
-                }
-            }
-        }
-        if (wide) {
-            Text(
-                page.heading, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                modifier = Modifier.padding(start = WideContentStart, end = WideContentEnd).offset(y = 28.dp).fillMaxWidth(),
-            )
-        } else {
-            Text(page.heading, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.offset(x = 101.dp, y = 28.dp))
-        }
-        Box(
-            Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp).size(44.dp, 45.dp).clip(CircleShape).background(DoneBlue).clickable { vm.gestureControlsOpen = false },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
-        }
-        Column(Modifier.padding(start = if (wide) WideContentStart else 105.dp, end = if (wide) WideContentEnd else 24.dp, top = 100.dp).kineticVerticalScroll(rememberScrollState())) {
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(25.dp)).background(CardFill)) {
-                val options = GestureOptions[page].orEmpty()
-                options.forEachIndexed { i, o ->
-                    if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(ScreenFill))
-                    // 72 apart with the line; a held one closer up, its delay under it
-                    OptionRow(o, settings.isOn(page, o.key), if (o.delayed) 60.dp else 71.dp) { settings.set(page, o.key, it) }
-                    if (o.delayed) DelayRow(settings.delay(page), enabled = settings.isOn(page, o.key)) { settings.setDelay(page, it) }
-                }
-            }
-            // under General's settings, everything back as it ships
-            if (page == GesturePurpose.GENERAL) {
-                Spacer(Modifier.height(14.dp))
-                Box(
-                    Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(25.dp)).background(CardFill).clickable { resetting = true },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(tr("Reset to defaults"), color = Ink, fontSize = 15.sp, maxLines = 1)
-                }
-            }
-            Spacer(Modifier.height(40.dp))
+
+    val isLight = Pc.light
+    val glassOn = !Pc.disableLiquidGlass
+    val cardBg = when {
+        !glassOn -> if (isLight) Color(0xE8FFFFFF) else Color(0xCC2A2B30)
+        isLight -> Color(0x88FFFFFF)
+        else -> Color(0x4A262830)
+    }
+    val cardEdge = if (isLight) Color(0xA6FFFFFF) else Color(0x2CFFFFFF)
+    val sepColor = if (isLight) Color(0x18000000) else Color(0x22FFFFFF)
+    val glassInk = if (isLight) Color(0xFF141518) else Color(0xFFF2F3F5)
+    val subInk = if (isLight) Color(0xFF565A64) else Color(0xFFB0B4BE)
+    val dialogShape = RoundedCornerShape(26.dp)
+    val paneShape = RoundedCornerShape(18.dp)
+
+    val atOrigin = remember {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ) = IntOffset.Zero
         }
     }
-    Alert(
-        if (resetting) Unit else null,
-        title = { tr("Reset gesture controls?") },
-        message = { tr("Every gesture goes back to how the app starts out.") },
-        action = tr("Reset"),
-        onCancel = { resetting = false },
-        onAction = {
-            settings.resetAll()
-            resetting = false
+
+    PcPopup(
+        atOrigin,
+        onDismissRequest = {
+            if (resetting) resetting = false else vm.gestureControlsOpen = false
         },
-    )
+        properties = PopupProperties(focusable = true, clippingEnabled = false),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(if (isLight) Color(0x38000000) else Color(0x56000000))
+                .pointerInput(Unit) { detectTapGestures { vm.gestureControlsOpen = false } },
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth(0.86f)
+                    .fillMaxHeight(0.86f)
+                    .shadow(24.dp, dialogShape, ambientColor = Color(0x38000000), spotColor = Color(0x4A000000))
+                    .liquidGlassMenu(corner = 26.dp, overPanel = true)
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+            ) {
+                // Header row matching Browse Fonts
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        Modifier.weight(1f).padding(end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            tr("Gesture controls"),
+                            color = glassInk,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(cardBg)
+                                .border(0.85.dp, cardEdge, CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                page.heading,
+                                color = subInk,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(DoneBlue)
+                            .clickable { vm.gestureControlsOpen = false },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            PcIcons.DoneTick,
+                            contentDescription = tr("Done"),
+                            tint = Color.White,
+                            modifier = Modifier.requiredSize(32.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // Body: Glass sidebar card + scrollable glass options card
+                Row(
+                    Modifier.fillMaxWidth().weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    val railScroll = rememberScrollState()
+                    if (wide) {
+                        Column(
+                            Modifier
+                                .width(248.dp)
+                                .fillMaxHeight()
+                                .clip(paneShape)
+                                .background(cardBg)
+                                .border(0.85.dp, cardEdge, paneShape)
+                                .scrollHint(railScroll)
+                                .kineticVerticalScroll(railScroll)
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            for (p in GesturePurpose.entries) {
+                                val chosen = p == page
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(if (chosen) Pc.Accent else Color.Transparent)
+                                        .clickable { page = p }
+                                        .padding(end = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(Modifier.width(46.dp), contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            icon(p),
+                                            contentDescription = null,
+                                            tint = if (chosen) Color.White else glassInk.copy(alpha = 0.82f),
+                                            modifier = Modifier.requiredSize(32.dp),
+                                        )
+                                    }
+                                    Text(
+                                        p.title,
+                                        color = if (chosen) Color.White else glassInk,
+                                        fontSize = 15.sp,
+                                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Column(
+                            Modifier
+                                .width(68.dp)
+                                .fillMaxHeight()
+                                .clip(paneShape)
+                                .background(cardBg)
+                                .border(0.85.dp, cardEdge, paneShape)
+                                .scrollHint(railScroll)
+                                .kineticVerticalScroll(railScroll)
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            for (p in GesturePurpose.entries) {
+                                val chosen = p == page
+                                Box(
+                                    Modifier
+                                        .size(52.dp, 44.dp)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(if (chosen) Pc.Accent else Color.Transparent)
+                                        .clickable { page = p },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        icon(p),
+                                        contentDescription = p.title,
+                                        tint = if (chosen) Color.White else glassInk.copy(alpha = 0.82f),
+                                        modifier = Modifier.requiredSize(32.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val contentScroll = remember(page) { androidx.compose.foundation.ScrollState(0) }
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .scrollHint(contentScroll)
+                            .kineticVerticalScroll(contentScroll),
+                    ) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(paneShape)
+                                .background(cardBg)
+                                .border(0.85.dp, cardEdge, paneShape),
+                        ) {
+                            val options = GestureOptions[page].orEmpty()
+                            options.forEachIndexed { i, o ->
+                                if (i > 0) Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).height(1.dp).background(sepColor))
+                                OptionRow(
+                                    o = o,
+                                    on = settings.isOn(page, o.key),
+                                    height = if (o.delayed) 58.dp else 66.dp,
+                                    ink = glassInk,
+                                    detailInk = subInk,
+                                ) { settings.set(page, o.key, it) }
+                                if (o.delayed) {
+                                    DelayRow(
+                                        seconds = settings.delay(page),
+                                        enabled = settings.isOn(page, o.key),
+                                        ink = glassInk,
+                                        subInk = subInk,
+                                    ) { settings.setDelay(page, it) }
+                                }
+                            }
+                        }
+
+                        if (page == GesturePurpose.GENERAL) {
+                            Spacer(Modifier.height(12.dp))
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(cardBg)
+                                    .border(0.85.dp, cardEdge, RoundedCornerShape(16.dp))
+                                    .clickable { resetting = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(tr("Reset to defaults"), color = glassInk, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            }
+                        }
+                        Spacer(Modifier.height(16.dp))
+                    }
+                }
+            }
+
+            Alert(
+                if (resetting) Unit else null,
+                title = { tr("Reset gesture controls?") },
+                message = { tr("Every gesture goes back to how the app starts out.") },
+                action = tr("Reset"),
+                onCancel = { resetting = false },
+                onAction = {
+                    settings.resetAll()
+                    resetting = false
+                },
+            )
+        }
+    }
 }
 
 /** A way of touching: its name and what it does, and its switch. */
 @Composable
-private fun OptionRow(o: GestureOption, on: Boolean, height: Dp, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().height(height).clickable { onChange(!on) }.padding(start = 28.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(o.label, color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-            Text(o.detail, color = Detail, fontSize = 13.sp, maxLines = 1)
+private fun OptionRow(
+    o: GestureOption,
+    on: Boolean,
+    height: Dp,
+    ink: Color,
+    detailInk: Color,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .clickable { onChange(!on) }
+            .padding(start = 20.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(o.label, color = ink, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(o.detail, color = detailInk, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Switch(on, enabled = true)
     }
 }
 
-/** How long a hold waits, 0.1 to 1.5 seconds, dragged or tapped along the bar; greyed while its way of touching is off. */
+/** How long a hold waits, 0.1 to 1.5 seconds, dragged or tapped along the bar. */
 @Composable
-private fun DelayRow(seconds: Float, enabled: Boolean, onChange: (Float) -> Unit) {
+private fun DelayRow(
+    seconds: Float,
+    enabled: Boolean,
+    ink: Color,
+    subInk: Color,
+    onChange: (Float) -> Unit,
+) {
     val change by rememberUpdatedState(onChange)
     val span = GestureSettings.MAX_DELAY_S - GestureSettings.MIN_DELAY_S
     val fraction = ((seconds - GestureSettings.MIN_DELAY_S) / span).coerceIn(0f, 1f)
     var pressed by remember { mutableStateOf(false) }
     val glass = rememberIos26Glass(pressed && enabled)
-    Row(Modifier.fillMaxWidth().height(50.dp).padding(start = 28.dp, end = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(tr("Delay"), color = Ink, fontSize = 15.sp, modifier = Modifier.width(74.dp))
+    val trackColor = if (Pc.light) Color(0x28000000) else Color(0x38FFFFFF)
+    val trackOffColor = if (Pc.light) Color(0x1A000000) else Color(0x1FFFFFFF)
+    val knobOffColor = if (Pc.light) Color(0xFFBCC0C8) else Color(0xFF4A4E58)
+
+    Row(
+        Modifier.fillMaxWidth().height(46.dp).padding(start = 20.dp, end = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(tr("Delay"), color = if (enabled) ink else subInk, fontSize = 14.5.sp, modifier = Modifier.width(64.dp))
         Box(
-            Modifier.weight(1f).fillMaxHeight()
+            Modifier
+                .weight(1f)
+                .fillMaxHeight()
                 .trackGlassPress(enabled) { pressed = it }
                 .then(
                     if (!enabled) {
                         Modifier
                     } else {
-                        Modifier.pointerInput(Unit) {
-                            fun at(x: Float) = GestureSettings.MIN_DELAY_S + (x / size.width).coerceIn(0f, 1f) * span
-                            detectTapGestures { change(at(it.x)) }
-                        }.pointerInput(Unit) {
-                            fun at(x: Float) = GestureSettings.MIN_DELAY_S + (x / size.width).coerceIn(0f, 1f) * span
-                            detectHorizontalDragGestures(onDragStart = { change(at(it.x)) }) { c, _ ->
-                                c.consume()
-                                change(at(c.position.x))
+                        Modifier
+                            .pointerInput(Unit) {
+                                fun at(x: Float) = GestureSettings.MIN_DELAY_S + (x / size.width).coerceIn(0f, 1f) * span
+                                detectTapGestures { change(at(it.x)) }
                             }
-                        }
+                            .pointerInput(Unit) {
+                                fun at(x: Float) = GestureSettings.MIN_DELAY_S + (x / size.width).coerceIn(0f, 1f) * span
+                                detectHorizontalDragGestures(onDragStart = { change(at(it.x)) }) { c, _ ->
+                                    c.consume()
+                                    change(at(c.position.x))
+                                }
+                            }
                     },
                 )
                 .drawBehind {
@@ -282,7 +460,7 @@ private fun DelayRow(seconds: Float, enabled: Boolean, onChange: (Float) -> Unit
                     val x = fraction * size.width
                     if (enabled) {
                         val h = 3.dp.toPx()
-                        drawRoundRect(Track, Offset(0f, y - h / 2f), Size(size.width, h), CornerRadius(h / 2f))
+                        drawRoundRect(trackColor, Offset(0f, y - h / 2f), Size(size.width, h), CornerRadius(h / 2f))
                         drawRoundRect(Pc.Accent, Offset(0f, y - h / 2f), Size(x, h), CornerRadius(h / 2f))
                         drawIos26GlassSliderKnob(
                             center = Offset(x, y),
@@ -290,17 +468,22 @@ private fun DelayRow(seconds: Float, enabled: Boolean, onChange: (Float) -> Unit
                             baseHeight = 13.dp.toPx(),
                             glass = glass,
                             accentColor = Pc.Accent,
-                            trackColor = Track,
+                            trackColor = trackColor,
                             trackHeight = h,
                         )
                     } else {
-                        val h = 1.5.dp.toPx()
-                        drawRect(TrackOff, Offset(0f, y - h / 2f), Size(size.width, h))
+                        val h = 2.dp.toPx()
+                        drawRoundRect(trackOffColor, Offset(0f, y - h / 2f), Size(size.width, h), CornerRadius(h / 2f))
                         val knob = Size(16.dp.toPx(), 10.dp.toPx())
-                        drawRoundRect(KnobOff, Offset(x - knob.width / 2f, y - knob.height / 2f), knob, CornerRadius(knob.height / 2f))
+                        drawRoundRect(knobOffColor, Offset(x - knob.width / 2f, y - knob.height / 2f), knob, CornerRadius(knob.height / 2f))
                     }
                 },
         )
-        Text(tr("{0}s", "%.2f".format(seconds)), color = Ink, fontSize = 15.sp, modifier = Modifier.padding(start = 16.dp))
+        Text(
+            tr("{0}s", "%.2f".format(seconds)),
+            color = if (enabled) ink else subInk,
+            fontSize = 14.5.sp,
+            modifier = Modifier.padding(start = 14.dp),
+        )
     }
 }

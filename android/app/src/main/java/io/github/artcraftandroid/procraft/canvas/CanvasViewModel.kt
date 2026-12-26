@@ -175,6 +175,8 @@ internal fun isBrushInUse(b: BrushInfo, current: BrushInfo?): Boolean = current 
 
 enum class Panel { NONE, LAYERS, COLOR, BRUSHES, ACTIONS, ADJUSTMENTS, SPECIAL_PEN, SHAPE_TOOL }
 
+enum class BottomTopPanel { NONE, GUIDES, PRESSURE, QUICK_MENU }
+
 /**
  * The eyedropper while it is open: the window point (pixels), what is shown around it, the colour it would pick, and
  * how far above the point its loupe is centred (dp: none for a pen, so its middle is under the tip).
@@ -603,6 +605,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     var bottomInterface by mutableStateOf(interfacePrefs.getBoolean(BOTTOM_INTERFACE, false))
         private set
+
+    var bottomTopPanel by mutableStateOf(BottomTopPanel.NONE)
 
     /** How long two fingers are held before undo repeats, seconds. */
     var rapidUndoDelay by mutableFloatStateOf(interfacePrefs.getFloat(RAPID_UNDO_DELAY, 0.65f))
@@ -1666,7 +1670,16 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     fun changeBottomInterface(on: Boolean) {
         bottomInterface = on
+        if (!on) bottomTopPanel = BottomTopPanel.NONE
         interfacePrefs.edit { putBoolean(BOTTOM_INTERFACE, on) }
+    }
+
+    fun toggleBottomTopPanel(p: BottomTopPanel) {
+        if (guideEditing) closeGuideEditor(keep = true)
+        if (selecting) closeSelecting()
+        feedback()
+        panel = Panel.NONE
+        bottomTopPanel = if (bottomTopPanel == p) BottomTopPanel.NONE else p
     }
 
     /** The actions panel's open tab, kept from one session to the next. */
@@ -6054,6 +6067,12 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         guide = session?.setGuideKind(kind)
         symmetryOptionsOpen = false
         guideNodeMenu = null
+    }
+
+    fun setGuideEnabled(on: Boolean) {
+        val s = session ?: return
+        s.setGuideOn(on)
+        guide = s.guide() ?: guide
     }
 
     /**
@@ -10653,6 +10672,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             closePiece(piece)
             panel = Panel.NONE
         }
+        bottomTopPanel = BottomTopPanel.NONE
         panel = if (panel == p) Panel.NONE else p
         if (layersShown) refreshThumbnails()
         if (p == Panel.BRUSHES && panel == Panel.BRUSHES) libraryOpens()
@@ -10701,6 +10721,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     fun closePanels() {
         panel = Panel.NONE
+        bottomTopPanel = BottomTopPanel.NONE
         swipedBrush = null
     }
 

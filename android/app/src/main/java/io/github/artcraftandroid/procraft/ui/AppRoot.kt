@@ -68,6 +68,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import io.github.artcraftandroid.procraft.canvas.BottomTopPanel
 
 /** The canvas screen: the canvas, the bars over it, and the panel that is open. */
 @Composable
@@ -134,6 +135,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             vm.selecting -> vm.closeSelecting()
             vm.adjustment != null -> vm.endAdjustment(true)
             vm.transforming -> vm.endTransform(true)
+            vm.bottomTopPanel != BottomTopPanel.NONE -> vm.bottomTopPanel = BottomTopPanel.NONE
             vm.panel != Panel.NONE -> vm.closePanels()
             else -> vm.closeArtwork()
         }
@@ -249,6 +251,20 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     )
                 }
             }
+            if (vm.bottomInterface && vm.bottomTopPanel != BottomTopPanel.NONE) {
+                // Intercepts taps anywhere on the canvas to dismiss top-right popovers cleanly without painting
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown()
+                                down.consume()
+                                vm.bottomTopPanel = BottomTopPanel.NONE
+                            }
+                        },
+                )
+            }
             if (barsShown > 0f) {
                 // TopBar & SideBar emerge smoothly outward from behind the artwork (layer-only read: 0 recompositions)
                 val fade = Modifier.graphicsLayer {
@@ -281,14 +297,26 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     }
                     val railCover = androidx.compose.runtime.remember { Any() }
                     val dockCover = androidx.compose.runtime.remember { Any() }
-                    val slidersCover = androidx.compose.runtime.remember { Any() }
+                    val topRightCover = androidx.compose.runtime.remember { Any() }
                     DisposableEffect(Unit) {
                         onDispose {
                             vm.covers(railCover, null)
                             vm.covers(dockCover, null)
-                            vm.covers(slidersCover, null)
+                            vm.covers(topRightCover, null)
+                            vm.sideBarBounds = null
                         }
                     }
+                    // Top-right pill: Drawing Guides | QuickMenu | Pressure | Guides | Shapes (right-to-left)
+                    BottomTopRightBar(
+                        vm = vm,
+                        shown = barsShown,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = Pc.barDrop + 6.dp, end = 16.dp)
+                            .then(up)
+                            .then(fade)
+                            .onGloballyPositioned { vm.covers(topRightCover, it.boundsInRoot().translate(-keptClear.corner)) },
+                    )
                     // Left (or right if right-handed) vertical tool rail
                     BottomToolRail(
                         vm = vm,
@@ -301,45 +329,24 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                             .then(fade)
                             .onGloballyPositioned { vm.covers(railCover, it.boundsInRoot().translate(-keptClear.corner)) },
                     )
-                    // Horizontal Size & Opacity sliders right above the bottom dock
-                    val showSliders = vm.showSideBar && !vm.transforming && !vm.selecting && !vm.guideEditing &&
+                    // Unified bottom glass: horizontal rotated BrushSliders + Switch/Sizer/Color/Fullscreen/Undo/Redo/Layers/Gallery
+                    val showSliders = vm.showSideBar && !vm.transforming && !vm.guideEditing &&
                         !vm.lightingStudioOpen && vm.cropRect == null && vm.textInfo == null &&
                         vm.opacityLayer == null && (vm.adjustment == null || vm.adjustPencil)
-                    androidx.compose.animation.AnimatedVisibility(
-                        showSliders,
-                        Modifier.align(Alignment.BottomCenter).padding(bottom = 66.dp),
-                        enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)),
-                        exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
-                    ) {
-                        DisposableEffect(Unit) {
-                            onDispose {
-                                vm.sideBarBounds = null
-                                vm.covers(slidersCover, null)
-                            }
-                        }
-                        BottomHorizontalSliders(
-                            vm = vm,
-                            maxWidth = maxWidth,
-                            shown = barsShown,
-                            modifier = Modifier
-                                .then(down)
-                                .then(fade)
-                                .onGloballyPositioned {
-                                    val b = it.boundsInRoot().translate(-keptClear.corner)
-                                    vm.sideBarBounds = b
-                                    vm.covers(slidersCover, b)
-                                },
-                        )
-                    }
-                    // Bottom dock: Color (left) | Undo & Redo (mid) | Layers & Gallery (right)
-                    BottomDockBar(
+                    BottomUnifiedBar(
                         vm = vm,
+                        maxWidth = maxWidth,
+                        showSliders = showSliders,
                         shown = barsShown,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .then(down)
                             .then(fade)
-                            .onGloballyPositioned { vm.covers(dockCover, it.boundsInRoot().translate(-keptClear.corner)) },
+                            .onGloballyPositioned {
+                                val b = it.boundsInRoot().translate(-keptClear.corner)
+                                vm.sideBarBounds = b
+                                vm.covers(dockCover, b)
+                            },
                     )
                 } else {
                 // the top bar and the side bar each at the size a plugin may give them
@@ -526,7 +533,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             if (vm.editingLayout && !vm.barsHidden) EditLayoutHandles(vm)
             // each panel hangs from its button: colour, layers, then the tool that opened the library;
             // it grows out of its arrow as it opens and fades as it closes
-            PanelPresence(vm.panel, Panel.NONE, fading = vm.panelFading, onFaded = { vm.panelFading = false }) { shown, alpha, scale, origin ->
+            PanelPresence(if (vm.studioOpen) Panel.NONE else vm.panel, Panel.NONE, fading = vm.panelFading, onFaded = { vm.panelFading = false }) { shown, alpha, scale, origin ->
                 val (width, button) = when (shown) {
                     Panel.LAYERS -> (if (vm.backgroundPicking) 376.dp else 384.dp) to 1
                     Panel.COLOR -> 376.dp to 0
@@ -571,7 +578,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     vm.barLayout.hang(half, (along * bar).value, (width * k).value, Pc.ArrowShift.value, Pc.PopoverGap.value, (Pc.ArrowHeight * k).value)
                 }
                 val isBottomDockPanel = vm.bottomInterface && (shown == Panel.COLOR || shown == Panel.LAYERS)
-                val bottomClear = 70.dp
+                val isBottomTopRightPanel = vm.bottomInterface && shown == Panel.SHAPE_TOOL
                 val railClear = 74.dp
                 val hangSide = when {
                     isBottomDockPanel -> ArrowSide.BOTTOM
@@ -583,32 +590,44 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         io.github.artcraftandroid.procraft.core.HangSide.LEFT -> ArrowSide.RIGHT
                     }
                 }
-                val anchorId = if (!vm.bottomInterface && hang == null && !Pc.disableLiquidGlass) {
-                    if (fromLeft) "top_left" else "top_right"
-                } else {
-                    null
+                val anchorId = when {
+                    Pc.disableLiquidGlass -> null
+                    vm.bottomInterface -> when (shown) {
+                        Panel.SHAPE_TOOL -> "bottom_top_right"
+                        Panel.COLOR, Panel.LAYERS -> "bottom_dock"
+                        Panel.ACTIONS, Panel.ADJUSTMENTS, Panel.BRUSHES, Panel.SPECIAL_PEN -> "bottom_rail"
+                        Panel.NONE -> null
+                    }
+                    hang == null -> if (fromLeft) "top_left" else "top_right"
+                    else -> null
                 }
                 val morphHostNow = LocalLiquidMorphHost.current
                 val panelLeft = if (vm.bottomInterface) {
-                    when (shown) {
-                        Panel.COLOR -> if (vm.rightHanded) 16.dp else railClear
-                        Panel.LAYERS -> (maxWidth - width * k - if (vm.rightHanded) railClear else 16.dp).coerceAtLeast(16.dp)
+                    when {
+                        isBottomTopRightPanel -> (maxWidth - width * k - 16.dp).coerceAtLeast(16.dp)
+                        shown == Panel.COLOR -> if (vm.rightHanded) 16.dp else railClear
+                        shown == Panel.LAYERS -> (maxWidth - width * k - if (vm.rightHanded) railClear else 16.dp).coerceAtLeast(16.dp)
+                        // Rail panels replace the rail slot seamlessly when morphing
+                        anchorId == "bottom_rail" -> if (vm.rightHanded) (maxWidth - width * k - 14.dp).coerceAtLeast(16.dp) else 14.dp
                         else -> if (vm.rightHanded) (maxWidth - railClear - width * k).coerceAtLeast(16.dp) else railClear
                     }
                 } else {
                     hang?.x?.dp ?: place.left
                 }
-                // Replace the toolbar pill's slot smoothly when morphing from the top bar
                 val panelTop = if (vm.bottomInterface) {
-                    if (isBottomDockPanel) maxHeight - bottomClear else 16.dp
+                    when {
+                        isBottomDockPanel -> if (anchorId != null) maxHeight - 10.dp else maxHeight - 68.dp
+                        isBottomTopRightPanel -> if (anchorId != null) Pc.barDrop + 4.dp else Pc.barShown + 6.dp
+                        else -> Pc.barDrop + 10.dp
+                    }
                 } else {
                     hang?.y?.dp ?: if (anchorId != null) Pc.barDrop + 4.dp else Pc.barShown
                 }
-                // the arrow's tip along its edge, as it shows
                 val arrowShown = if (vm.bottomInterface) {
-                    when (shown) {
-                        Panel.COLOR -> 36.dp
-                        Panel.LAYERS -> (width * k - 84.dp).coerceAtLeast(32.dp)
+                    when {
+                        isBottomTopRightPanel -> (width * k - 28.dp).coerceAtLeast(24.dp)
+                        shown == Panel.COLOR -> 108.dp
+                        shown == Panel.LAYERS -> (width * k - 104.dp).coerceAtLeast(32.dp)
                         else -> 36.dp
                     }
                 } else {
@@ -661,12 +680,22 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         val pVal = rawMorph?.progress ?: 0f
                         morphHostNow.setMorphActive("top_left", pVal, anchorId == "top_left" && morphActive)
                         morphHostNow.setMorphActive("top_right", pVal, anchorId == "top_right" && morphActive)
+                        morphHostNow.setMorphActive("bottom_rail", pVal, anchorId == "bottom_rail" && morphActive)
+                        morphHostNow.setMorphActive("bottom_dock", pVal, anchorId == "bottom_dock" && morphActive)
+                        if (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting) {
+                            morphHostNow.setMorphActive("bottom_top_right", pVal, anchorId == "bottom_top_right" && morphActive)
+                        }
                     }
                 }
                 DisposableEffect(morphHostNow) {
                     onDispose {
                         morphHostNow?.setMorphActive("top_left", 0f, false)
                         morphHostNow?.setMorphActive("top_right", 0f, false)
+                        morphHostNow?.setMorphActive("bottom_rail", 0f, false)
+                        morphHostNow?.setMorphActive("bottom_dock", 0f, false)
+                        if (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting) {
+                            morphHostNow?.setMorphActive("bottom_top_right", 0f, false)
+                        }
                     }
                 }
                 val panelMorph = rawMorph?.withContext(
@@ -712,7 +741,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.jellySkew(panelGroupId, strength = 1.0f, pivotY = 0f).then(above).then(morphMod)
                     .then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
                     .onGloballyPositioned { vm.covers(cover, it.boundsInRoot().translate(-keptClear.corner)) }
-                val room = if (vm.bottomInterface) ((maxHeight - bottomClear - 16.dp).coerceAtLeast(240.dp)) / k + Pc.BarHeight else (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
+                val room = if (vm.bottomInterface) ((maxHeight - (if (isBottomDockPanel && anchorId != null) 22.dp else 74.dp) - 16.dp).coerceAtLeast(240.dp)) / k + Pc.BarHeight else (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
                 val arrowX = arrowShown / k
                 PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.PANELS) {
                 androidx.compose.runtime.CompositionLocalProvider(
@@ -753,6 +782,95 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     PieceGrabber(vm, tearing, Modifier.offset { androidx.compose.ui.unit.IntOffset(grabX, grabY) }, density.density)
                 }
             }
+            if (vm.bottomInterface) {
+                PanelPresence(vm.bottomTopPanel, BottomTopPanel.NONE, fading = false, onFaded = {}) { shownBtp, btpAlpha, btpScale, btpOrigin ->
+                    val pWidth = when (shownBtp) {
+                        BottomTopPanel.GUIDES -> 332.dp
+                        BottomTopPanel.PRESSURE -> 376.dp
+                        BottomTopPanel.QUICK_MENU -> 356.dp
+                        BottomTopPanel.NONE -> 332.dp
+                    }
+                    val fromRight = when (shownBtp) {
+                        BottomTopPanel.GUIDES -> 72.dp
+                        BottomTopPanel.PRESSURE -> 116.dp
+                        BottomTopPanel.QUICK_MENU -> 160.dp
+                        BottomTopPanel.NONE -> 72.dp
+                    }
+                    val arrowX = (pWidth - fromRight).coerceIn(28.dp, pWidth - 28.dp)
+                    val anchorId = if (!Pc.disableLiquidGlass) "bottom_top_right" else null
+                    val morphHostNow = LocalLiquidMorphHost.current
+                    val rawMorph = LocalLiquidMorph.current
+                    val morphActive = rawMorph != null && rawMorph.visible
+                    androidx.compose.runtime.SideEffect {
+                        if (morphHostNow != null && anchorId != null && vm.panel != Panel.SHAPE_TOOL && !vm.guideEditing && !vm.selecting) {
+                            morphHostNow.setMorphActive(anchorId, rawMorph?.progress ?: 0f, morphActive)
+                        }
+                    }
+                    DisposableEffect(morphHostNow) {
+                        onDispose {
+                            if (anchorId != null && vm.panel != Panel.SHAPE_TOOL && !vm.guideEditing && !vm.selecting) {
+                                morphHostNow?.setMorphActive(anchorId, 0f, false)
+                            }
+                        }
+                    }
+                    val pLeft = (maxWidth - pWidth - 16.dp).coerceAtLeast(16.dp)
+                    val pTop = if (anchorId != null) Pc.barDrop + 4.dp else Pc.barShown + 6.dp
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    val leftPx = with(density) { pLeft.roundToPx() }
+                    val topPx = with(density) { pTop.roundToPx() }
+                    val pivot = with(density) { btpOrigin + androidx.compose.ui.geometry.Offset((pLeft + arrowX).toPx(), pTop.toPx()) }
+                    val growFrom = androidx.compose.ui.graphics.TransformOrigin((arrowX / pWidth).coerceIn(0f, 1f), 0f)
+                    val screenCentre = with(density) {
+                        androidx.compose.ui.geometry.Offset((maxWidth / 2).toPx(), (maxHeight / 2).toPx())
+                    }
+                    val panelMorph = rawMorph?.withContext(
+                        anchorId = anchorId,
+                        anchor = morphHostNow?.anchorOf(anchorId),
+                        origin = growFrom,
+                        alphaOverride = 1f,
+                    )
+                    val panelLook = if (panelMorph != null) {
+                        PanelLook(
+                            alpha = panelMorph.glassAlpha,
+                            scale = 1f,
+                            pivot = pivot,
+                            contentAlpha = panelMorph.contentAlpha,
+                            morph = panelMorph,
+                        )
+                    } else {
+                        PanelLook(btpAlpha, btpScale, pivot)
+                    }
+                    val morphMod = if (panelMorph != null) {
+                        Modifier.liquidGlassMorph(morph = panelMorph, corner = 24.dp)
+                    } else {
+                        Modifier.graphicsLayer {
+                            alpha = btpAlpha
+                            scaleX = btpScale
+                            scaleY = btpScale
+                            transformOrigin = growFrom
+                        }
+                    }
+                    val btpCover = androidx.compose.runtime.remember { Any() }
+                    DisposableEffect(btpCover) { onDispose { vm.covers(btpCover, null) } }
+                    val maxPanelH = (maxHeight - pTop - 76.dp).coerceAtLeast(240.dp)
+                    val mod = Modifier
+                        .offset { androidx.compose.ui.unit.IntOffset(leftPx, topPx) }
+                        .then(morphMod)
+                        .then(if (vm.bottomTopPanel == BottomTopPanel.NONE) Modifier.takingNoTouches() else Modifier)
+                        .onGloballyPositioned { vm.covers(btpCover, it.boundsInRoot().translate(-keptClear.corner)) }
+                        .heightIn(max = maxPanelH)
+                    androidx.compose.runtime.CompositionLocalProvider(LocalLiquidMorph provides panelMorph) {
+                        ProvidePanelLook(panelLook) {
+                            when (shownBtp) {
+                                BottomTopPanel.GUIDES -> GuidesPopoverPanel(vm, arrowX, mod)
+                                BottomTopPanel.PRESSURE -> PressurePopoverPanel(vm, arrowX, mod)
+                                BottomTopPanel.QUICK_MENU -> QuickMenuPopoverPanel(vm, arrowX, screenCentre, mod)
+                                BottomTopPanel.NONE -> Unit
+                            }
+                        }
+                    }
+                }
+            }
             // (its popover goes with the Transform toolbar, floating or not)
             if (vm.transforming && !vm.barsHidden) {
                 TransformNumeric(vm)
@@ -790,11 +908,9 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 enter = androidx.compose.animation.slideInVertically(Motion.studioIn()) { it },
                 exit = androidx.compose.animation.slideOutVertically(Motion.studioOut()) { it },
             ) { Box(Modifier.fillMaxSize()) { CanvasInfo(vm) } }
-            androidx.compose.animation.AnimatedVisibility(
-                vm.gestureControlsOpen,
-                enter = androidx.compose.animation.slideInVertically(Motion.studioIn()) { it },
-                exit = androidx.compose.animation.slideOutVertically(Motion.studioOut()) { it },
-            ) { Box(Modifier.fillMaxSize()) { GestureControls(vm) } }
+            if (vm.gestureControlsOpen) {
+                GestureControls(vm)
+            }
             // a plugin's own panel, while its action keeps it open: a ring where the pen was, or a card
             val ring = vm.pluginPanel?.takeIf { it.ring }
             if (ring != null) {
@@ -927,9 +1043,12 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             FloatableBottom(
                 vm,
                 io.github.artcraftandroid.procraft.core.LayoutPiece.SELECTION,
-                vm.selecting && !vm.barsHidden,
-                goesWith = { if (vm.selecting && !vm.barsHidden) SelectionPopover(vm, maxWidth, maxHeight) },
+                !vm.bottomInterface && vm.selecting && !vm.barsHidden,
+                goesWith = { if (!vm.bottomInterface && vm.selecting && !vm.barsHidden) SelectionPopover(vm, maxWidth, maxHeight) },
             ) { SelectionToolbar(vm, maxWidth) }
+            if (vm.bottomInterface) {
+                CompactSelectionPanel(vm, keptClear.corner)
+            }
             GuideEditor(vm)
             LightingStudio(vm)
             BrushStudio(vm)

@@ -51,6 +51,17 @@ import io.github.artcraftandroid.procraft.core.GuideType
 import io.github.artcraftandroid.procraft.core.GuideUnit
 import io.github.artcraftandroid.procraft.core.SymmetryType
 import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import io.github.artcraftandroid.procraft.canvas.BottomTopPanel
+import io.github.artcraftandroid.procraft.canvas.Panel
 
 private val GuideTop get() = if (Pc.light) Color(0xFFE1E1E3) else Color(0xFF1F1F1F)
 private val GuideButton get() = if (Pc.light) Color(0xFFF5F8F9) else Color(0xFF1C1C1C)
@@ -138,6 +149,10 @@ fun GuideOverlay(vm: CanvasViewModel) {
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun GuideEditor(vm: CanvasViewModel) {
+    if (vm.bottomInterface) {
+        CompactGuideEditor(vm)
+        return
+    }
     if (!vm.guideEditing) return
     val g = vm.guide ?: return
     var keypad by remember { mutableStateOf<SizeKeypad?>(null) }
@@ -432,6 +447,320 @@ private fun SymmetryOptions(vm: CanvasViewModel, screenWidth: androidx.compose.u
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
             MenuLabel("Assisted Drawing", MenuText, Modifier.weight(1f))
             Box(Modifier.tap { vm.setGuideAssisted(!g.assisted) }) { Switch(g.assisted, enabled = true) }
+        }
+    }
+}
+
+/**
+ * Compact Actions-style Drawing Guides overlay for Bottom Interface:
+ * keeps full canvas handle dragging, perspective vanishing points, node menu, and grid keypad,
+ * while consolidating all guide controls into a single top-right Liquid Glass popover.
+ */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun CompactGuideEditor(vm: CanvasViewModel) {
+    PanelPresence(vm.guideEditing, false, fading = false, onFaded = {}) { _, alpha, scale, origin ->
+        val g = vm.guide ?: return@PanelPresence
+        var keypad by remember { mutableStateOf<SizeKeypad?>(null) }
+        val open = keypad?.takeIf { vm.guideEditing && (g.kind == GuideType.GRID || g.kind == GuideType.ISOMETRIC) }
+        BackHandler(open != null) { keypad = null }
+
+        val morphHostNow = LocalLiquidMorphHost.current
+        val rawMorph = LocalLiquidMorph.current
+        val anchorId = if (!Pc.disableLiquidGlass) "bottom_top_right" else null
+        val morphActive = rawMorph != null && rawMorph.visible
+        SideEffect {
+            if (morphHostNow != null && anchorId != null && vm.bottomTopPanel == BottomTopPanel.NONE && vm.panel != Panel.SHAPE_TOOL && !vm.selecting) {
+                morphHostNow.setMorphActive(anchorId, rawMorph?.progress ?: 0f, morphActive)
+            }
+        }
+        DisposableEffect(morphHostNow) {
+            onDispose {
+                if (anchorId != null && vm.bottomTopPanel == BottomTopPanel.NONE && vm.panel != Panel.SHAPE_TOOL && !vm.selecting) {
+                    morphHostNow?.setMorphActive(anchorId, 0f, false)
+                }
+            }
+        }
+
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            if (vm.guideEditing) {
+                // Canvas touches pass straight through for dragging guide handles & panning/zooming
+                Box(Modifier.fillMaxSize().pointerInteropFilter { e -> vm.canvasTouch?.invoke(e) ?: true })
+            }
+
+            val pWidth = 348.dp
+            val pLeft = (maxWidth - pWidth - 16.dp).coerceAtLeast(16.dp)
+            val pTop = if (anchorId != null) Pc.barDrop + 4.dp else Pc.barShown + 6.dp
+            val arrowX = 100.dp
+            val density = LocalDensity.current
+            val leftPx = with(density) { pLeft.roundToPx() }
+            val topPx = with(density) { pTop.roundToPx() }
+            val pivot = with(density) { origin + Offset((pLeft + arrowX).toPx(), pTop.toPx()) }
+            val growFrom = TransformOrigin((arrowX / pWidth).coerceIn(0f, 1f), 0f)
+
+            val panelMorph = rawMorph?.withContext(
+                anchorId = anchorId,
+                anchor = morphHostNow?.anchorOf(anchorId),
+                origin = growFrom,
+                alphaOverride = 1f,
+            )
+            val panelLook = if (panelMorph != null) {
+                PanelLook(
+                    alpha = panelMorph.glassAlpha,
+                    scale = 1f,
+                    pivot = pivot,
+                    contentAlpha = panelMorph.contentAlpha,
+                    morph = panelMorph,
+                )
+            } else {
+                PanelLook(alpha, scale, pivot)
+            }
+            val morphMod = if (panelMorph != null) {
+                Modifier.liquidGlassMorph(morph = panelMorph, corner = 24.dp)
+            } else {
+                Modifier.graphicsLayer {
+                    this.alpha = alpha
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = growFrom
+                }
+            }
+
+            CompositionLocalProvider(LocalLiquidMorph provides panelMorph) {
+                ProvidePanelLook(panelLook) {
+                    Popover(
+                        width = pWidth,
+                        arrowX = arrowX,
+                        modifier = Modifier
+                            .offset { IntOffset(leftPx, topPx) }
+                            .then(morphMod)
+                            .then(if (!vm.guideEditing) Modifier.takingNoTouches() else Modifier)
+                            .heightIn(max = (maxHeight - pTop - 78.dp).coerceAtLeast(260.dp)),
+                    ) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    tr("Drawing Guides"),
+                                    color = Pc.PanelTitle,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Box(
+                                    Modifier
+                                        .height(32.dp)
+                                        .clip(CircleShape)
+                                        .background(Pc.ActionsGroup)
+                                        .tap { vm.closeGuideEditor(keep = false) }
+                                        .padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(tr("Cancel"), color = Pc.ActionsRow, fontSize = 13.5.sp, maxLines = 1)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(GuideDone)
+                                        .tap { vm.closeGuideEditor(keep = true) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(28.dp))
+                                }
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .kineticVerticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                ColorBar(g.hue, Modifier.clip(CircleShape)) { vm.setGuideLook(hue = it) }
+
+                                if (g.kind == GuideType.PERSPECTIVE && g.vanishing.isEmpty()) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Pc.ActionsGroup)
+                                            .padding(vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(tr("Tap to create vanishing points"), color = Pc.ActionsRow, fontSize = 12.5.sp, maxLines = 1)
+                                    }
+                                }
+
+                                // 4 Guide types in a compact 2x2 grid
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for (row in 0 until 2) {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            for (col in 0 until 2) {
+                                                val (kind, label, _) = GUIDE_KINDS[row * 2 + col]
+                                                val chosen = g.kind == kind
+                                                Row(
+                                                    Modifier
+                                                        .weight(1f)
+                                                        .height(38.dp)
+                                                        .clip(RoundedCornerShape(11.dp))
+                                                        .background(if (chosen) Pc.Accent else Pc.ActionsGroup)
+                                                        .tap { vm.chooseGuideKind(kind) }
+                                                        .padding(horizontal = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center,
+                                                ) {
+                                                    Icon(
+                                                        kind.icon(),
+                                                        contentDescription = null,
+                                                        tint = if (chosen) Color.White else Pc.ActionsRow,
+                                                        modifier = Modifier.size(22.dp),
+                                                    )
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text(
+                                                        label,
+                                                        color = if (chosen) Color.White else Pc.ActionsRow,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Opacity & Thickness sliders
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(Pc.ActionsGroup)
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    OptionSlider(tr("Opacity"), g.opacity, shown(g.opacity, max = true), 300.dp) { vm.setGuideLook(opacity = it) }
+                                    OptionSlider(tr("Thickness"), g.thickness, shown(g.thickness, max = true), 300.dp) { vm.setGuideLook(thickness = it) }
+                                    if (g.kind == GuideType.GRID || g.kind == GuideType.ISOMETRIC) {
+                                        OptionSlider(
+                                            tr("Grid size"),
+                                            g.sizeSlider,
+                                            g.sizeLabel,
+                                            300.dp,
+                                            chip = true,
+                                            onChip = { keypad = SizeKeypad(g.sizeText, g.unit) },
+                                        ) { vm.setGuideSizeSlider(it) }
+                                    }
+                                }
+
+                                // Inline Symmetry modes & Rotational toggle
+                                if (g.kind == GuideType.SYMMETRY) {
+                                    val symModes = listOf(
+                                        SymmetryType.VERTICAL to tr("Vertical"),
+                                        SymmetryType.HORIZONTAL to tr("Horizontal"),
+                                        SymmetryType.QUADRANT to tr("Quadrant"),
+                                        SymmetryType.RADIAL to tr("Radial"),
+                                    )
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(Pc.ActionsGroup)
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        for (row in 0 until 2) {
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                for (col in 0 until 2) {
+                                                    val (sym, lbl) = symModes[row * 2 + col]
+                                                    val chosen = g.symmetry == sym
+                                                    Box(
+                                                        Modifier
+                                                            .weight(1f)
+                                                            .height(34.dp)
+                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .background(if (chosen) Pc.Accent else if (Pc.light) Color(0x12000000) else Color(0x18FFFFFF))
+                                                            .tap { vm.setGuideSymmetry(sym, g.rotational) },
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Text(
+                                                            lbl,
+                                                            color = if (chosen) Color.White else Pc.ActionsRow,
+                                                            fontSize = 13.5.sp,
+                                                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(tr("Rotational Symmetry"), color = Pc.ActionsRow, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
+                                            Box(Modifier.tap { vm.setGuideSymmetry(g.symmetry, !g.rotational) }) {
+                                                Switch(g.rotational, enabled = true)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Assisted Drawing toggle
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(Pc.ActionsGroup)
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(tr("Assisted Drawing"), color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                                    Box(Modifier.tap { vm.setGuideAssisted(!g.assisted) }) {
+                                        Switch(g.assisted, enabled = true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (vm.guideEditing) {
+                GuideNodeMenu(vm)
+            }
+
+            open?.let { k ->
+                fun type(typed: String) {
+                    keypad = k.copy(typed = typed)
+                    vm.setGuideLength(typed, k.unit)
+                }
+                GridSizeKeypad(
+                    k, maxWidth, Modifier.align(Alignment.BottomCenter),
+                    onUnit = {
+                        keypad = SizeKeypad("", it)
+                        vm.setGuideLength("", it)
+                    },
+                    onKey = { key ->
+                        val t = k.typed
+                        when {
+                            key == '⌫' -> if (t.isNotEmpty()) type(t.dropLast(1))
+                            key == '.' -> if ('.' !in t && t.length < 7) type("$t.")
+                            t.length < 7 -> type(t + key)
+                        }
+                    },
+                    onDone = { keypad = null },
+                )
+            }
         }
     }
 }

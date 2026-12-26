@@ -69,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.style.TextOverflow
 
 // glass: the buttons a dark tint over the canvas with a faint rim, the middle one a light tint
 private val ButtonFill = Color(0x9C282828)
@@ -661,3 +664,297 @@ internal fun ringCentre(x: Dp, y: Dp, width: Dp, height: Dp): Pair<Dp, Dp> =
 
 /** This kept between [low] and [high]; in a window too small for that, halfway between them. */
 internal fun Dp.within(low: Dp, high: Dp): Dp = if (low <= high) coerceIn(low, high) else (low + high) / 2
+
+/** Compact Actions-style QuickMenu popover for Bottom Interface top-right pill. */
+@Composable
+fun QuickMenuPopoverPanel(
+    vm: CanvasViewModel,
+    arrowX: Dp = 0.dp,
+    screenCentre: Offset = Offset.Zero,
+    modifier: Modifier = Modifier,
+) {
+    var editingSlot by remember { mutableStateOf<Int?>(null) }
+    var pickerPage by remember { mutableStateOf(PickerPage.ACTIONS) }
+    var pickerSet by remember { mutableStateOf(0) }
+    var renamingMenu by remember { mutableStateOf<Int?>(null) }
+
+    Popover(356.dp, arrowX, modifier) {
+        val editIdx = editingSlot
+        if (editIdx == null) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .kineticVerticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        tr("QuickMenu"),
+                        color = Pc.PanelTitle,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Pc.ActionsGroup)
+                            .clickable { vm.addQuickMenu() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("+", color = Pc.ActionsRow, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Menu profile selector pills (tap to select, tap active to rename, x to delete)
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val menus = vm.quickMenus
+                    menus.forEachIndexed { i, menu ->
+                        val active = i == vm.quickMenuShown
+                        Row(
+                            Modifier
+                                .height(32.dp)
+                                .clip(CircleShape)
+                                .background(if (active) Pc.Accent else Pc.ActionsGroup)
+                                .clickable {
+                                    if (active) renamingMenu = i else {
+                                        renamingMenu = null
+                                        vm.chooseQuickMenu(i)
+                                    }
+                                }
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (renamingMenu == i) {
+                                InlineName(menu.name, Color.White, 13.5.sp, Modifier, FontWeight.SemiBold) {
+                                    vm.renameQuickMenu(i, it)
+                                    renamingMenu = null
+                                }
+                            } else {
+                                Text(
+                                    menu.name,
+                                    color = if (active) Color.White else Pc.ActionsRow,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (active && menus.size > 1 && renamingMenu != i) {
+                                Text(
+                                    "×",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { vm.deleteQuickMenu(i) }.padding(start = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 6 QuickMenu action slots in 2x3 Actions-style grid
+                val slots = vm.quickMenuSlots
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (row in 0 until 3) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (col in 0 until 2) {
+                                val idx = row * 2 + col
+                                val label = vm.quickSlotLabel(idx).ifBlank { tr("No Action") }
+                                Row(
+                                    Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(Pc.ActionsGroup)
+                                        .clickable {
+                                            vm.closePanels()
+                                            vm.runQuickSlot(idx, screenCentre)
+                                        }
+                                        .padding(start = 12.dp, end = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        label,
+                                        color = Pc.ActionsRow,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Box(
+                                        Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(if (Pc.light) Color(0x14000000) else Color(0x1EFFFFFF))
+                                            .clickable {
+                                                val cur = slots.getOrNull(idx) ?: QuickAction.NONE
+                                                pickerPage = if (cur.adjustment != null) PickerPage.ADJUSTMENTS else PickerPage.ACTIONS
+                                                pickerSet = vm.quickSlotBrush(idx)?.set?.toInt() ?: 0
+                                                editingSlot = idx
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text("•••", color = Pc.ActionsRow.copy(alpha = 0.78f), fontSize = 9.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Footer actions
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(Pc.ActionsGroup),
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .clickable {
+                                vm.closePanels()
+                                vm.toggleQuickMenu(screenCentre)
+                            }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(tr("Open radial QuickMenu"), color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        Icon(PcIcons.ChevronRight, contentDescription = null, tint = Pc.ActionsRow.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .clickable {
+                                vm.closePanels()
+                                vm.gestureControlsOpen = true
+                            }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(tr("Gesture controls"), color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        Icon(PcIcons.ChevronRight, contentDescription = null, tint = Pc.ActionsRow.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        } else {
+            val current = vm.quickMenuSlots.getOrNull(editIdx) ?: QuickAction.NONE
+            val brush = vm.quickSlotBrush(editIdx)
+            val sets = vm.brushSets
+            val (title, backPage) = when (pickerPage) {
+                PickerPage.ACTIONS -> tr("Set Action") to null
+                PickerPage.ADJUSTMENTS -> tr("Adjustments") to PickerPage.ACTIONS
+                PickerPage.BRUSH_SETS -> tr("Brush Set") to PickerPage.ACTIONS
+                PickerPage.BRUSHES -> tr("Brushes") to PickerPage.BRUSH_SETS
+            }
+            val rows: List<PickerRow> = when (pickerPage) {
+                PickerPage.ACTIONS -> QuickAction.LISTED.map { a ->
+                    when (a) {
+                        null -> PickerRow(tr("Adjustments"), true) { pickerPage = PickerPage.ADJUSTMENTS }
+                        QuickAction.BRUSHES -> PickerRow(a.label, true) {
+                            pickerSet = brush?.set?.toInt() ?: 0
+                            pickerPage = PickerPage.BRUSH_SETS
+                        }
+                        else -> PickerRow(a.label, false) {
+                            vm.setQuickSlot(editIdx, a)
+                            editingSlot = null
+                        }
+                    }
+                }
+                PickerPage.ADJUSTMENTS -> QuickAction.ADJUSTMENTS_LISTED.map { a ->
+                    PickerRow(a.label, false) {
+                        vm.setQuickSlot(editIdx, a)
+                        editingSlot = null
+                    }
+                }
+                PickerPage.BRUSH_SETS -> sets.mapIndexed { s, info ->
+                    PickerRow(info.name, true) {
+                        pickerSet = s
+                        pickerPage = PickerPage.BRUSHES
+                    }
+                }
+                PickerPage.BRUSHES -> sets.getOrNull(pickerSet)?.brushes.orEmpty().map { b ->
+                    PickerRow(b.name, false) {
+                        vm.setQuickSlotBrush(editIdx, b)
+                        editingSlot = null
+                    }
+                }
+            }
+            val chosen = when (pickerPage) {
+                PickerPage.ACTIONS -> QuickAction.LISTED.indexOf(current)
+                PickerPage.ADJUSTMENTS -> QuickAction.ADJUSTMENTS_LISTED.indexOf(current)
+                PickerPage.BRUSH_SETS -> brush?.set?.toInt() ?: -1
+                PickerPage.BRUSHES -> brush?.takeIf { it.set.toInt() == pickerSet }?.index?.toInt() ?: -1
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .clickable {
+                            if (backPage != null) pickerPage = backPage else editingSlot = null
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(title, color = Pc.PanelTitle, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                Spacer(Modifier.height(8.dp))
+                androidx.compose.foundation.lazy.LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    flingBehavior = rememberScrollFling(),
+                    overscrollEffect = rememberScrollEdges(),
+                ) {
+                    items(rows.size) { k ->
+                        val row = rows[k]
+                        val on = k == chosen
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (on) Pc.Accent else Pc.ActionsGroup)
+                                .clickable { row.tap() }
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                row.label,
+                                color = if (on) Color.White else Pc.ActionsRow,
+                                fontSize = 15.sp,
+                                fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (row.more) {
+                                Icon(
+                                    PcIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = if (on) Color.White else Pc.ActionsRow.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

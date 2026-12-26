@@ -81,6 +81,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import io.github.artcraftandroid.procraft.canvas.BottomTopPanel
 
 private val SliderLeft = 5.dp
 private val SizeTrackTop = 6.dp
@@ -1123,43 +1127,65 @@ internal fun cursorLines(style: CanvasViewModel.CursorStyle, brushOutline: Int, 
 }
 
 // =========================================================================
-// Bottom Interface (ibisPaint-inspired layout with Liquid Glass pills)
+// Bottom Interface v4: Balanced 1-Row Dock + Selection in Top-Right + Matched Sizer
 // =========================================================================
 
+/**
+ * Top-right Liquid Glass pill shown ONLY when Bottom Interface is ON.
+ * Left-to-right order:
+ * 1. Drawing Guides (leftmost)
+ * 2. Selection (between Drawing Guides and QuickMenu)
+ * 3. QuickMenu
+ * 4. Pressure & Smoothing
+ * 5. Guides checklist
+ * 6. Shapes (rightmost)
+ */
 @Composable
-fun BottomDockBar(
+fun BottomTopRightBar(
     vm: CanvasViewModel,
     shown: Float = 1f,
     modifier: Modifier = Modifier,
 ) {
-    val corner = 24.dp
+    val corner = Pc.BarButtonHeight / 2
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val downPx = with(density) { 64.dp.toPx() } * (1f - shown)
-    val surfaceMod = if (Pc.disableLiquidGlass) {
-        Modifier
-            .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-            .background(Pc.Bar, RoundedCornerShape(corner))
-    } else {
-        Modifier
-            .then(rememberFrost(corner, BarGlass(shown = shown, moved = Offset(0f, downPx))))
-            .clip(RoundedCornerShape(corner))
+    val upPx = -with(density) { 56.dp.toPx() } * (1f - shown)
+
+    @Composable
+    fun glassEffect(alphaShown: Float): Modifier {
+        val eff = shown * alphaShown
+        return if (Pc.disableLiquidGlass) {
+            if (eff <= 0.01f) Modifier
+            else Modifier
+                .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
+                .background(Pc.Bar, RoundedCornerShape(corner))
+        } else {
+            Modifier
+                .then(rememberFrost(corner, BarGlass(shown = eff, moved = Offset(0f, upPx))))
+                .clip(RoundedCornerShape(corner))
+        }
     }
-    Box(
-        modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 10.dp),
-        contentAlignment = Alignment.Center,
+
+    val topRightActive = !Pc.disableLiquidGlass && (
+        vm.panel == Panel.SHAPE_TOOL ||
+            vm.bottomTopPanel != BottomTopPanel.NONE ||
+            vm.guideEditing ||
+            vm.selecting
+        )
+
+    LiquidMorphAnchor(
+        anchorId = "bottom_top_right",
+        corner = corner,
+        modifier = modifier,
+        active = topRightActive,
+        glassSurface = { s -> glassEffect(s) },
     ) {
         Row(
             Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .then(surfaceMod)
+                .height(Pc.BarButtonHeight)
                 .keepsItsTouches()
                 .trackGlassZone(GlassZone.TOP_RIGHT, enabled = !vm.barsHidden)
-                .padding(horizontal = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ProvideGlassInk(
@@ -1168,14 +1194,331 @@ fun BottomDockBar(
                 fallbackText = Pc.BarText,
                 fallbackRing = Pc.ColorRing,
             ) {
-                // Far left: Color button (tap -> Color panel, hold -> previous color, drag -> ColorDrop)
-                ColorButton(vm, 44.dp, upright = false)
+                val baseGlyph = LocalGlassInk.current?.glyph ?: Pc.BarGlyph
 
-                // Middle: Undo & Redo
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(22.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                // #6 from right (leftmost): Compact Drawing Guides — minimalist drafting compass
+                val guideEditLit = animateHighlight(vm.guideEditing)
+                Box(
+                    Modifier
+                        .size(36.dp, Pc.BarButtonHeight)
+                        .tap {
+                            if (vm.selecting) vm.closeSelecting()
+                            if (vm.guideEditing) vm.closeGuideEditor(keep = true) else vm.openGuideEditor()
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
+                    val ink = lerp(baseGlyph, Pc.BarGlyphSelected, guideEditLit)
+                    Canvas(Modifier.size(20.dp)) {
+                        val sw = 1.65.dp.toPx()
+                        val cx = size.width * 0.5f
+                        val headY = size.height * 0.22f
+                        val headR = size.width * 0.11f
+                        drawLine(ink, Offset(cx, size.height * 0.06f), Offset(cx, headY - headR), sw, StrokeCap.Round)
+                        drawCircle(ink, headR, Offset(cx, headY), style = Stroke(sw))
+                        drawLine(ink, Offset(cx - headR * 0.65f, headY + headR * 0.85f), Offset(size.width * 0.20f, size.height * 0.88f), sw, StrokeCap.Round)
+                        drawLine(ink, Offset(cx + headR * 0.65f, headY + headR * 0.85f), Offset(size.width * 0.80f, size.height * 0.88f), sw, StrokeCap.Round)
+                        val arc = Path().apply {
+                            moveTo(size.width * 0.19f, size.height * 0.61f)
+                            quadraticTo(cx, size.height * 0.74f, size.width * 0.81f, size.height * 0.61f)
+                        }
+                        drawPath(arc, ink.copy(alpha = 0.82f), style = Stroke(sw * 0.9f, cap = StrokeCap.Round))
+                    }
+                }
+
+                // #5 from right (between Drawing Guides & QuickMenu): Selection tool
+                ActionButton(
+                    PcIcons.Selection,
+                    tr("Selection"),
+                    36.dp,
+                    selected = vm.selecting || vm.hasSelection,
+                    glyph = 30.dp,
+                    upright = false,
+                    onHold = { vm.reloadSelection() },
+                ) {
+                    vm.bottomTopPanel = BottomTopPanel.NONE
+                    if (vm.guideEditing) vm.closeGuideEditor(keep = true)
+                    vm.toggleSelecting()
+                }
+
+                // #4 from right: QuickMenu — minimalist 2x2 rounded grid with top-right diamond accent
+                val qmLit = animateHighlight(vm.bottomTopPanel == BottomTopPanel.QUICK_MENU)
+                Box(
+                    Modifier
+                        .size(36.dp, Pc.BarButtonHeight)
+                        .tap { vm.toggleBottomTopPanel(BottomTopPanel.QUICK_MENU) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val ink = lerp(baseGlyph, Pc.BarGlyphSelected, qmLit)
+                    Canvas(Modifier.size(20.dp)) {
+                        val sw = 1.6.dp.toPx()
+                        val pad = size.width * 0.14f
+                        val gap = size.width * 0.14f
+                        val cell = (size.width - pad * 2f - gap) / 2f
+                        val cr = CornerRadius(2.2.dp.toPx())
+                        val st = Stroke(sw, join = StrokeJoin.Round)
+                        drawRoundRect(ink, Offset(pad, pad), Size(cell, cell), cr, style = st)
+                        drawRoundRect(ink, Offset(pad, pad + cell + gap), Size(cell, cell), cr, style = st)
+                        drawRoundRect(ink, Offset(pad + cell + gap, pad + cell + gap), Size(cell, cell), cr, style = st)
+                        val dCx = pad + cell + gap + cell * 0.5f
+                        val dCy = pad + cell * 0.5f
+                        val halfD = cell * 0.52f
+                        val diamond = Path().apply {
+                            moveTo(dCx, dCy - halfD)
+                            lineTo(dCx + halfD, dCy)
+                            lineTo(dCx, dCy + halfD)
+                            lineTo(dCx - halfD, dCy)
+                            close()
+                        }
+                        drawPath(diamond, ink, style = Stroke(sw, join = StrokeJoin.Round))
+                    }
+                }
+
+                // #3 from right: Pressure & Smoothing — minimalist L-axis smooth curve
+                val presLit = animateHighlight(vm.bottomTopPanel == BottomTopPanel.PRESSURE)
+                Box(
+                    Modifier
+                        .size(36.dp, Pc.BarButtonHeight)
+                        .tap { vm.toggleBottomTopPanel(BottomTopPanel.PRESSURE) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val ink = lerp(baseGlyph, Pc.BarGlyphSelected, presLit)
+                    Canvas(Modifier.size(20.dp)) {
+                        val sw = 1.65.dp.toPx()
+                        val left = size.width * 0.16f
+                        val right = size.width * 0.86f
+                        val top = size.height * 0.18f
+                        val bottom = size.height * 0.84f
+                        val axis = Path().apply {
+                            moveTo(left, top)
+                            lineTo(left, bottom)
+                            lineTo(right, bottom)
+                        }
+                        drawPath(axis, ink.copy(alpha = 0.42f), style = Stroke(sw * 0.9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        val curve = Path().apply {
+                            moveTo(left + sw * 0.4f, bottom - sw * 0.4f)
+                            cubicTo(
+                                size.width * 0.52f, bottom - size.height * 0.04f,
+                                size.width * 0.56f, top + size.height * 0.04f,
+                                right, top + size.height * 0.02f,
+                            )
+                        }
+                        drawPath(curve, ink, style = Stroke(sw * 1.1f, cap = StrokeCap.Round))
+                    }
+                }
+
+                // #2 from right: Guides checklist — minimalist airy rounded grid frame
+                val guideLit = animateHighlight(vm.bottomTopPanel == BottomTopPanel.GUIDES || vm.guide?.on == true)
+                Box(
+                    Modifier
+                        .size(36.dp, Pc.BarButtonHeight)
+                        .tap { vm.toggleBottomTopPanel(BottomTopPanel.GUIDES) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val ink = lerp(baseGlyph, Pc.BarGlyphSelected, guideLit)
+                    Canvas(Modifier.size(20.dp)) {
+                        val sw = 1.6.dp.toPx()
+                        val pad = size.width * 0.14f
+                        val box = size.width - pad * 2f
+                        val cr = CornerRadius(3.4.dp.toPx())
+                        drawRoundRect(ink, Offset(pad, pad), Size(box, box), cr, style = Stroke(sw))
+                        val mid = size.width * 0.5f
+                        drawLine(ink.copy(alpha = 0.78f), Offset(mid, pad + sw * 0.5f), Offset(mid, size.height - pad - sw * 0.5f), sw * 0.82f)
+                        drawLine(ink.copy(alpha = 0.78f), Offset(pad + sw * 0.5f, mid), Offset(size.width - pad - sw * 0.5f, mid), sw * 0.82f)
+                    }
+                }
+
+                // #1 from right (rightmost): Shapes tool
+                ActionButton(
+                    PcIcons.ShapeTool,
+                    tr("Shapes"),
+                    36.dp,
+                    selected = vm.shapeToolActive || vm.panel == Panel.SHAPE_TOOL,
+                    glyph = 29.dp,
+                    upright = false,
+                    rotation = -45f,
+                    panelGroup = "panel_shapes",
+                    dragOpen = { if (vm.panel != Panel.SHAPE_TOOL) vm.shapeToolPressed() },
+                    dragDismiss = { if (vm.panel == Panel.SHAPE_TOOL) vm.toggle(Panel.SHAPE_TOOL) },
+                ) {
+                    if (vm.selecting) vm.closeSelecting()
+                    if (vm.guideEditing) vm.closeGuideEditor(keep = true)
+                    vm.shapeToolPressed()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Single 1-row unified Bottom Liquid Glass dock with balanced, uniform spacing and proportional sliders:
+ * [Brush/Eraser] [Sizer 22dp] [Color 22dp] [Fullscreen] | [Size% + Size Slider] [Opacity Slider + Opacity%] [Undo] [Redo] | [Layers] [Gallery]
+ */
+@Composable
+fun BottomUnifiedBar(
+    vm: CanvasViewModel,
+    maxWidth: Dp,
+    showSliders: Boolean,
+    shown: Float = 1f,
+    modifier: Modifier = Modifier,
+) {
+    val corner = 25.dp
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val downPx = with(density) { 64.dp.toPx() } * (1f - shown)
+
+    @Composable
+    fun glassEffect(alphaShown: Float): Modifier {
+        val eff = shown * alphaShown
+        return if (Pc.disableLiquidGlass) {
+            if (eff <= 0.01f) Modifier
+            else Modifier
+                .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
+                .background(Pc.Bar, RoundedCornerShape(corner))
+        } else {
+            Modifier
+                .then(rememberFrost(corner, BarGlass(shown = eff, moved = Offset(0f, downPx))))
+                .clip(RoundedCornerShape(corner))
+        }
+    }
+
+    val dockActive = !Pc.disableLiquidGlass && (vm.panel == Panel.COLOR || vm.panel == Panel.LAYERS)
+    val lastSliderWhich = remember { androidx.compose.runtime.mutableStateOf(CanvasViewModel.SliderPanel.SIZE) }
+    vm.sliderPanel?.let { lastSliderWhich.value = it }
+    val sliderPanelOpen = showSliders && !dockActive && vm.sliderPanel != null && !vm.sliderPanelFading
+    val sliderMorph = rememberLiquidMorph(
+        expanded = sliderPanelOpen,
+        triggerKey = vm.sliderPanel,
+        preset = LiquidMorphPreset.CONTEXT_MENU,
+    )
+    androidx.compose.runtime.LaunchedEffect(vm.sliderPanelFading, sliderMorph.visible) {
+        if (vm.sliderPanelFading && !sliderMorph.visible) {
+            vm.sliderPanel = null
+            vm.sliderPanelFading = false
+        }
+    }
+
+    // Proportional sliders + uniform spacing + generous side padding
+    val avail = (maxWidth - 32.dp).coerceAtLeast(360.dp)
+    val innerPad = if (avail >= 780.dp) 22.dp else 14.dp
+    val sliderW = ((avail - 580.dp) / 2f).coerceIn(72.dp, 165.dp)
+    val divColor = if (Pc.light) Color(0x1E000000) else Color(0x26FFFFFF)
+
+    Box(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 10.dp),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        if (sliderMorph.visible) {
+            val which = vm.sliderPanel ?: lastSliderWhich.value
+            val xOff = if (which == CanvasViewModel.SliderPanel.SIZE) -(sliderW / 2 + 20.dp) else (sliderW / 2 - 4.dp)
+            val anchored = sliderMorph.withContext(
+                anchorId = null,
+                anchor = null,
+                origin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f),
+                clampToTarget = false,
+            )
+            val panelLook = PanelLook(
+                alpha = anchored.glassAlpha,
+                scale = 1f,
+                pivot = Offset.Zero,
+                contentAlpha = anchored.contentAlpha,
+                morph = anchored,
+            )
+            androidx.compose.runtime.CompositionLocalProvider(LocalLiquidMorph provides anchored) {
+                ProvidePanelLook(panelLook) {
+                    SliderPanel(
+                        vm,
+                        which,
+                        Modifier
+                            .offset(x = xOff, y = (-62).dp)
+                            .wrapContentSize(Alignment.BottomCenter, unbounded = true)
+                            .size(SliderPanelSide)
+                            .liquidGlassMorph(morph = anchored, corner = 22.dp, solidFallbackFill = if (Pc.disableLiquidGlass) SliderPanelFill else null)
+                            .then(if (!sliderPanelOpen) Modifier.takingNoTouches() else Modifier),
+                        gone = { 0f },
+                        right = false,
+                    )
+                }
+            }
+        }
+
+        LiquidMorphAnchor(
+            anchorId = "bottom_dock",
+            corner = corner,
+            modifier = Modifier.fillMaxWidth(),
+            active = dockActive,
+            glassSurface = { s -> glassEffect(s) },
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .keepsItsTouches()
+                    .onGloballyPositioned { vm.sideBarOnWindow = it.boundsInWindow() }
+                    .trackGlassZone(GlassZone.TOP_RIGHT, enabled = !vm.barsHidden)
+                    .padding(horizontal = innerPad),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                ProvideGlassInk(
+                    GlassZone.TOP_RIGHT,
+                    fallbackGlyph = Pc.BarGlyph,
+                    fallbackText = Pc.BarText,
+                    fallbackRing = Pc.ColorRing,
+                ) {
+                    val dockInk = LocalGlassInk.current?.glyph ?: Pc.SideGlyph
+                    val dockText = LocalGlassInk.current?.text ?: Pc.BarText
+
+                    // Left cluster: Switch | Sizer (22dp circle) | Color (22dp circle) | Fullscreen
+                    BrushEraserSwitchButton(vm, dockInk)
+                    BrushSizerButton(vm, dockText)
+                    ColorButton(vm, 36.dp, upright = false)
+                    FullscreenToggleButton(vm, dockInk)
+
+                    Box(Modifier.size(1.dp, 22.dp).background(divColor))
+
+                    // Middle cluster: Proportional Size & Opacity sliders + Undo & Redo
+                    if (showSliders) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                Modifier.widthIn(min = 32.dp).height(34.dp).tap { vm.openSliderNumeric(true, 120f) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("${sideSliderShownPercent(true, vm.size)}%", color = dockText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            HorizontalBrushSlider(
+                                value = vm.size,
+                                onChange = vm::changeSize,
+                                modifier = Modifier.width(sliderW),
+                                panel = panel(vm, CanvasViewModel.SliderPanel.SIZE),
+                                notches = vm.sizeNotches,
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            HorizontalBrushSlider(
+                                value = vm.opacity,
+                                onChange = vm::changeOpacity,
+                                modifier = Modifier.width(sliderW),
+                                panel = panel(vm, CanvasViewModel.SliderPanel.OPACITY),
+                                notches = vm.opacityNotches,
+                            )
+                            Box(
+                                Modifier.widthIn(min = 36.dp).height(34.dp).tap { vm.openSliderNumeric(false, 120f) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("${sideSliderShownPercent(false, vm.opacity)}%", color = dockText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    // Undo & Redo right beside the sliders with uniform spacing
                     SideButton(
                         PcIcons.Undo,
                         tr("Undo"),
@@ -1192,17 +1535,14 @@ fun BottomDockBar(
                         repeats = true,
                         zone = GlassZone.SIDE_REDO,
                     ) { vm.redoByPerson() }
-                }
 
-                // Right: Layers + Gallery (far right)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                    Box(Modifier.size(1.dp, 22.dp).background(divColor))
+
+                    // Right cluster: Layers | Gallery
                     ToolButton(
                         PcIcons.Layers,
                         tr("Layers"),
-                        44.dp,
+                        36.dp,
                         selected = vm.panel == Panel.LAYERS,
                         upright = false,
                         panelGroup = "panel_layers",
@@ -1211,15 +1551,15 @@ fun BottomDockBar(
                     ) { vm.toggle(Panel.LAYERS) }
                     Box(
                         Modifier
-                            .height(44.dp)
+                            .height(40.dp)
                             .tap { vm.closeArtwork() }
-                            .padding(horizontal = 6.dp),
+                            .padding(horizontal = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             tr("Gallery"),
-                            color = LocalGlassInk.current?.text ?: Pc.BarText,
-                            fontSize = 17.sp,
+                            color = dockText,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             softWrap = false,
@@ -1227,6 +1567,111 @@ fun BottomDockBar(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Custom minimalist Brush <-> Eraser toggle button. */
+@Composable
+private fun BrushEraserSwitchButton(vm: CanvasViewModel, baseInk: Color) {
+    val isEraser = vm.tool == ToolKind.ERASE
+    val active = animateHighlight(isEraser)
+    val tint = lerp(baseInk, Pc.Accent, active)
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (isEraser) Pc.Accent.copy(alpha = 0.16f) else Color.Transparent)
+            .tap {
+                if (vm.panel != Panel.NONE) vm.closePanels()
+                vm.toolPressed(if (isEraser) ToolKind.PAINT else ToolKind.ERASE)
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(19.dp)) {
+            val sw = 1.6.dp.toPx()
+            val nib = Path().apply {
+                moveTo(size.width * 0.14f, size.height * 0.56f)
+                lineTo(size.width * 0.52f, size.height * 0.18f)
+                lineTo(size.width * 0.64f, size.height * 0.30f)
+                lineTo(size.width * 0.26f, size.height * 0.68f)
+                close()
+            }
+            if (!isEraser) drawPath(nib, tint) else drawPath(nib, tint, style = Stroke(sw, join = StrokeJoin.Round))
+            val er = Path().apply {
+                moveTo(size.width * 0.44f, size.height * 0.72f)
+                lineTo(size.width * 0.72f, size.height * 0.44f)
+                lineTo(size.width * 0.86f, size.height * 0.58f)
+                lineTo(size.width * 0.58f, size.height * 0.86f)
+                close()
+            }
+            if (isEraser) drawPath(er, tint) else drawPath(er, tint, style = Stroke(sw, join = StrokeJoin.Round))
+            drawLine(tint.copy(alpha = 0.72f), Offset(size.width * 0.74f, size.height * 0.16f), Offset(size.width * 0.86f, size.height * 0.28f), sw * 0.85f, StrokeCap.Round)
+            drawLine(tint.copy(alpha = 0.72f), Offset(size.width * 0.14f, size.height * 0.74f), Offset(size.width * 0.26f, size.height * 0.86f), sw * 0.85f, StrokeCap.Round)
+        }
+    }
+}
+
+/** Circular Brush Sizer matching exact Pc.ColorDot (22.dp) size; tap opens Brush Studio. */
+@Composable
+private fun BrushSizerButton(vm: CanvasViewModel, ink: Color) {
+    val pct = sideSliderShownPercent(true, vm.size)
+    val ringColor = if (Pc.light) Color(0x36000000) else Color(0x52FFFFFF)
+    val fillColor = if (Pc.light) Color(0x14000000) else Color(0x1CFFFFFF)
+    Box(
+        Modifier
+            .size(36.dp)
+            .tap { vm.openStudio() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(Pc.ColorDot)
+                .clip(CircleShape)
+                .background(fillColor)
+                .border(1.1.dp, ringColor, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "$pct",
+                color = ink,
+                fontSize = if (pct >= 100) 8.sp else 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/** Custom minimalist Fullscreen toggle button (4 rounded corner brackets). */
+@Composable
+private fun FullscreenToggleButton(vm: CanvasViewModel, ink: Color) {
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .tap { vm.toggleBars() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(18.dp)) {
+            val sw = 1.65.dp.toPx()
+            val pad = size.width * 0.14f
+            val arm = size.width * 0.24f
+            val w = size.width
+            val h = size.height
+            fun corner(x: Float, y: Float, dx: Float, dy: Float) {
+                val p = Path().apply {
+                    moveTo(x + dx, y)
+                    lineTo(x, y)
+                    lineTo(x, y + dy)
+                }
+                drawPath(p, ink, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            corner(pad, pad, arm, arm)
+            corner(w - pad, pad, -arm, arm)
+            corner(pad, h - pad, arm, -arm)
+            corner(w - pad, h - pad, -arm, -arm)
         }
     }
 }
@@ -1243,17 +1688,29 @@ fun BottomToolRail(
     val railWidth = 48.dp
     val density = androidx.compose.ui.platform.LocalDensity.current
     val asidePx = with(density) { (railWidth + 16.dp).toPx() } * (1f - shown) * if (right) 1f else -1f
-    val surfaceMod = if (Pc.disableLiquidGlass) {
-        Modifier
-            .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-            .background(Pc.Bar, RoundedCornerShape(corner))
-    } else {
-        Modifier
-            .then(rememberFrost(corner, BarGlass(shown = shown, moved = Offset(asidePx, 0f))))
-            .clip(RoundedCornerShape(corner))
+
+    @Composable
+    fun glassEffect(alphaShown: Float): Modifier {
+        val eff = shown * alphaShown
+        return if (Pc.disableLiquidGlass) {
+            if (eff <= 0.01f) Modifier
+            else Modifier
+                .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
+                .background(Pc.Bar, RoundedCornerShape(corner))
+        } else {
+            Modifier
+                .then(rememberFrost(corner, BarGlass(shown = eff, moved = Offset(asidePx, 0f))))
+                .clip(RoundedCornerShape(corner))
+        }
     }
-    // Fit all 11 tools cleanly without clipping on any screen height
-    val btn = ((maxHeight - 170.dp) / 11f).coerceIn(30.dp, 40.dp)
+
+    val railActive = !Pc.disableLiquidGlass && (
+        vm.panel == Panel.ACTIONS ||
+            vm.panel == Panel.ADJUSTMENTS ||
+            vm.panel == Panel.BRUSHES ||
+            vm.panel == Panel.SPECIAL_PEN
+        )
+    val btn = ((maxHeight - 180.dp) / 9f).coerceIn(32.dp, 42.dp)
     val panelOpen = vm.panel == Panel.LAYERS || vm.panel == Panel.COLOR || vm.transforming || vm.selecting || vm.adjustment != null
     val divColor = if (Pc.light) Color(0x22000000) else Color(0x28FFFFFF)
 
@@ -1261,124 +1718,109 @@ fun BottomToolRail(
         modifier.padding(
             start = if (!right) 14.dp else 0.dp,
             end = if (right) 14.dp else 0.dp,
-            bottom = 48.dp,
+            bottom = 60.dp,
         ),
     ) {
-        Column(
-            Modifier
-                .width(railWidth)
-                .then(surfaceMod)
-                .keepsItsTouches()
-                .trackGlassZone(GlassZone.TOP_LEFT, enabled = !vm.barsHidden)
-                .padding(vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+        LiquidMorphAnchor(
+            anchorId = "bottom_rail",
+            corner = corner,
+            active = railActive,
+            glassSurface = { s -> glassEffect(s) },
         ) {
-            ProvideGlassInk(
-                GlassZone.TOP_LEFT,
-                fallbackGlyph = Pc.BarGlyph,
-                fallbackText = Pc.BarText,
-                fallbackRing = Pc.ColorRing,
+            Column(
+                Modifier
+                    .width(railWidth)
+                    .keepsItsTouches()
+                    .trackGlassZone(GlassZone.TOP_LEFT, enabled = !vm.barsHidden)
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                ActionButton(
-                    PcIcons.Actions,
-                    tr("Actions"),
-                    btn,
-                    selected = vm.panel == Panel.ACTIONS,
-                    upright = true,
-                    panelGroup = "panel_actions",
-                    dragOpen = { if (vm.panel != Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
-                    dragDismiss = { if (vm.panel == Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
-                ) { vm.toggle(Panel.ACTIONS) }
-                ActionButton(
-                    PcIcons.ShapeTool,
-                    tr("Shapes"),
-                    btn,
-                    selected = vm.shapeToolActive || vm.panel == Panel.SHAPE_TOOL,
-                    glyph = 30.dp,
-                    upright = true,
-                    rotation = -45f,
-                    panelGroup = "panel_shapes",
-                    dragOpen = { if (vm.panel != Panel.SHAPE_TOOL) vm.shapeToolPressed() },
-                    dragDismiss = { if (vm.panel == Panel.SHAPE_TOOL) vm.toggle(Panel.SHAPE_TOOL) },
-                ) { vm.shapeToolPressed() }
-                ActionButton(
-                    PcIcons.Adjustments,
-                    tr("Adjustments"),
-                    btn,
-                    selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring,
-                    upright = true,
-                    panelGroup = "panel_adjustments",
-                    dragOpen = { if (vm.panel != Panel.ADJUSTMENTS) vm.adjustmentsPressed() },
-                    dragDismiss = { if (vm.panel == Panel.ADJUSTMENTS) vm.toggle(Panel.ADJUSTMENTS) },
-                ) { vm.adjustmentsPressed() }
-                ActionButton(
-                    PcIcons.Selection,
-                    tr("Selection"),
-                    btn,
-                    selected = vm.selecting || vm.hasSelection,
-                    glyph = 31.dp,
-                    upright = true,
-                    onHold = { vm.reloadSelection() },
-                ) { vm.toggleSelecting() }
-                ActionButton(
-                    PcIcons.Transform,
-                    tr("Transform"),
-                    btn,
-                    selected = vm.transforming,
-                    glyph = 40.dp,
-                    upright = true,
-                ) { vm.toggleTransform() }
+                ProvideGlassInk(
+                    GlassZone.TOP_LEFT,
+                    fallbackGlyph = Pc.BarGlyph,
+                    fallbackText = Pc.BarText,
+                    fallbackRing = Pc.ColorRing,
+                ) {
+                    ActionButton(
+                        PcIcons.Actions,
+                        tr("Actions"),
+                        btn,
+                        selected = vm.panel == Panel.ACTIONS,
+                        upright = true,
+                        panelGroup = "panel_actions",
+                        dragOpen = { if (vm.panel != Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
+                        dragDismiss = { if (vm.panel == Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
+                    ) { vm.toggle(Panel.ACTIONS) }
+                    ActionButton(
+                        PcIcons.Adjustments,
+                        tr("Adjustments"),
+                        btn,
+                        selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring,
+                        upright = true,
+                        panelGroup = "panel_adjustments",
+                        dragOpen = { if (vm.panel != Panel.ADJUSTMENTS) vm.adjustmentsPressed() },
+                        dragDismiss = { if (vm.panel == Panel.ADJUSTMENTS) vm.toggle(Panel.ADJUSTMENTS) },
+                    ) { vm.adjustmentsPressed() }
+                    ActionButton(
+                        PcIcons.Transform,
+                        tr("Transform"),
+                        btn,
+                        selected = vm.transforming,
+                        glyph = 40.dp,
+                        upright = true,
+                    ) { vm.toggleTransform() }
 
-                Box(Modifier.padding(vertical = 3.dp).size(24.dp, 1.dp).background(divColor))
+                    Box(Modifier.padding(vertical = 3.dp).size(24.dp, 1.dp).background(divColor))
 
-                ToolButton(
-                    if (vm.adjustPencil) PcIcons.BrushPaintedOn else PcIcons.Brush,
-                    tr("Paint"),
-                    btn,
-                    selected = vm.adjustPencil || (!panelOpen && !vm.specialPenActive && vm.tool == ToolKind.PAINT),
-                    onHold = { vm.toolHeld(ToolKind.PAINT) },
-                    upright = true,
-                ) { vm.toolPressed(ToolKind.PAINT) }
-                ToolButton(
-                    PcIcons.BlurDrop,
-                    tr("Blur"),
-                    btn,
-                    selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.BLUR,
-                    onHold = { vm.toolHeld(ToolKind.BLUR) },
-                    upright = true,
-                    rotation = 45f,
-                ) { vm.toolPressed(ToolKind.BLUR) }
-                ToolButton(
-                    PcIcons.Smudge,
-                    tr("Smudge"),
-                    btn,
-                    selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.SMUDGE,
-                    onHold = { vm.toolHeld(ToolKind.SMUDGE) },
-                    upright = true,
-                ) { vm.toolPressed(ToolKind.SMUDGE) }
-                ToolButton(
-                    PcIcons.Erase,
-                    tr("Erase"),
-                    btn,
-                    selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.ERASE,
-                    onHold = { vm.toolHeld(ToolKind.ERASE) },
-                    upright = true,
-                ) { vm.toolPressed(ToolKind.ERASE) }
-                ToolButton(
-                    PcIcons.SpecialPen,
-                    tr("Special Pen"),
-                    btn,
-                    selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN,
-                    upright = true,
-                    panelGroup = "panel_special_pen",
-                    dragOpen = { if (vm.panel != Panel.SPECIAL_PEN) vm.specialPenPressed() },
-                    dragDismiss = { if (vm.panel == Panel.SPECIAL_PEN) vm.toggle(Panel.SPECIAL_PEN) },
-                ) { vm.specialPenPressed() }
+                    ToolButton(
+                        if (vm.adjustPencil) PcIcons.BrushPaintedOn else PcIcons.Brush,
+                        tr("Paint"),
+                        btn,
+                        selected = vm.adjustPencil || (!panelOpen && !vm.specialPenActive && vm.tool == ToolKind.PAINT),
+                        onHold = { vm.toolHeld(ToolKind.PAINT) },
+                        upright = true,
+                    ) { vm.toolPressed(ToolKind.PAINT) }
+                    ToolButton(
+                        PcIcons.BlurDrop,
+                        tr("Blur"),
+                        btn,
+                        selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.BLUR,
+                        onHold = { vm.toolHeld(ToolKind.BLUR) },
+                        upright = true,
+                        rotation = 45f,
+                    ) { vm.toolPressed(ToolKind.BLUR) }
+                    ToolButton(
+                        PcIcons.Smudge,
+                        tr("Smudge"),
+                        btn,
+                        selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.SMUDGE,
+                        onHold = { vm.toolHeld(ToolKind.SMUDGE) },
+                        upright = true,
+                    ) { vm.toolPressed(ToolKind.SMUDGE) }
+                    ToolButton(
+                        PcIcons.Erase,
+                        tr("Erase"),
+                        btn,
+                        selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.ERASE,
+                        onHold = { vm.toolHeld(ToolKind.ERASE) },
+                        upright = true,
+                    ) { vm.toolPressed(ToolKind.ERASE) }
+                    ToolButton(
+                        PcIcons.SpecialPen,
+                        tr("Special Pen"),
+                        btn,
+                        selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN,
+                        upright = true,
+                        panelGroup = "panel_special_pen",
+                        dragOpen = { if (vm.panel != Panel.SPECIAL_PEN) vm.specialPenPressed() },
+                        dragDismiss = { if (vm.panel == Panel.SPECIAL_PEN) vm.toggle(Panel.SPECIAL_PEN) },
+                    ) { vm.specialPenPressed() }
 
-                Box(Modifier.padding(vertical = 3.dp).size(24.dp, 1.dp).background(divColor))
+                    Box(Modifier.padding(vertical = 3.dp).size(24.dp, 1.dp).background(divColor))
 
-                BottomModifyButton(vm, btn)
+                    BottomModifyButton(vm, btn)
+                }
             }
         }
     }
@@ -1436,146 +1878,12 @@ private fun BottomModifyButton(vm: CanvasViewModel, height: Dp) {
     }
 }
 
-@Composable
-fun BottomHorizontalSliders(
-    vm: CanvasViewModel,
-    maxWidth: Dp,
-    shown: Float = 1f,
-    modifier: Modifier = Modifier,
-) {
-    val corner = 21.dp
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val downPx = with(density) { 48.dp.toPx() } * (1f - shown)
-    val surfaceMod = if (Pc.disableLiquidGlass) {
-        Modifier
-            .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-            .background(Pc.Bar, RoundedCornerShape(corner))
-    } else {
-        Modifier
-            .then(rememberFrost(corner, BarGlass(shown = shown, moved = Offset(0f, downPx))))
-            .clip(RoundedCornerShape(corner))
-    }
-    val ink = rememberAdaptiveGlassInk(GlassZone.SIDE_TOP, fallbackGlyph = Pc.SideGlyph, fallbackDisabled = Pc.SideGlyphDisabled)
-    val sliderW = ((maxWidth - 280.dp) / 2f).coerceIn(96.dp, 210.dp)
-    val lastSliderWhich = remember { androidx.compose.runtime.mutableStateOf(CanvasViewModel.SliderPanel.SIZE) }
-    vm.sliderPanel?.let { lastSliderWhich.value = it }
-    val sliderPanelOpen = vm.sliderPanel != null && !vm.sliderPanelFading
-    val sliderMorph = rememberLiquidMorph(
-        expanded = sliderPanelOpen,
-        triggerKey = vm.sliderPanel,
-        preset = LiquidMorphPreset.CONTEXT_MENU,
-    )
-    androidx.compose.runtime.LaunchedEffect(vm.sliderPanelFading, sliderMorph.visible) {
-        if (vm.sliderPanelFading && !sliderMorph.visible) {
-            vm.sliderPanel = null
-            vm.sliderPanelFading = false
-        }
-    }
-
-    Box(modifier.padding(horizontal = 72.dp), contentAlignment = Alignment.BottomCenter) {
-        if (sliderMorph.visible) {
-            val which = vm.sliderPanel ?: lastSliderWhich.value
-            val xOff = if (which == CanvasViewModel.SliderPanel.SIZE) -(sliderW / 2 + 24.dp) else (sliderW / 2 + 24.dp)
-            val anchored = sliderMorph.withContext(
-                anchorId = null,
-                anchor = null,
-                origin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f),
-                clampToTarget = false,
-            )
-            val panelLook = PanelLook(
-                alpha = anchored.glassAlpha,
-                scale = 1f,
-                pivot = Offset.Zero,
-                contentAlpha = anchored.contentAlpha,
-                morph = anchored,
-            )
-            androidx.compose.runtime.CompositionLocalProvider(LocalLiquidMorph provides anchored) {
-                ProvidePanelLook(panelLook) {
-                    SliderPanel(
-                        vm,
-                        which,
-                        Modifier
-                            .offset(x = xOff, y = (-54).dp)
-                            .wrapContentSize(Alignment.BottomCenter, unbounded = true)
-                            .size(SliderPanelSide)
-                            .liquidGlassMorph(morph = anchored, corner = 22.dp, solidFallbackFill = if (Pc.disableLiquidGlass) SliderPanelFill else null)
-                            .then(if (!sliderPanelOpen) Modifier.takingNoTouches() else Modifier),
-                        gone = { 0f },
-                        right = false,
-                    )
-                }
-            }
-        }
-
-        Row(
-            Modifier
-                .then(surfaceMod)
-                .keepsItsTouches()
-                .onGloballyPositioned { vm.sideBarOnWindow = it.boundsInWindow() }
-                .height(42.dp)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            // Size slider (left)
-            Box(
-                Modifier.widthIn(min = 34.dp).height(30.dp).tap { vm.openSliderNumeric(true, 120f) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("${sideSliderShownPercent(true, vm.size)}%", color = ink.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            }
-            SliderStepCircle("-", ink.glyph) { vm.changeSize((vm.size - 0.02f).coerceIn(0f, 1f)) }
-            HorizontalBrushSlider(
-                value = vm.size,
-                onChange = vm::changeSize,
-                width = sliderW,
-                panel = panel(vm, CanvasViewModel.SliderPanel.SIZE),
-                notches = vm.sizeNotches,
-            )
-            SliderStepCircle("+", ink.glyph) { vm.changeSize((vm.size + 0.02f).coerceIn(0f, 1f)) }
-
-            Spacer(Modifier.width(8.dp))
-
-            // Opacity slider (right)
-            Box(
-                Modifier.widthIn(min = 36.dp).height(30.dp).tap { vm.openSliderNumeric(false, 120f) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("${sideSliderShownPercent(false, vm.opacity)}%", color = ink.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            }
-            SliderStepCircle("-", ink.glyph) { vm.changeOpacity((vm.opacity - 0.05f).coerceIn(0f, 1f)) }
-            HorizontalBrushSlider(
-                value = vm.opacity,
-                onChange = vm::changeOpacity,
-                width = sliderW,
-                panel = panel(vm, CanvasViewModel.SliderPanel.OPACITY),
-                notches = vm.opacityNotches,
-            )
-            SliderStepCircle("+", ink.glyph) { vm.changeOpacity((vm.opacity + 0.05f).coerceIn(0f, 1f)) }
-        }
-    }
-}
-
-@Composable
-private fun SliderStepCircle(symbol: String, ink: Color, onStep: () -> Unit) {
-    val bg = if (Pc.light) Color(0x18000000) else Color(0x26FFFFFF)
-    Box(
-        Modifier
-            .size(22.dp)
-            .clip(CircleShape)
-            .background(bg)
-            .repeating(enabled = true, action = onStep),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(symbol, color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-    }
-}
-
+/** Exact 90-degree horizontal rotation of BrushSlider with sleek proportional sizing. */
 @Composable
 private fun HorizontalBrushSlider(
     value: Float,
     onChange: (Float) -> Unit,
-    width: Dp,
+    modifier: Modifier = Modifier,
     panel: SliderPanelHooks? = null,
     notches: List<Float> = emptyList(),
 ) {
@@ -1583,23 +1891,23 @@ private fun HorizontalBrushSlider(
     val change by rememberUpdatedState(onChange)
     val hooks by rememberUpdatedState(panel)
     val marks by rememberUpdatedState(notches)
-    val trackHeight = 26.dp
+    val trackHeight = 32.dp
     val thumbW = 16.dp
-    val thumbH = 20.dp
-    val insetDp = 3.dp
+    val thumbH = 24.dp
+    val insetDp = 4.dp
     fun near(v: Float, reach: Float = CanvasViewModel.NOTCH_NEAR) =
         marks.filter { kotlin.math.abs(it - v) < reach }.minByOrNull { kotlin.math.abs(it - v) }
 
     Box(
-        Modifier
-            .size(width, trackHeight)
-            .pointerInput(width) {
-                val travel = (width - thumbW - insetDp * 2).toPx().coerceAtLeast(1f)
+        modifier
+            .height(trackHeight)
+            .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
                     val inset = insetDp.toPx()
                     val half = thumbW.toPx() / 2f
+                    val travel = (size.width - thumbW.toPx() - inset * 2f).coerceAtLeast(1f)
                     val reach = half / travel
                     fun valueAt(x: Float) = ((x - inset - half) / travel).coerceIn(0f, 1f)
                     val from = current
@@ -1668,10 +1976,10 @@ private fun HorizontalBrushSlider(
             .drawBehind {
                 val inset = insetDp.toPx()
                 val thumb = Size(thumbW.toPx(), thumbH.toPx())
-                val travel = (size.width - thumb.width - inset * 2).coerceAtLeast(1f)
+                val travel = (size.width - thumb.width - inset * 2f).coerceAtLeast(1f)
                 val at = Offset(inset + travel * value.coerceIn(0f, 1f), (size.height - thumb.height) / 2f)
                 val knob = RoundRect(at.x, at.y, at.x + thumb.width, at.y + thumb.height, CornerRadius(thumb.width / 2f))
-                val corner = size.height / 2f
+                val corner = 11.dp.toPx()
                 val rim = Pc.SliderRimWidth.toPx()
                 val inside = RoundRect(rim, rim, size.width - rim, size.height - rim, CornerRadius(corner - rim))
                 val track = Path().apply {
@@ -1679,14 +1987,16 @@ private fun HorizontalBrushSlider(
                     addRoundRect(inside)
                     addRoundRect(knob)
                 }
-                drawPath(track, Pc.SliderTrack)
+                val trackFill = if (!Pc.disableLiquidGlass && Pc.light) Color(0x20000000) else Pc.SliderTrack
+                drawPath(track, trackFill)
                 val ring = Path().apply {
                     fillType = PathFillType.EvenOdd
                     addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(corner)))
                     addRoundRect(inside)
                 }
-                drawPath(ring, Pc.SliderRim)
-                val bar = Size(3.dp.toPx(), 14.dp.toPx())
+                val rimColor = if (!Pc.disableLiquidGlass && Pc.light) Color(0x28000000) else Pc.SliderRim
+                drawPath(ring, rimColor)
+                val bar = Size(NotchHeight.toPx(), (NotchWidth - 4.dp).toPx())
                 for (n in notches) {
                     val x = inset + thumb.width / 2f + travel * n.coerceIn(0f, 1f)
                     drawRoundRect(Pc.NotchMark, Offset(x - bar.width / 2f, (size.height - bar.height) / 2f), bar, CornerRadius(bar.width / 2f))

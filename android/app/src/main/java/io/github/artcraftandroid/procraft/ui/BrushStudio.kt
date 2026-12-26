@@ -82,6 +82,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
 
 private val StudioTabs get() = if (Pc.light) Color(0xFFEBEBEB) else Color(0xFF272727)
 private val StudioBack get() = if (Pc.light) Color(0xFFF3F3F3) else Color(0xFF1F1F1F)
@@ -665,14 +666,36 @@ private fun shownValue(v: Float, shown: Shown, most: Float = 16f): String {
     }
 }
 
-private val PadBehind get() = if (Pc.light) Color(0xFFF3F3F3) else Color(0xFF1F1F1F)
+private val PadBehind get() = if (Pc.light) Color(0xFFF7F8FA) else Color(0xFF1A1B1F)
+private var studioPadButtonBottomPx by mutableFloatStateOf(0f)
+
+private val StudioGlassInk get() = if (Pc.light) Color(0xFF16181D) else Color(0xFFF2F3F6)
+private val StudioGlassSubInk get() = if (Pc.light) Color(0xFF4A4E59) else Color(0xFFAAB0BC)
+private val StudioGlassDisabledInk get() = if (Pc.light) Color(0xFF7D828E) else Color(0xFF6B707B)
+private val StudioPaneFill get() = if (Pc.disableLiquidGlass) StudioTabs else if (Pc.light) Color(0x8EFFFFFF) else Color(0x4623262E)
+private val StudioPaneEdge get() = if (Pc.disableLiquidGlass) StudioCardEdge else if (Pc.light) Color(0xB8FFFFFF) else Color(0x2EFFFFFF)
+private val StudioSubCardFill get() = if (Pc.disableLiquidGlass) StudioList else if (Pc.light) Color(0xB8FFFFFF) else Color(0x5230333D)
+private val StudioSubCardEdge get() = if (Pc.disableLiquidGlass) StudioLine else if (Pc.light) Color(0x24000000) else Color(0x28FFFFFF)
+private val StudioSourceDarkFill = Color(0xFF191B20)
 
 /**
- * The brush studio: tabs down the left, the drawing pad above, the tab's settings below. It slides up
- * from the bottom of the screen, and back down when it closes.
+ * The brush studio: floating frosted Liquid Glass panel that slides up from the bottom of the
+ * screen and back down when closed, preserving the exact original slide-up animation.
  */
 @Composable
 fun BrushStudio(vm: CanvasViewModel) {
+    androidx.compose.animation.AnimatedVisibility(
+        vm.studioOpen,
+        enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(200)),
+        exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(if (Pc.light) Color(0x3C000000) else Color(0x5A000000))
+                .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
+        )
+    }
     androidx.compose.animation.AnimatedVisibility(
         vm.studioOpen,
         enter = androidx.compose.animation.slideInVertically(Motion.studioIn()) { it },
@@ -682,133 +705,344 @@ fun BrushStudio(vm: CanvasViewModel) {
 
 @Composable
 private fun Studio(vm: CanvasViewModel) {
-    BoxWithConstraints(
-        Modifier.fillMaxSize().background(StudioBack).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
-    ) {
-        val sideBySide = studioSideBySide(maxWidth, maxHeight)
-        androidx.compose.runtime.CompositionLocalProvider(LocalStudioSideBySide provides sideBySide) {
-            if (sideBySide) {
-                // the pages listed by name on a card, the settings beside them, the pad on the right
-                Row(Modifier.fillMaxSize()) {
-                    StudioPagesCard(vm)
-                    StudioSettings(vm, Modifier.width(SettingsWidth).fillMaxHeight())
-                    Box(Modifier.width(1.dp).fillMaxHeight().background(StudioLine))
-                    StudioPad(vm, Modifier.fillMaxSize())
-                }
-            } else {
-                // a short screen (a split window, or a tablet held upright) gives the pad at most 45%
-                // of its height, so the settings under it always have room to show and scroll
-                val pad = if (maxHeight * 0.45f < PadHeight) maxHeight * 0.45f else PadHeight
-                // a wide window upright lists the pages by name, as side by side
-                val named = io.github.artcraftandroid.procraft.core.studioPagesNamed(maxWidth.value)
-                Row(Modifier.fillMaxSize()) {
-                    if (named) StudioPagesCard(vm) else StudioRail(vm)
-                    Column(Modifier.fillMaxSize()) {
-                        StudioPad(vm, Modifier.fillMaxWidth().height(pad))
-                        Box(Modifier.fillMaxWidth().height(1.dp).background(StudioLine))
-                        StudioSettings(vm, Modifier.fillMaxSize())
+    val outerCorner = 26.dp
+    val outerShape = RoundedCornerShape(outerCorner)
+    val glassVeil = if (Pc.light) {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xD4F8F9FB), Color(0xC6EEF1F6), Color(0xD0E7ECF3)),
+        )
+    } else {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xD6262830), Color(0xCC1C1E24), Color(0xD417191F)),
+        )
+    }
+    val glassRim = if (Pc.light) {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xFAFFFFFF), Color(0x94FFFFFF), Color(0xCCFFFFFF)),
+        )
+    } else {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0x5CFFFFFF), Color(0x22FFFFFF), Color(0x3AFFFFFF)),
+        )
+    }
+    val surfaceMod = if (Pc.disableLiquidGlass) {
+        Modifier
+            .shadow(22.dp, outerShape, ambientColor = Color(0x34000000), spotColor = Color(0x44000000))
+            .clip(outerShape)
+            .background(StudioBack)
+    } else {
+        Modifier
+            .shadow(28.dp, outerShape, ambientColor = Color(0x38000000), spotColor = Color(0x4C000000))
+            .then(rememberFrost(outerCorner, BarGlass()))
+            .clip(outerShape)
+            .background(glassVeil)
+            .border(1.25.dp, glassRim, outerShape)
+    }
+
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        BoxWithConstraints(
+            Modifier
+                .fillMaxWidth(0.90f)
+                .fillMaxHeight(0.88f)
+                .then(surfaceMod)
+                .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
+        ) {
+            val boxW = maxWidth
+            val boxH = maxHeight
+            val sideBySide = studioSideBySide(boxW, boxH)
+            val pagesWidth = (maxWidth * 0.22f).coerceIn(206.dp, 246.dp)
+            androidx.compose.runtime.CompositionLocalProvider(LocalStudioSideBySide provides sideBySide) {
+                Column(Modifier.fillMaxSize()) {
+                    StudioHeaderBar(vm)
+                    if (sideBySide) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            StudioPagesCard(vm, Modifier.width(pagesWidth).fillMaxHeight())
+                            StudioSettings(vm, Modifier.weight(1.05f).fillMaxHeight())
+                            StudioPad(vm, Modifier.weight(1f).fillMaxHeight())
+                        }
+                    } else {
+                        val pad = if (boxH * 0.38f < PadHeight) boxH * 0.38f else PadHeight
+                        val named = io.github.artcraftandroid.procraft.core.studioPagesNamed(boxW.value)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            if (named) StudioPagesCard(vm, Modifier.width(pagesWidth).fillMaxHeight()) else StudioRail(vm)
+                            Column(
+                                Modifier.weight(1f).fillMaxHeight(),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                StudioPad(vm, Modifier.fillMaxWidth().height(pad))
+                                StudioSettings(vm, Modifier.fillMaxWidth().weight(1f))
+                            }
+                        }
                     }
                 }
+                // over the studio, shaped as it is laid
+                SourceEditor(vm)
             }
-            // over the studio, shaped as it is laid
-            SourceEditor(vm)
         }
     }
 }
 
-/** Portrait: the pages as icons down the left. */
+/** Unified top bar matching Browse Fonts: title + active brush badge on left, Drawing Pad / Cancel / Done on right. */
+@Composable
+private fun StudioHeaderBar(vm: CanvasViewModel) {
+    val pillBg = StudioSubCardFill
+    val pillEdge = StudioSubCardEdge
+    val ink = StudioGlassInk
+    val subInk = StudioGlassSubInk
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.weight(1f).padding(end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                tr("Brush Studio"),
+                color = ink,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+            if (vm.studioName.isNotBlank()) {
+                Box(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(pillBg)
+                        .border(0.85.dp, pillEdge, CircleShape)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        vm.studioName,
+                        color = subInk,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier
+                    .height(36.dp)
+                    .onGloballyPositioned {
+                        val b = it.boundsInWindow()
+                        vm.padButtonCentre = b.center.x
+                        studioPadButtonBottomPx = b.bottom
+                    }
+                    .clip(CircleShape)
+                    .background(if (vm.padMenuOpen) Pc.Accent else pillBg)
+                    .border(0.85.dp, if (vm.padMenuOpen) Pc.Accent else pillEdge, CircleShape)
+                    .tap { vm.padMenuOpen = !vm.padMenuOpen }
+                    .padding(start = 10.dp, end = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    PcIcons.StudioPad,
+                    contentDescription = null,
+                    tint = if (vm.padMenuOpen) Color.White else ink,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    tr("Drawing Pad"),
+                    color = if (vm.padMenuOpen) Color.White else ink,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+
+            if (vm.randomisesBrushes) {
+                Box(
+                    Modifier
+                        .height(36.dp)
+                        .clip(CircleShape)
+                        .background(pillBg)
+                        .border(0.85.dp, pillEdge, CircleShape)
+                        .tap { vm.randomiseStudio() }
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(tr("Randomise"), color = ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                }
+            }
+
+            Box(
+                Modifier
+                    .height(36.dp)
+                    .clip(CircleShape)
+                    .background(pillBg)
+                    .border(0.85.dp, pillEdge, CircleShape)
+                    .tap { vm.closeStudio(keep = false) }
+                    .padding(horizontal = 15.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(tr("Cancel"), color = ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            }
+
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(StudioDone)
+                    .tap { vm.closeStudio(keep = true) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    PcIcons.DoneTick,
+                    contentDescription = tr("Done"),
+                    tint = Color.White,
+                    modifier = Modifier.requiredSize(32.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Portrait: the pages as icons down the left inside a matching frosted glass rail card. */
 @Composable
 private fun StudioRail(vm: CanvasViewModel) {
-    // scrolling where the window is too short for all of them (a phone held sideways)
-    Column(Modifier.width(TabsWidth).fillMaxHeight().background(StudioTabs).kineticVerticalScroll(rememberScrollState()).padding(top = 46.dp)) {
+    val shape = RoundedCornerShape(20.dp)
+    Column(
+        Modifier
+            .width(TabsWidth)
+            .fillMaxHeight()
+            .clip(shape)
+            .background(StudioPaneFill)
+            .border(0.85.dp, StudioPaneEdge, shape)
+            .kineticVerticalScroll(rememberScrollState())
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         STUDIO_TABS.forEachIndexed { i, tab ->
             val on = vm.studioTab == i
             Box(
-                Modifier.padding(start = 8.dp, bottom = 3.dp).size(65.dp, 45.dp).clip(RoundedCornerShape(22.5.dp))
-                    .background(if (on) Pc.Accent else Color.Transparent).tap { vm.studioTab = i },
+                Modifier
+                    .padding(bottom = 3.dp)
+                    .size(56.dp, 42.dp)
+                    .clip(RoundedCornerShape(21.dp))
+                    .background(if (on) Pc.Accent else Color.Transparent)
+                    .tap { vm.studioTab = i },
                 contentAlignment = Alignment.Center,
             ) {
-                // drawn in a 50 frame, fitted to the tab's own size
-                Icon(tab.icon, contentDescription = tr(tab.name), tint = if (on) Color.White else StudioTabIcon, modifier = Modifier.requiredSize(tab.iconSize))
+                Icon(
+                    tab.icon,
+                    contentDescription = tr(tab.name),
+                    tint = if (on) Color.White else StudioGlassInk,
+                    modifier = Modifier.requiredSize(tab.iconSize),
+                )
             }
         }
     }
 }
 
-/** Landscape: the pages by icon and name on a card headed "Brush Studio", the list scrolling under the title. */
+/** Landscape: category list inside a sleek frosted glass card aligned with the settings & pad panes. */
 @Composable
-private fun StudioPagesCard(vm: CanvasViewModel) {
+private fun StudioPagesCard(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(20.dp)
     Column(
-        Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(320.dp).fillMaxHeight().clip(shape).background(StudioTabs)
-            .border(1.dp, StudioCardEdge, shape),
+        modifier
+            .clip(shape)
+            .background(StudioPaneFill)
+            .border(0.85.dp, StudioPaneEdge, shape)
+            .kineticVerticalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Text(tr("Brush Studio"), color = StudioCardTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
-        Column(
-            Modifier.fillMaxSize().kineticVerticalScroll(rememberScrollState()).padding(start = 8.dp, end = 8.dp, top = 17.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (vm.studioDual) StudioParts(vm)
-            STUDIO_TABS.forEachIndexed { i, tab ->
-                if (vm.studioSecond && tab.name !in SecondPages) return@forEachIndexed
-                val on = vm.studioTab == i
-                Row(
-                    Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(22.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { vm.studioTab = i },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.width(52.dp), contentAlignment = Alignment.Center) {
-                        Icon(tab.icon, contentDescription = null, tint = if (on) Color.White else StudioTabIcon, modifier = Modifier.requiredSize(tab.iconSize))
-                    }
-                    Text(tr(tab.name), color = if (on) Color.White else StudioPageInk, fontSize = 15.5.sp, maxLines = 1)
+        if (vm.studioDual) StudioParts(vm)
+        STUDIO_TABS.forEachIndexed { i, tab ->
+            if (vm.studioSecond && tab.name !in SecondPages) return@forEachIndexed
+            val on = vm.studioTab == i
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (on) Pc.Accent else Color.Transparent)
+                    .tap { vm.studioTab = i }
+                    .padding(end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(44.dp), contentAlignment = Alignment.Center) {
+                    Icon(
+                        tab.icon,
+                        contentDescription = null,
+                        tint = if (on) Color.White else StudioGlassInk.copy(alpha = 0.85f),
+                        modifier = Modifier.requiredSize(tab.iconSize),
+                    )
                 }
+                Text(
+                    tr(tab.name),
+                    color = if (on) Color.White else StudioGlassInk,
+                    fontSize = 14.5.sp,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
 }
 
-/** The drawing pad with its buttons: Drawing Pad (its menu), Cancel and Done. */
+/** Clean uncluttered rounded Drawing Pad pane (controls live in StudioHeaderBar). */
 @Composable
 private fun StudioPad(vm: CanvasViewModel, modifier: Modifier) {
-    // the pad's own colour behind its surface, so the canvas doesn't show through before the
-    // pad's first frame (as the studio slides up)
-    // a sphere showing the brush's materials on their page, or on every page with the 3D preview on
     val sphere = STUDIO_TABS.getOrNull(vm.studioTab)?.name == "Materials" || vm.pad3d
     androidx.compose.runtime.LaunchedEffect(sphere) { vm.showPadSphere(sphere) }
-    Box(modifier.background(PadBehind)) {
-        // in a layout of its own, which clips it: Android 10 and 11 clear a surface's hole as far as
-        // its view is clipped, and the Compose holder doesn't clip, so all the window drawn so far went
+    val padCorner = 20.dp
+    val padShape = RoundedCornerShape(padCorner)
+    val padRadiusPx = with(LocalDensity.current) { padCorner.toPx() }
+    val padFrameEdge = if (Pc.light) Color(0x22000000) else Color(0x2CFFFFFF)
+
+    Box(
+        modifier
+            .clip(padShape)
+            .background(PadBehind)
+            .border(1.dp, padFrameEdge, padShape),
+    ) {
         androidx.compose.ui.viewinterop.AndroidView(
-            factory = { android.widget.FrameLayout(it).apply { addView(PadSurfaceView(it, vm)) } },
+            factory = { ctx ->
+                val clipOutline = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, padRadiusPx)
+                    }
+                }
+                val pad = PadSurfaceView(ctx, vm).apply {
+                    outlineProvider = clipOutline
+                    clipToOutline = true
+                }
+                android.widget.FrameLayout(ctx).apply {
+                    outlineProvider = clipOutline
+                    clipToOutline = true
+                    addView(pad)
+                }
+            },
             modifier = Modifier.fillMaxSize(),
         )
-        // drawn over the surface's hole until the pad has a frame of its own
         if (!vm.padShown) Box(Modifier.fillMaxSize().background(PadBehind))
-        Row(Modifier.offset(21.dp, 21.dp).height(43.dp).onGloballyPositioned { vm.padButtonCentre = it.boundsInWindow().center.x }
-            .clip(CircleShape).background(StudioButton).border(1.dp, StudioButtonEdge, CircleShape)
-            .tap { vm.padMenuOpen = !vm.padMenuOpen }.padding(start = 9.dp, end = 13.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Icon(PcIcons.StudioPad, contentDescription = null, tint = StudioButtonInk, modifier = Modifier.size(26.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(tr("Drawing Pad"), color = StudioButtonInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        }
-        Row(Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            // a plugin's: the brush set at random
-            if (vm.randomisesBrushes) {
-                Box(Modifier.height(43.dp).clip(CircleShape).background(StudioButton).border(1.dp, StudioButtonEdge, CircleShape)
-                    .tap { vm.randomiseStudio() }.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
-                    Text(tr("Randomise"), color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
-                }
-                Spacer(Modifier.width(13.dp))
-            }
-            Box(Modifier.size(73.dp, 43.dp).clip(CircleShape).background(StudioButton).border(1.dp, StudioButtonEdge, CircleShape).tap { vm.closeStudio(keep = false) },
-                contentAlignment = Alignment.Center) {
-                Text(tr("Cancel"), color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
-            }
-            Spacer(Modifier.width(13.dp))
-            Box(Modifier.size(44.dp).clip(CircleShape).background(StudioDone).tap { vm.closeStudio(keep = true) }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
-            }
-        }
     }
 }
 
@@ -816,20 +1050,26 @@ private fun StudioPad(vm: CanvasViewModel, modifier: Modifier) {
 @Composable
 private fun StudioSettings(vm: CanvasViewModel, modifier: Modifier) {
     val tab = STUDIO_TABS.getOrNull(vm.studioTab) ?: return
-    // each section opens at its top
-    Column(modifier.kineticVerticalScroll(remember(vm.studioTab) { androidx.compose.foundation.ScrollState(0) }).padding(start = 20.dp, end = 20.dp, bottom = 77.dp)) {
-        // what the space above each thing follows: a control, a title, or the top
+    val paneShape = RoundedCornerShape(20.dp)
+    val headingColor = if (Pc.disableLiquidGlass) StudioHeader else StudioGlassInk
+    Column(
+        modifier
+            .clip(paneShape)
+            .background(StudioPaneFill)
+            .border(0.85.dp, StudioPaneEdge, paneShape)
+            .kineticVerticalScroll(remember(vm.studioTab) { androidx.compose.foundation.ScrollState(0) })
+            .padding(start = 18.dp, end = 18.dp, bottom = 56.dp),
+    ) {
         var above: Any = Edge.TOP
         tab.sections.forEachIndexed { k, section ->
-            // the About page is headed by the brush's name
             val about = section.controls.firstOrNull() == StudioControl.About
             val title = section.title ?: vm.studioName.takeIf { about }
             title?.let {
-                Spacer(Modifier.height(if (k == 0) 25.dp else gap(above, Edge.TITLE)))
+                Spacer(Modifier.height(if (k == 0) 18.dp else gap(above, Edge.TITLE)))
                 if (about) {
                     BrushNameHeading(vm)
                 } else {
-                    Text(it, color = StudioHeader, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 8.dp))
+                    Text(it, color = headingColor, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 6.dp))
                 }
                 above = Edge.TITLE
             }
@@ -839,10 +1079,9 @@ private fun StudioSettings(vm: CanvasViewModel, modifier: Modifier) {
                 above = control
             }
         }
-        // the rows plugins that are on add to Properties, each under its own label
         if (tab.name == "Properties") for (row in vm.pluginBrushControls()) {
             Spacer(Modifier.height(gap(above, Edge.TITLE)))
-            Text(row.label, color = StudioHeader, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 8.dp))
+            Text(row.label, color = headingColor, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 6.dp))
             val control = StudioControl.Choice(row.key, row.choices)
             Spacer(Modifier.height(gap(Edge.TITLE, control)))
             StudioControlView(vm, control)
@@ -860,25 +1099,42 @@ private fun StudioControlView(vm: CanvasViewModel, c: StudioControl) {
             StudioSlider(c.label, vm.studio(c.key), c.shown, most = if (c.shown == Shown.SIZE) vm.studio("most_size") else 16f, enabled = enabled, extras = extras) { vm.setStudio(c.key, it) }
         }
         // a long name runs on under the switch, which is drawn over it
-        is StudioControl.Toggle -> Box(Modifier.fillMaxWidth().height(47.dp).padding(start = 8.dp)) {
+        is StudioControl.Toggle -> Box(Modifier.fillMaxWidth().height(46.dp).padding(start = 6.dp)) {
             val enabled = c.enabledBy?.let { (key, choice) -> vm.studio(key).roundToInt() == choice } ?: true
-            Text(c.label, color = if (enabled) StudioDim else StudioOff, fontSize = 17.sp, maxLines = 1, softWrap = false, modifier = Modifier.align(Alignment.CenterStart))
+            val labelInk = if (Pc.disableLiquidGlass) {
+                if (enabled) StudioDim else StudioOff
+            } else {
+                if (enabled) StudioGlassInk else StudioGlassDisabledInk
+            }
+            Text(c.label, color = labelInk, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterStart).padding(end = 60.dp))
             val on = vm.studio(c.key) >= 0.5f
-            Box(Modifier.align(Alignment.CenterEnd).padding(end = 6.dp).then(if (enabled) Modifier.tap { vm.setStudio(c.key, if (on) 0f else 1f) } else Modifier)) {
+            Box(Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).then(if (enabled) Modifier.tap { vm.setStudio(c.key, if (on) 0f else 1f) } else Modifier)) {
                 Switch(on, enabled = enabled, fixedTrack = StudioSwitchFixed, fixedKnob = StudioSwitchFixedKnob)
             }
         }
-        is StudioControl.Choice -> Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(StudioList)) {
+        is StudioControl.Choice -> Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(StudioSubCardFill)
+                .border(0.85.dp, StudioSubCardEdge, RoundedCornerShape(16.dp)),
+        ) {
             val chosen = vm.studio(c.key).roundToInt()
+            val sep = if (Pc.disableLiquidGlass) StudioListLine else if (Pc.light) Color(0x18000000) else Color(0x20FFFFFF)
+            val rowInk = if (Pc.disableLiquidGlass) StudioDim else StudioGlassInk
             c.options.forEachIndexed { i, label ->
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(StudioListLine))
+                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(sep))
                 Row(
-                    Modifier.fillMaxWidth().height(44.dp).background(if (i == chosen) Pc.Accent else Color.Transparent).tap { vm.setStudio(c.key, i.toFloat()) }
-                        .padding(start = 16.dp, end = 14.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .background(if (i == chosen) Pc.Accent else Color.Transparent)
+                        .tap { vm.setStudio(c.key, i.toFloat()) }
+                        .padding(start = 14.dp, end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(label, color = if (i == chosen) Color.White else StudioDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                    if (i == chosen) Icon(PcIcons.MenuTick, contentDescription = null, tint = Color.White, modifier = Modifier.requiredSize(34.dp))
+                    Text(label, color = if (i == chosen) Color.White else rowInk, fontSize = 15.sp, fontWeight = if (i == chosen) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (i == chosen) Icon(PcIcons.MenuTick, contentDescription = null, tint = Color.White, modifier = Modifier.requiredSize(30.dp))
                 }
             }
         }
@@ -919,17 +1175,32 @@ private fun StudioControlView(vm: CanvasViewModel, c: StudioControl) {
         StudioControl.TiltAngle -> TiltAngle(vm.studio("tilt_angle")) { vm.setStudio("tilt_angle", it) }
         StudioControl.Roundness -> RoundnessGraph(vm.studio("roundness"), vm.studio("shape_angle"), onRoundness = { vm.setStudio("roundness", it) }, onAngle = { vm.setStudio("shape_angle", it) })
         is StudioControl.Source -> if (LocalStudioSideBySide.current) SourceBox(vm, c) else Row(
-            Modifier.fillMaxWidth().height(60.dp).clip(RoundedCornerShape(12.dp)).background(StudioCard)
-                .tap { vm.sourceEditing = c.kind }.padding(start = 16.dp, end = 8.dp),
+            Modifier
+                .fillMaxWidth()
+                .height(58.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(StudioSubCardFill)
+                .border(0.85.dp, StudioSubCardEdge, RoundedCornerShape(16.dp))
+                .tap { vm.sourceEditing = c.kind }
+                .padding(start = 14.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(c.label, color = StudioHeader, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
-            // the image it uses: the shape white on the row (the round tip a white disc), the grain as its greys, a
-            // material's amount all over as white
+            Text(c.label, color = if (Pc.disableLiquidGlass) StudioHeader else StudioGlassInk, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
             val image = vm.studioSources[c.kind]
-            val plain = if (c.kind.material()) Modifier.background(Color.White) else Modifier.clip(CircleShape).background(Color.White)
-            Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).then(if (image == null) plain else Modifier)) {
-                image?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+            val white = image == null && c.kind.material()
+            Box(
+                Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (white) Color.White else StudioSourceDarkFill)
+                    .border(0.85.dp, StudioSubCardEdge, RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (image != null) {
+                    Image(image, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                } else if (!white) {
+                    Box(Modifier.fillMaxSize(0.68f).clip(CircleShape).background(Color.White))
+                }
             }
         }
         is StudioControl.Picker -> BlendPicker(vm, c)
@@ -1100,22 +1371,45 @@ private fun DisclosureCard(vm: CanvasViewModel, c: StudioControl.Disclosure) {
 private fun SourceBox(vm: CanvasViewModel, c: StudioControl.Source) {
     val open = { vm.sourceEditing = c.kind }
     Column(Modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().padding(top = 8.5.dp).height(45.dp)) {
-            // where a section's title sits
-            Text(c.label, color = StudioHeader, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                modifier = Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 9.5.dp))
-            Box(Modifier.align(Alignment.CenterEnd).offset(x = 4.dp).size(54.dp, 45.dp).clip(CircleShape).background(StudioButton).tap { open() },
-                contentAlignment = Alignment.Center) {
-                Text(tr("Edit"), color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp).height(40.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                c.label,
+                color = if (Pc.disableLiquidGlass) StudioHeader else StudioGlassInk,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier.weight(1f).padding(start = 6.dp),
+            )
+            Box(
+                Modifier
+                    .height(34.dp)
+                    .clip(CircleShape)
+                    .background(StudioSubCardFill)
+                    .border(0.85.dp, StudioSubCardEdge, CircleShape)
+                    .tap { open() }
+                    .padding(horizontal = 15.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(tr("Edit"), color = StudioGlassInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
-        Spacer(Modifier.height(12.5.dp))
+        Spacer(Modifier.height(10.dp))
         val image = vm.studioSourcesBig[c.kind]
         val white = image == null && c.kind.material()
-        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(22.dp)).background(if (white) Color.White else StudioButton).tap { open() }) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1.18f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(if (white) Color.White else StudioSourceDarkFill)
+                .border(1.dp, StudioSubCardEdge, RoundedCornerShape(18.dp))
+                .tap { open() },
+        ) {
             image?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
-            // the round tip: a white disc
-            if (image == null && !white) Box(Modifier.fillMaxSize(0.7f).align(Alignment.Center).clip(CircleShape).background(Color.White))
+            if (image == null && !white) Box(Modifier.fillMaxSize(0.66f).align(Alignment.Center).clip(CircleShape).background(Color.White))
         }
     }
 }
@@ -1138,49 +1432,69 @@ private val PadMenuLine = Color(0xFFBDBDBD)
 @Composable
 fun PadMenu(vm: CanvasViewModel, width: Dp) {
     if (!vm.studioOpen || !vm.padMenuOpen) return
-    val centre = with(androidx.compose.ui.platform.LocalDensity.current) { vm.padButtonCentre.toDp() }
+    val density = LocalDensity.current
+    val centre = with(density) { vm.padButtonCentre.toDp() }
     val left = (centre - 160.dp).coerceIn(14.dp, (width - 334.dp).coerceAtLeast(14.dp))
-    Column(
-        Modifier.offset(left, 79.dp).width(320.dp).clip(RoundedCornerShape(26.dp)).background(PadMenuFill).padding(start = 10.dp, end = 10.dp, top = 17.dp, bottom = 10.dp),
+    val top = with(density) { if (studioPadButtonBottomPx > 0f) studioPadButtonBottomPx.toDp() + 10.dp else 96.dp }
+    val offset = with(density) { IntOffset(left.roundToPx(), top.roundToPx()) }
+    val glassOn = !Pc.disableLiquidGlass
+    val menuInk = if (!glassOn) PadMenuText else if (Pc.light) Color(0xFF1F2126) else Color(0xFFF2F3F5)
+    val menuGroup = if (!glassOn) PadMenuGroup else if (Pc.light) Color(0x78FFFFFF) else Color(0x28FFFFFF)
+    val menuLine = if (!glassOn) PadMenuLine else if (Pc.light) Color(0x1E000000) else Color(0x24FFFFFF)
+    val shape = RoundedCornerShape(24.dp)
+
+    PcPopup(
+        offset = offset,
+        onDismissRequest = { vm.padMenuOpen = false },
+        properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
     ) {
-        Text(tr("Settings"), color = PadMenuText, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 12.dp))
-        Spacer(Modifier.height(18.dp))
-        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
-            Text(tr("Preview size"), color = PadMenuText, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
-            Text("${(vm.studio("preview_size") * 100).roundToInt()}%", color = PadMenuText, fontSize = 16.sp, maxLines = 1)
-        }
-        PadSizeSlider(vm.studio("preview_size")) { vm.setStudio("preview_size", it) }
-        Spacer(Modifier.height(18.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            CanvasViewModel.PAD_COLORS.forEachIndexed { i, c ->
-                val chosen = vm.padColor == i
-                Box(Modifier.size(37.dp).clip(CircleShape).background(if (chosen) Color(0xFFEBEBEB) else Color.Transparent).tap { vm.choosePadColor(i) }, contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(19.dp).clip(CircleShape).background(CanvasSpace.color(c)))
+        Column(
+            Modifier
+                .width(320.dp)
+                .shadow(18.dp, shape, ambientColor = Color(0x30000000), spotColor = Color(0x3E000000))
+                .then(if (glassOn) Modifier.liquidGlassMenu(24.dp, overPanel = true) else Modifier.clip(shape).background(PadMenuFill))
+                .padding(start = 12.dp, end = 12.dp, top = 16.dp, bottom = 12.dp),
+        ) {
+            Text(tr("Settings"), color = menuInk, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 10.dp))
+            Spacer(Modifier.height(16.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+                Text(tr("Preview size"), color = menuInk, fontSize = 15.5.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                Text("${(vm.studio("preview_size") * 100).roundToInt()}%", color = menuInk, fontSize = 15.5.sp, maxLines = 1)
+            }
+            PadSizeSlider(vm.studio("preview_size")) { vm.setStudio("preview_size", it) }
+            Spacer(Modifier.height(16.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                CanvasViewModel.PAD_COLORS.forEachIndexed { i, c ->
+                    val chosen = vm.padColor == i
+                    val ringFill = if (Pc.light) Color(0x99FFFFFF) else Color(0x38FFFFFF)
+                    Box(Modifier.size(37.dp).clip(CircleShape).background(if (chosen) ringFill else Color.Transparent).tap { vm.choosePadColor(i) }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(19.dp).clip(CircleShape).background(CanvasSpace.color(c)))
+                    }
                 }
             }
-        }
-        Spacer(Modifier.height(18.dp))
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(PadMenuGroup)) {
-            Box(Modifier.fillMaxWidth().height(45.dp).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                Text(tr("Stylus"), color = PadMenuText, fontSize = 17.sp, maxLines = 1)
+            Spacer(Modifier.height(16.dp))
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(menuGroup)) {
+                Box(Modifier.fillMaxWidth().height(44.dp).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(tr("Stylus"), color = menuInk, fontSize = 16.5.sp, maxLines = 1)
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(menuLine))
+                Row(
+                    Modifier.fillMaxWidth().height(44.dp).tap { vm.pad3d = !vm.pad3d }.padding(start = 16.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr("3D preview"), color = menuInk, fontSize = 16.5.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                    Switch(vm.pad3d, enabled = true)
+                }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PadMenuLine))
-            Row(
-                Modifier.fillMaxWidth().height(45.dp).tap { vm.pad3d = !vm.pad3d }.padding(start = 16.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(tr("3D preview"), color = PadMenuText, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                Switch(vm.pad3d, enabled = true)
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(PadMenuGroup)) {
-            Box(Modifier.fillMaxWidth().height(41.dp).tap { vm.clearPad() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                Text(tr("Clear drawing pad"), color = PadMenuText, fontSize = 17.sp, maxLines = 1)
-            }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PadMenuLine))
-            Box(Modifier.fillMaxWidth().height(41.dp).tap { vm.resetStudio() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                Text(tr("Reset all brush settings"), color = PadMenuText, fontSize = 17.sp, maxLines = 1)
+            Spacer(Modifier.height(10.dp))
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(menuGroup)) {
+                Box(Modifier.fillMaxWidth().height(41.dp).tap { vm.clearPad() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(tr("Clear drawing pad"), color = menuInk, fontSize = 16.5.sp, maxLines = 1)
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(menuLine))
+                Box(Modifier.fillMaxWidth().height(41.dp).tap { vm.resetStudio() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(tr("Reset all brush settings"), color = menuInk, fontSize = 16.5.sp, maxLines = 1)
+                }
             }
         }
     }
@@ -1286,14 +1600,21 @@ internal fun StudioSlider(
         Row(Modifier.offset(y = 2.dp).fillMaxWidth().height(28.dp).padding(start = 10.dp, end = 3.5.dp), verticalAlignment = Alignment.CenterVertically) {
             FittedLabel(label, Modifier.weight(1f).padding(end = 12.dp))
             // as wide as its words need, 13 either side, and never narrower than 73
+            val pillFill = if (typing) Pc.Accent else if (Pc.disableLiquidGlass) (if (enabled) StudioPill else StudioPillOff) else if (enabled) StudioSubCardFill else StudioSubCardFill.copy(alpha = 0.55f)
+            val pillInk = if (typing) Color.White else if (Pc.disableLiquidGlass) (if (enabled) StudioLabel else StudioValueOff) else if (enabled) StudioGlassInk else StudioGlassDisabledInk
             Box(
-                Modifier.height(28.dp).widthIn(min = 73.dp).onGloballyPositioned { pill = it.boundsInWindow() }.clip(RoundedCornerShape(14.dp))
-                    .background(if (typing) Pc.Accent else if (enabled) StudioPill else StudioPillOff)
+                Modifier
+                    .height(28.dp)
+                    .widthIn(min = 68.dp)
+                    .onGloballyPositioned { pill = it.boundsInWindow() }
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(pillFill)
+                    .border(0.85.dp, if (typing) Pc.Accent else StudioSubCardEdge, RoundedCornerShape(14.dp))
                     .then(if (enabled) Modifier.tap { typing = true } else Modifier)
-                    .padding(horizontal = 13.dp),
+                    .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(shownValue(value, shown, most), color = if (typing) Color.White else if (enabled) StudioLabel else StudioValueOff, fontSize = 16.sp, maxLines = 1, softWrap = false)
+                Text(shownValue(value, shown, most), color = pillInk, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                 if (typing) SliderKeypad(label, pill, typed, { change(it) }, extras) { typing = false }
             }
         }
@@ -1613,7 +1934,7 @@ private fun FittedLabel(label: String, modifier: Modifier) {
             while (sp > 17f * 0.6f && wide(sp) > room) sp -= 0.5f
             sp
         }
-        Text(label, color = StudioLabel, fontSize = size.sp, maxLines = 1, softWrap = false)
+        Text(label, color = if (Pc.disableLiquidGlass) StudioLabel else StudioGlassInk, fontSize = (size - 1f).coerceAtLeast(11f).sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
     }
 }
 
