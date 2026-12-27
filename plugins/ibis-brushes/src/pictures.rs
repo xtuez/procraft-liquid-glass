@@ -122,7 +122,12 @@ pub fn grown(digest: &[u8; 16], slot: usize) -> Option<&'static Grown> {
 pub fn mask(digest: &[u8; 16], slot: usize) -> Option<Mask> {
     if let Some(built) = find(digest, slot) {
         let (w, h, rgba) = decode(&built.png)?;
-        return Some(fitted(&mask_of(w, h, &rgba)));
+        let m = if built.used == Use::ColourTip {
+            crate::brush::mask_of_colour(w, h, &rgba)
+        } else {
+            mask_of(w, h, &rgba)
+        };
+        return Some(fitted(&m));
     }
     let g = grown(digest, slot)?;
     Some(Mask::plain(SIDE as u32, SIDE as u32, draw(&g.recipe)))

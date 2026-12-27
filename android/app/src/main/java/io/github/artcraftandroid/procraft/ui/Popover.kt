@@ -63,18 +63,31 @@ class Backdrops(private val send: (List<Float>, List<Float>) -> Unit) {
 
     private val regions = LinkedHashMap<Any, FloatArray>()
     private val windows = LinkedHashMap<Any, FloatArray>()
+    var version by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    fun allGlassRects(): List<FloatArray> {
+        val out = ArrayList<FloatArray>(regions.size + windows.size)
+        for (r in regions.values) if (r.size >= 6 && r[5] > 0.05f) out.add(r)
+        for (w in windows.values) if (w.size >= 6 && w[5] > 0.05f) out.add(w)
+        return out
+    }
 
     private fun sendAll() = send(regions.values.flatMap { it.asList() }, windows.values.flatMap { it.asList() })
+
+    fun resend() = sendAll()
 
     fun put(key: Any, region: FloatArray, window: Boolean = false) {
         val into = if (window) windows else regions
         if (into[key]?.contentEquals(region) == true) return
         into[key] = region
+        version++
         sendAll()
     }
 
     fun remove(key: Any) {
         if (regions.remove(key) == null && windows.remove(key) == null) return
+        version++
         sendAll()
     }
 }
@@ -109,65 +122,75 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
     val backdrops = LocalBackdrops.current ?: return Modifier
     val key = remember { Any() }
     val density = LocalDensity.current
-    // the blur grows and fades with the panel
+    // the blur grows and fades with the panel — pushed synchronously on layout for zero-frame delay
     val look = LocalPanelLook.current
-    var box by remember { mutableStateOf<FloatArray?>(null) }
-    var screenRect by remember { mutableStateOf<Rect?>(null) }
-    DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
-    val placed = box
-    val sRect = screenRect
-    SideEffect {
-        val effAlpha = look.alpha * glass.shown
+    val lookNow = androidx.compose.runtime.rememberUpdatedState(look)
+    val glassNow = androidx.compose.runtime.rememberUpdatedState(glass)
+    val boxRef = remember { arrayOfNulls<FloatArray>(1) }
+    val screenRectRef = remember { arrayOfNulls<Rect>(1) }
+    val cornerPx = with(density) { corner.toPx() }
+
+    fun pushFrostNow() {
+        val curLook = lookNow.value
+        val curGlass = glassNow.value
+        val effAlpha = curLook.alpha * curGlass.shown
         if (effAlpha <= 0.001f) {
             backdrops.remove(key)
-            return@SideEffect
+            return
         }
-        val morph = look.morph
+        val morph = curLook.morph
+        val sRect = screenRectRef[0]
         if (morph != null && !morph.isSettled && sRect != null) {
             val region = morph.projectBackdrop(
                 targetScreenRect = sRect,
-                targetCornerPx = with(density) { corner.toPx() },
+                targetCornerPx = cornerPx,
                 density = density.density,
                 backdrops = backdrops,
                 alpha = effAlpha,
             )
-            backdrops.put(key, region, glass.window)
-            return@SideEffect
+            backdrops.put(key, region, curGlass.window)
+            return
         }
-        placed?.let { (x0, y0, x1, y1, cornerPx) ->
-            val (px, py) = look.pivot.x to look.pivot.y
-            val sx = look.scaleX
-            val sy = look.scaleY
-            val dx = glass.moved.x
-            val dy = glass.moved.y
-            val rx0 = px + (x0 + dx - px) * sx + look.shift.x
-            val ry0 = py + (y0 + dy - py) * sy + look.shift.y
-            val rx1 = px + (x1 + dx - px) * sx + look.shift.x
-            val ry1 = py + (y1 + dy - py) * sy + look.shift.y
+        boxRef[0]?.let { (x0, y0, x1, y1, cPx) ->
+            val (px, py) = curLook.pivot.x to curLook.pivot.y
+            val sx = curLook.scaleX
+            val sy = curLook.scaleY
+            val dx = curGlass.moved.x
+            val dy = curGlass.moved.y
+            val rx0 = px + (x0 + dx - px) * sx + curLook.shift.x
+            val ry0 = py + (y0 + dy - py) * sy + curLook.shift.y
+            val rx1 = px + (x1 + dx - px) * sx + curLook.shift.x
+            val ry1 = py + (y1 + dy - py) * sy + curLook.shift.y
             val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
-            val region = floatArrayOf(rx0, ry0, rx1, ry1, (cornerPx * minOf(sx, sy)).coerceIn(0f, maxR), effAlpha)
-            backdrops.put(key, region, glass.window)
+            val region = floatArrayOf(rx0, ry0, rx1, ry1, (cPx * minOf(sx, sy)).coerceIn(0f, maxR), effAlpha)
+            backdrops.put(key, region, curGlass.window)
         }
     }
+
+    DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
+    SideEffect { pushFrostNow() }
     return Modifier.onGloballyPositioned { c ->
         val drawn = c.boundsInWindow()
         val rootOnScreen = c.positionOnScreen() - c.positionInWindow()
-        screenRect = Rect(
+        screenRectRef[0] = Rect(
             rootOnScreen.x + drawn.left,
             rootOnScreen.y + drawn.top,
             rootOnScreen.x + drawn.right,
             rootOnScreen.y + drawn.bottom,
         )
+        val curLook = lookNow.value
+        val curGlass = glassNow.value
         val at = backdrops.onCanvas(rootOnScreen + drawn.topLeft)
-        val lsx = look.scaleX.takeIf { it > 0.05f } ?: 1f
-        val lsy = look.scaleY.takeIf { it > 0.05f } ?: 1f
-        val ux = if (look.pivot == Offset.Zero && lsx == 1f) at.x - look.shift.x else look.pivot.x + ((at.x - look.shift.x) - look.pivot.x) / lsx
-        val uy = if (look.pivot == Offset.Zero && lsy == 1f) at.y - look.shift.y else look.pivot.y + ((at.y - look.shift.y) - look.pivot.y) / lsy
-        val (left, right) = with(density) { glass.pastLeft.toPx() to glass.pastRight.toPx() }
-        val (below, above) = with(density) { glass.pastBottom.toPx() to glass.pastTop.toPx() }
+        val lsx = curLook.scaleX.takeIf { it > 0.05f } ?: 1f
+        val lsy = curLook.scaleY.takeIf { it > 0.05f } ?: 1f
+        val ux = if (curLook.pivot == Offset.Zero && lsx == 1f) at.x - curLook.shift.x else curLook.pivot.x + ((at.x - curLook.shift.x) - curLook.pivot.x) / lsx
+        val uy = if (curLook.pivot == Offset.Zero && lsy == 1f) at.y - curLook.shift.y else curLook.pivot.y + ((at.y - curLook.shift.y) - curLook.pivot.y) / lsy
+        val (left, right) = with(density) { curGlass.pastLeft.toPx() to curGlass.pastRight.toPx() }
+        val (below, above) = with(density) { curGlass.pastBottom.toPx() to curGlass.pastTop.toPx() }
         val w = kotlin.math.round(drawn.width / lsx).toInt().coerceAtLeast(1)
         val h = kotlin.math.round(drawn.height / lsy).toInt().coerceAtLeast(1)
-        box = frostBox(Offset(ux, uy), w, h, left, right, below, with(density) { corner.toPx() }, above)
+        boxRef[0] = frostBox(Offset(ux, uy), w, h, left, right, below, cornerPx, above)
+        pushFrostNow()
     }
 }
 
@@ -283,9 +306,11 @@ private fun PopoverBody(
     // the blur grows and fades with the panel: its body as drawn (already grown), and how much
     // it shows
     val look = LocalPanelLook.current
-    var body by remember { mutableStateOf<FloatArray?>(null) }
-    var fullBox by remember { mutableStateOf<FloatArray?>(null) }
-    var bodyScreenRect by remember { mutableStateOf<Rect?>(null) }
+    val lookNow = androidx.compose.runtime.rememberUpdatedState(look)
+    val bodyRef = remember { arrayOfNulls<FloatArray>(1) }
+    val fullBoxRef = remember { arrayOfNulls<FloatArray>(1) }
+    val bodyScreenRectRef = remember { arrayOfNulls<Rect>(1) }
+    val cornerPx = with(density) { corner.toPx() }
     val jellyGroup = LocalJellyPanelGroup.current
     val jellyController = LocalHoldDragMenu.current
     val jellySpring = remember(jellyController, jellyGroup) {
@@ -294,7 +319,7 @@ private fun PopoverBody(
     val baseBackdropRef = remember { arrayOfNulls<FloatArray>(1) }
     fun applyJellyBackdrop(region: FloatArray): FloatArray {
         val sp = jellySpring ?: return region
-        val fb = fullBox ?: return region
+        val fb = fullBoxRef[0] ?: return region
         val t = computeJellyTransform(
             px = sp.animX.value,
             py = sp.animY.value,
@@ -313,6 +338,45 @@ private fun PopoverBody(
         val nr = (region[4] * minOf(t.sx, t.sy)).coerceIn(0f, maxR)
         return floatArrayOf(rx0, ry0, rx1, ry1, nr, region[5])
     }
+    fun pushBodyBackdropNow() {
+        val bd = backdrops ?: return
+        val curLook = lookNow.value
+        if (curLook.alpha <= 0.001f) {
+            baseBackdropRef[0] = null
+            bd.remove(key)
+            return
+        }
+        val morph = curLook.morph
+        if (morph != null && !morph.isSettled) {
+            val effTarget = bodyScreenRectRef[0] ?: morph.anchor?.screenRect
+            if (effTarget != null) {
+                val region = morph.projectBackdrop(
+                    targetScreenRect = effTarget,
+                    targetCornerPx = cornerPx,
+                    density = density.density,
+                    backdrops = bd,
+                    alpha = curLook.alpha,
+                )
+                baseBackdropRef[0] = region
+                bd.put(key, applyJellyBackdrop(region))
+                return
+            }
+        }
+        bodyRef[0]?.let { base ->
+            val sx = curLook.scaleX
+            val sy = curLook.scaleY
+            val px = curLook.pivot.x
+            val py = curLook.pivot.y
+            val rx0 = px + (base[0] - px) * sx + curLook.shift.x
+            val ry0 = py + (base[1] - py) * sy + curLook.shift.y
+            val rx1 = px + (base[2] - px) * sx + curLook.shift.x
+            val ry1 = py + (base[3] - py) * sy + curLook.shift.y
+            val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
+            val region = floatArrayOf(rx0, ry0, rx1, ry1, (base[4] * minOf(sx, sy)).coerceIn(0f, maxR), curLook.alpha)
+            baseBackdropRef[0] = region
+            bd.put(key, applyJellyBackdrop(region))
+        }
+    }
     if (backdrops != null) {
         DisposableEffect(backdrops) {
             onDispose {
@@ -320,45 +384,7 @@ private fun PopoverBody(
                 backdrops.remove(key)
             }
         }
-        val placed = body
-        val sRect = bodyScreenRect
-        SideEffect {
-            if (look.alpha <= 0.001f) {
-                baseBackdropRef[0] = null
-                backdrops.remove(key)
-                return@SideEffect
-            }
-            val morph = look.morph
-            if (morph != null && !morph.isSettled) {
-                val effTarget = sRect ?: morph.anchor?.screenRect
-                if (effTarget != null) {
-                    val region = morph.projectBackdrop(
-                        targetScreenRect = effTarget,
-                        targetCornerPx = with(density) { corner.toPx() },
-                        density = density.density,
-                        backdrops = backdrops,
-                        alpha = look.alpha,
-                    )
-                    baseBackdropRef[0] = region
-                    backdrops.put(key, applyJellyBackdrop(region))
-                    return@SideEffect
-                }
-            }
-            placed?.let { base ->
-                val sx = look.scaleX
-                val sy = look.scaleY
-                val px = look.pivot.x
-                val py = look.pivot.y
-                val rx0 = px + (base[0] - px) * sx + look.shift.x
-                val ry0 = py + (base[1] - py) * sy + look.shift.y
-                val rx1 = px + (base[2] - px) * sx + look.shift.x
-                val ry1 = py + (base[3] - py) * sy + look.shift.y
-                val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
-                val region = floatArrayOf(rx0, ry0, rx1, ry1, (base[4] * minOf(sx, sy)).coerceIn(0f, maxR), look.alpha)
-                baseBackdropRef[0] = region
-                backdrops.put(key, applyJellyBackdrop(region))
-            }
-        }
+        SideEffect { pushBodyBackdropNow() }
     }
     val frost = if (backdrops == null) {
         Modifier
@@ -368,15 +394,16 @@ private fun PopoverBody(
             val (arrowH, radius) = with(density) { Pc.ArrowHeight.toPx() to corner.toPx() }
             val (l, t, r) = Triple(if (side == ArrowSide.LEFT) arrowH else 0f, if (side == ArrowSide.TOP) arrowH else 0f, if (side == ArrowSide.RIGHT) arrowH else 0f)
             val b = if (side == ArrowSide.BOTTOM) arrowH else 0f
-            bodyScreenRect = Rect(
+            bodyScreenRectRef[0] = Rect(
                 posOnScreen.x + l,
                 posOnScreen.y + t,
                 posOnScreen.x + c.size.width - r,
                 posOnScreen.y + c.size.height - b,
             )
             val at = backdrops.onCanvas(posOnScreen)
-            fullBox = floatArrayOf(at.x, at.y, at.x + c.size.width.toFloat(), at.y + c.size.height.toFloat())
-            body = floatArrayOf(at.x + l, at.y + t, at.x + (c.size.width - r), at.y + (c.size.height - b), radius)
+            fullBoxRef[0] = floatArrayOf(at.x, at.y, at.x + c.size.width.toFloat(), at.y + c.size.height.toFloat())
+            bodyRef[0] = floatArrayOf(at.x + l, at.y + t, at.x + (c.size.width - r), at.y + (c.size.height - b), radius)
+            pushBodyBackdropNow()
         }
     }
     val jellySync = if (backdrops != null && jellySpring != null) {
@@ -560,13 +587,14 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
-    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
+    // Frosted Liquid Glass v3: wider 15.5 dp stretched edge refraction
+    float bezel = max(min(15.5 * uDensity, minHalf * 0.72), 4.5 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
-    float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
-    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
+    float uCurve = uEdge * sqrt(max(uEdge, 0.0));
+    float bend = (uCurve * 1.15) / sqrt(max(1.0 - uEdge * uEdge * 0.94, 0.06));
+    float refractAmp = min(22.5 * uDensity, minHalf * 0.92);
+    float refractPx = refractAmp * clamp(bend, 0.0, 3.4);
     float2 warpedPos = fragCoord - n2d * refractPx;
 
     // 13-tap Gaussian blur (~4.0 dp) so panel text behind stays diffused while curved refraction pops
@@ -597,28 +625,28 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
 
-    // Keep underlying colors vivid and clear behind the glass
+    // Keep underlying colors vibrant as they diffuse through the frosted glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.28, 1.18, uIsLight);
+    float satBoost = mix(1.22, 1.16, uIsLight);
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
-    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
-    float tintAmt = mix(0.26, 0.23, uIsLight);
+    // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
+    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
-    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    // Readability & frost diffusion guard on high-contrast backgrounds
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
-        float glare = smoothstep(0.66, 0.96, postLuma);
-        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+        float glare = smoothstep(0.62, 0.95, postLuma);
+        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
     } else {
-        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
-        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+        float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
     }
 
-    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
-    float rimW = max(2.2 * uDensity, 2.0);
+    // Crisp frosted bevel catchlight + wider luminous meniscus glow
+    float rimW = max(2.4 * uDensity, 2.2);
     float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
     float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
     float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
@@ -627,10 +655,10 @@ half4 main(float2 fragCoord) {
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
-        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
-    float fresnelRing = mix(0.14, 0.20, uIsLight);
-    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
+    float dirSpec = dKey * dKey * mix(0.46, 0.44, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.22, uIsLight);
+    float fresnelRing = mix(0.15, 0.24, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.26 + mix(0.032, 0.062, uIsLight)) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * finalAlpha), half(finalAlpha));
@@ -742,7 +770,7 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
                 val blurRadius = if (overPanel) {
                     (4.4f * d).toInt().coerceIn(5, 13)
                 } else {
-                    (3.0f * d).toInt().coerceIn(3, 9)
+                    (3.4f * d).toInt().coerceIn(4, 10)
                 }
 
                 fun finishCapture(finalBmp: android.graphics.Bitmap?) {

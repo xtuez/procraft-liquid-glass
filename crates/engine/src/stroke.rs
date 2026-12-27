@@ -939,6 +939,8 @@ pub trait OutsideEngine: Send + std::fmt::Debug {
     fn add(&mut self, samples: &[Sample]) -> Vec<Stamp>;
     /// The stroke's last stamps, as it ends.
     fn finish(&mut self) -> Vec<Stamp>;
+    /// Live preview stamps for held-back/pending path points without mutating stroke state.
+    fn preview_path(&self, _pending: &[Sample]) -> Option<Vec<Stamp>> { None }
 }
 
 /// A stroke's outside engine and the stamps it has laid. A copy of the builder (to see how the
@@ -1538,11 +1540,57 @@ impl StrokeBuilder {
         ahead.average_on(&mut none);
         ahead.stream_on(&mut none);
         ahead.stabilise_on(&mut none);
-        let mut path: Vec<Vec2> =
-            ahead.outside.0.as_ref().map_or_else(Vec::new, |o| o.settled.iter().map(|p| p.pos).collect());
+        let mut pending: Vec<Sample> = ahead
+            .outside
+            .0
+            .as_ref()
+            .map_or_else(Vec::new, |o| {
+                o.settled
+                    .iter()
+                    .map(|p| Sample {
+                        pos: p.pos,
+                        pressure: p.pressure.clamp(0.0, 1.0),
+                        tilt: p.tilt,
+                        azimuth: p.azimuth,
+                        roll: p.roll,
+                        time_ms: p.ms,
+                    })
+                    .filter(|s| s.is_finite())
+                    .collect()
+            });
         if let Some(input) = ahead.last_sample.filter(|_| !ahead.averaged.mirrored) {
-            path.push(input.pos);
+            let newest = pending.last().copied().or_else(|| {
+                outside.last.map(|p| Sample {
+                    pos: p.pos,
+                    pressure: p.pressure.clamp(0.0, 1.0),
+                    tilt: p.tilt,
+                    azimuth: p.azimuth,
+                    roll: p.roll,
+                    time_ms: p.ms,
+                })
+            });
+            match newest {
+                Some(p) if p.pos.distance(input.pos) > 1e-4 => {
+                    pending.push(Sample { pos: input.pos, time_ms: input.time_ms.max(p.time_ms), ..p });
+                }
+                None => {
+                    let pressure = if self.pointer.has_pressure() { input.pressure.clamp(0.0, 1.0) } else { 1.0 };
+                    pending.push(Sample {
+                        pos: input.pos,
+                        pressure,
+                        tilt: 0.0,
+                        azimuth: 0.0,
+                        roll: 0.0,
+                        time_ms: input.time_ms,
+                    });
+                }
+                _ => {}
+            }
         }
+        if let Some(real) = outside.engine.preview_path(&pending) {
+            return real;
+        }
+        let path: Vec<Vec2> = pending.iter().map(|s| s.pos).collect();
         let mut path = path.into_iter().filter(|p| p.x.is_finite() && p.y.is_finite());
         let mut out = Vec::new();
         let (newest, gap) = match outside.stamps.last() {

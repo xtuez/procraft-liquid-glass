@@ -153,6 +153,23 @@ pub fn read_code(bytes: &[u8]) -> Option<IbisBrush> {
     brush(u32::from_be_bytes(*version), body)
 }
 
+/// Unpacks an ibisPaint QR code's raw bytes into `(app_version, unpacked_chunk)` for the `ibis-brushes` plugin engine.
+pub fn unpack_code(bytes: &[u8]) -> Option<(u32, Vec<u8>)> {
+    let rest = bytes.strip_prefix(MAGIC)?;
+    let (version, packed) = rest.split_first_chunk::<4>()?;
+    let unpacked = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MOST_UNPACKED).ok()?;
+    let mut chunk = Reader(&unpacked);
+    if chunk.u32()? != BRUSH_CHUNK {
+        return None;
+    }
+    let length = chunk.u32()?;
+    let _body = chunk.bytes(length as usize)?;
+    if i64::from(chunk.i32()?) != -(i64::from(length) + 8) {
+        return None;
+    }
+    Some((u32::from_be_bytes(*version), unpacked))
+}
+
 /// The most pixels a picture is read at: a larger one is read at half size (as often as it takes;
 /// a code shared in a picture that large is large in it).
 const MOST_PIXELS: usize = 12 << 20;

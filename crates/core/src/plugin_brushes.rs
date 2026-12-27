@@ -255,6 +255,7 @@ pub(crate) fn read_look(bytes: &[u8], id: u64) -> Option<BrushLook> {
         Some(1) => TipKind::Picture,
         Some(2) => TipKind::Lightness,
         Some(3) => TipKind::Gradient,
+        Some(4) => TipKind::RedTint,
         _ => TipKind::Mask,
     });
     let mut tips = Vec::new();
@@ -479,7 +480,7 @@ fn stretched(w: u32, h: u32, pixels: &[u8], side: u32) -> Vec<u8> {
 /// how they build up, 4 its blend, 5 whether it erases, 6 its texture (a side, its pixels, its
 /// tile, its mode, its strength fixed to the canvas, its turn) and 7 its second (its tips, how they
 /// build up, how it combines); 8 to 13 as a look's own.
-const KEPT_LOOK_VERSION: u32 = 8;
+const KEPT_LOOK_VERSION: u32 = 13;
 
 /// The largest square of colours under a stroke's start an engine may ask for.
 const MOST_UNDER_START: u32 = 512;
@@ -553,6 +554,7 @@ fn tips_kept(bytes: &[u8], id: u64) -> Option<TipSet> {
                     Some(1) => TipKind::Picture,
                     Some(2) => TipKind::Lightness,
                     Some(3) => TipKind::Gradient,
+                    Some(4) => TipKind::RedTint,
                     _ => TipKind::Mask,
                 }
             }
@@ -934,7 +936,19 @@ impl Making {
 /// not had yet is none: a stroke never waits (the interface's thread starts it), and draws as the
 /// app read the brush meanwhile; a preview, drawn off the interface's threads, waits. Its strokes
 /// go on the plugin's own code, with what drawing always had.
+pub(crate) fn look_of_native(brush: &Brush) -> Option<(Arc<BrushLook>, u64)> {
+    let outside = brush.engine.as_ref()?;
+    if crate::ibis_native::is_native_ibis(&outside.engine) {
+        let id = data_id(&outside.data);
+        return crate::ibis_native::look_of(&outside.data, id).map(|look| (look, id));
+    }
+    None
+}
+
 pub(crate) fn look_of(hooks: &Arc<Hooks>, brush: &Brush, wait: bool) -> Option<(Arc<BrushLook>, u64)> {
+    if let Some(native) = look_of_native(brush) {
+        return Some(native);
+    }
     let outside = brush.engine.as_ref()?;
     let (plugin, running, index) = hooks.engine(&outside.engine)?;
     let id = data_id(&outside.data);
@@ -1032,6 +1046,35 @@ fn made_look(
 
 /// A stroke of `brush` drawn by its engine: the halves its first and second strokes take; none if
 /// its engine is off or doesn't start it.
+pub(crate) fn begin_stroke_native(
+    brush: &Brush,
+    look: Arc<BrushLook>,
+    id: u64,
+    starting: Starting,
+    under: Option<(i32, i32, u32, Vec<u8>)>,
+    (width, height): (u32, u32),
+) -> Option<(EngineHalf, EngineHalf)> {
+    let outside = brush.engine.as_ref()?;
+    if !crate::ibis_native::is_native_ibis(&outside.engine) {
+        return None;
+    }
+    let stroke = crate::ibis_native::NativeStroke::begin(&outside.data, id, &starting, under, (width, height))?;
+    let core = Arc::new(Mutex::new(StrokeCore {
+        backend: StrokeBackend::NativeIbis(Some(stroke)),
+        colour: starting.colour,
+        look,
+        first_ms: None,
+        fed: 0,
+        ended: false,
+        laid: [VecDeque::new(), VecDeque::new()],
+        layer: starting.under_at.map(|(layer, ..)| layer),
+        asked: Vec::new(),
+        told: Vec::new(),
+    }));
+    let half = |second| EngineHalf { core: Arc::clone(&core), second, seen: 0 };
+    Some((half(false), half(true)))
+}
+
 pub(crate) fn begin_stroke(
     hooks: &Arc<Hooks>,
     brush: &Brush,
@@ -1041,6 +1084,9 @@ pub(crate) fn begin_stroke(
     under: Option<(i32, i32, u32, Vec<u8>)>,
     (width, height): (u32, u32),
 ) -> Option<(EngineHalf, EngineHalf)> {
+    if let Some(halves) = begin_stroke_native(brush, Arc::clone(&look), id, starting, under.clone(), (width, height)) {
+        return Some(halves);
+    }
     let outside = brush.engine.as_ref()?;
     let (plugin, running, index) = hooks.engine(&outside.engine)?;
     let mut record = Record::default();
@@ -1085,10 +1131,12 @@ pub(crate) fn begin_stroke(
         }
     };
     let core = Arc::new(Mutex::new(StrokeCore {
-        hooks: Arc::clone(hooks),
-        plugin,
-        running,
-        number: Some(number),
+        backend: StrokeBackend::Plugin {
+            hooks: Arc::clone(hooks),
+            plugin,
+            running,
+            number: Some(number),
+        },
         colour: starting.colour,
         look,
         first_ms: None,
@@ -1197,13 +1245,19 @@ impl crate::State {
     }
 }
 
+enum StrokeBackend {
+    Plugin {
+        hooks: Arc<Hooks>,
+        plugin: String,
+        running: Shared,
+        number: Option<i32>,
+    },
+    NativeIbis(Option<crate::ibis_native::NativeStroke>),
+}
+
 /// A stroke an engine draws: what both its halves share.
 struct StrokeCore {
-    hooks: Arc<Hooks>,
-    plugin: String,
-    running: Shared,
-    /// Its number with the engine, until it ends or the plugin stops.
-    number: Option<i32>,
+    backend: StrokeBackend,
     colour: [f32; 3],
     look: Arc<BrushLook>,
     /// When its first sample came (ms).
@@ -1235,17 +1289,20 @@ struct Asked {
 impl StrokeCore {
     /// `samples` handed to the engine, its dabs kept for the halves.
     fn feed(&mut self, samples: &[Sample]) {
-        // a few at a time, so that an engine laying many dabs for each (a line for each of a
-        // bristle brush's bristles) stays within what a call may answer
-        // what it asked about first
-        if !self.told.is_empty()
-            && let Some(number) = self.number
-        {
+        if !self.told.is_empty() {
             let told = std::mem::take(&mut self.told);
-            if let Err(stop) = at_work(&self.running).brush_under(number, &told) {
-                self.number = None;
-                self.hooks.stopped(&self.plugin, stop);
-                return;
+            match &mut self.backend {
+                StrokeBackend::Plugin { hooks, plugin, running, number } => {
+                    if let Some(n) = *number
+                        && let Err(stop) = at_work(running).brush_under(n, &told)
+                    {
+                        *number = None;
+                        hooks.stopped(plugin, stop);
+                        return;
+                    }
+                }
+                StrokeBackend::NativeIbis(Some(stroke)) => stroke.tell_under(&told),
+                StrokeBackend::NativeIbis(None) => return,
             }
         }
         for some in samples.chunks(SAMPLES_A_CALL) {
@@ -1254,16 +1311,22 @@ impl StrokeCore {
     }
 
     fn feed_some(&mut self, samples: &[Sample]) {
-        let Some(number) = self.number else { return };
         let first = *self.first_ms.get_or_insert(samples.first().map_or(0.0, |s| s.time_ms));
-        let mut bytes = Vec::with_capacity(samples.len() * 32);
-        for s in samples {
-            for v in [s.pos.x, s.pos.y, s.pressure, s.tilt, s.azimuth, s.roll] {
-                bytes.extend_from_slice(&v.to_le_bytes());
+        let dabs = match &mut self.backend {
+            StrokeBackend::Plugin { running, number, .. } => {
+                let Some(n) = *number else { return };
+                let mut bytes = Vec::with_capacity(samples.len() * 32);
+                for s in samples {
+                    for v in [s.pos.x, s.pos.y, s.pressure, s.tilt, s.azimuth, s.roll] {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&(s.time_ms - first).max(0.0).to_le_bytes());
+                }
+                at_work(running).brush_add(n, &bytes)
             }
-            bytes.extend_from_slice(&(s.time_ms - first).max(0.0).to_le_bytes());
-        }
-        let dabs = at_work(&self.running).brush_add(number, &bytes);
+            StrokeBackend::NativeIbis(Some(stroke)) => Ok(stroke.add_samples(samples, first)),
+            StrokeBackend::NativeIbis(None) => return,
+        };
         self.take(dabs);
     }
 
@@ -1272,9 +1335,16 @@ impl StrokeCore {
             return;
         }
         self.ended = true;
-        let Some(number) = self.number else { return };
-        let dabs = at_work(&self.running).brush_end(number);
-        self.number = None;
+        let dabs = match &mut self.backend {
+            StrokeBackend::Plugin { running, number, .. } => {
+                let Some(n) = number.take() else { return };
+                at_work(running).brush_end(n)
+            }
+            StrokeBackend::NativeIbis(slot) => {
+                let Some(mut stroke) = slot.take() else { return };
+                Ok(stroke.finish())
+            }
+        };
         self.take(dabs);
     }
 
@@ -1282,9 +1352,10 @@ impl StrokeCore {
         let dabs = match dabs {
             Ok(dabs) => dabs,
             Err(stop) => {
-                // off, and the stroke ends where it got to
-                self.number = None;
-                self.hooks.stopped(&self.plugin, stop);
+                if let StrokeBackend::Plugin { hooks, plugin, number, .. } = &mut self.backend {
+                    *number = None;
+                    hooks.stopped(plugin, stop);
+                }
                 return;
             }
         };
@@ -1323,9 +1394,10 @@ impl StrokeCore {
 
 impl Drop for StrokeCore {
     fn drop(&mut self) {
-        // the engine lets go of a stroke the app let go of unended
-        if let Some(number) = self.number.take() {
-            let _ = at_work(&self.running).brush_end(number);
+        if let StrokeBackend::Plugin { running, number, .. } = &mut self.backend
+            && let Some(n) = number.take()
+        {
+            let _ = at_work(running).brush_end(n);
         }
     }
 }
@@ -1448,7 +1520,11 @@ pub(crate) struct EngineHalf {
 
 impl std::fmt::Debug for StrokeCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StrokeCore").field("plugin", &self.plugin).field("number", &self.number).finish_non_exhaustive()
+        let kind = match &self.backend {
+            StrokeBackend::Plugin { plugin, .. } => plugin.as_str(),
+            StrokeBackend::NativeIbis(_) => "ibis_native",
+        };
+        f.debug_struct("StrokeCore").field("backend", &kind).finish_non_exhaustive()
     }
 }
 
@@ -1480,6 +1556,35 @@ impl OutsideEngine for EngineHalf {
         let mut core = self.core();
         core.end();
         core.laid.get_mut(usize::from(second)).map(std::mem::take).unwrap_or_default().into()
+    }
+
+    fn preview_path(&self, pending: &[Sample]) -> Option<Vec<Stamp>> {
+        let core = self.core();
+        let StrokeBackend::NativeIbis(Some(stroke)) = &core.backend else {
+            return None;
+        };
+        let look = &*core.look;
+        let (tips, build) = match (self.second, &look.second) {
+            (false, _) => (look.tips.layers.len(), look.build),
+            (true, Some(s)) => (s.tips.layers.len(), s.build),
+            (true, None) => return Some(Vec::new()),
+        };
+        let first_ms = core.first_ms.unwrap_or_else(|| pending.first().map_or(0.0, |s| s.time_ms));
+        let bytes = stroke.preview_bytes(pending, first_ms);
+        let mut out = Vec::new();
+        for dab in bytes.as_chunks::<DAB_BYTES>().0 {
+            let flags = u32_of(dab.get(32..).unwrap_or_default()).unwrap_or(0);
+            if flags & TELLS_UNDER != 0 {
+                continue;
+            }
+            if (flags & FOR_SECOND != 0) != self.second {
+                continue;
+            }
+            if let Some(stamp) = stamp_of(dab, core.colour, tips, build, first_ms) {
+                out.push(stamp);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -1578,8 +1683,8 @@ fn look_styles(
 /// A stroke of `brush` drawn by the brush engine that made it, if that is on, on `canvas` with
 /// `tool`, as `starting` says (`look`: the layer's alpha lock, and whether it is a preview's); one
 /// whose look isn't had yet is none unless `wait` (see [`look_of`]).
-pub(crate) fn engine_stroke(
-    hooks: &Arc<Hooks>,
+pub(crate) fn engine_stroke_opt(
+    hooks: Option<&Arc<Hooks>>,
     brush: &Brush,
     tool: StrokeTool,
     starting: Starting,
@@ -1589,7 +1694,10 @@ pub(crate) fn engine_stroke(
     wait: bool,
 ) -> Option<OutsideStroke> {
     brush.engine.as_ref()?;
-    let (brush_look, id) = look_of(hooks, brush, wait)?;
+    let (brush_look, id) = match hooks {
+        Some(h) => look_of(h, brush, wait)?,
+        None => look_of_native(brush)?,
+    };
     let (style, second) = look_styles(&brush_look, tool, &starting, look, canvas, gpu)?;
     let airbrush = brush_look.airbrush;
     let store = if style.tool == StrokeTool::Smudge { brush_look.store } else { 0 };
@@ -1617,8 +1725,24 @@ pub(crate) fn engine_stroke(
         Some((x0, y0, side as u32, square))
     });
     let (width, height) = canvas.size();
-    let (first, second_half) = begin_stroke(hooks, brush, brush_look, id, starting, under, (width, height))?;
+    let (first, second_half) = match hooks {
+        Some(h) => begin_stroke(h, brush, brush_look, id, starting, under, (width, height))?,
+        None => begin_stroke_native(brush, brush_look, id, starting, under, (width, height))?,
+    };
     Some(OutsideStroke { airbrush, store, style, second, first, second_half })
+}
+
+pub(crate) fn engine_stroke(
+    hooks: &Arc<Hooks>,
+    brush: &Brush,
+    tool: StrokeTool,
+    starting: Starting,
+    look: (bool, bool),
+    canvas: &mut procraft_gpu::Canvas,
+    gpu: &procraft_gpu::Gpu,
+    wait: bool,
+) -> Option<OutsideStroke> {
+    engine_stroke_opt(Some(hooks), brush, tool, starting, look, canvas, gpu, wait)
 }
 
 impl crate::State {
@@ -1656,7 +1780,7 @@ impl crate::State {
         first: Option<(f32, f32)>,
     ) -> Option<OutsideStroke> {
         brush.engine.as_ref()?;
-        let hooks = self.hooks.clone()?;
+        let hooks = self.hooks.clone();
         let starting = Starting {
             colour: self.color,
             secondary: self.secondary,
@@ -1681,11 +1805,16 @@ impl crate::State {
         let (canvas, gpu) = (self.canvas.as_mut()?, self.gpu.as_ref()?);
         // an engine wanting the colours under where the stroke starts reads the layer as it is now,
         // what is still to be laid on it laid first
-        if first.is_some() && look_of(&hooks, brush, false).is_some_and(|(l, _)| l.under_start > 0) {
+        let has_under = match hooks.as_ref() {
+            Some(h) => look_of(h, brush, false),
+            None => look_of_native(brush),
+        }
+        .is_some_and(|(l, _)| l.under_start > 0);
+        if first.is_some() && has_under {
             canvas.render(gpu, &mut self.doc, None);
         }
         // (never waiting for a look being made: this is the interface's thread)
-        let mut stroke = engine_stroke(&hooks, brush, tool.stroke_tool(), starting, look, canvas, gpu, false);
+        let mut stroke = engine_stroke_opt(hooks.as_ref(), brush, tool.stroke_tool(), starting, look, canvas, gpu, false);
         // a stroke of the pen's on the canvas is told the colours under the dabs it asks about
         if first.is_some() {
             self.engine_asking = stroke.as_ref().map(|o| o.first.asking()).unwrap_or_default();

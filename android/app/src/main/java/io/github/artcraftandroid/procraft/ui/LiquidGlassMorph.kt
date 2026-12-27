@@ -220,6 +220,7 @@ data class LiquidAnchorInfo(
     val screenRect: Rect,
     val cornerPx: Float,
     val tapXFraction: Float = 0.5f,
+    val tapYFraction: Float = 0.5f,
 )
 
 /**
@@ -235,17 +236,22 @@ class LiquidMorphHost {
     private val anchors = mutableStateMapOf<String, LiquidAnchorInfo>()
     private val activeProgress = mutableStateMapOf<String, Float>()
     private val takenOver = mutableStateMapOf<String, Boolean>()
+    private val expandingMap = mutableStateMapOf<String, Boolean>()
 
     fun updateAnchor(id: String, screenRect: Rect, cornerPx: Float) {
         val prev = anchors[id]
         val tapX = prev?.tapXFraction ?: 0.5f
+        val tapY = prev?.tapYFraction ?: 0.5f
         if (prev != null && prev.screenRect == screenRect && abs(prev.cornerPx - cornerPx) < 0.25f) return
-        anchors[id] = LiquidAnchorInfo(screenRect, cornerPx, tapX)
+        anchors[id] = LiquidAnchorInfo(screenRect, cornerPx, tapX, tapY)
     }
 
-    fun recordTap(id: String, tapXFraction: Float) {
+    fun recordTap(id: String, tapXFraction: Float, tapYFraction: Float = 0.5f) {
         val prev = anchors[id] ?: return
-        anchors[id] = prev.copy(tapXFraction = tapXFraction.coerceIn(0.06f, 0.94f))
+        anchors[id] = prev.copy(
+            tapXFraction = tapXFraction.coerceIn(0.06f, 0.94f),
+            tapYFraction = tapYFraction.coerceIn(0.06f, 0.94f),
+        )
     }
 
     fun removeAnchor(id: String) {
@@ -254,9 +260,10 @@ class LiquidMorphHost {
 
     fun anchorOf(id: String?): LiquidAnchorInfo? = id?.let { anchors[it] }
 
-    fun setMorphActive(id: String, progress: Float, active: Boolean) {
+    fun setMorphActive(id: String, progress: Float, active: Boolean, expanding: Boolean = false) {
         if (active) {
             if (takenOver[id] != true) takenOver[id] = true
+            if (expandingMap[id] != expanding) expandingMap[id] = expanding
             val prev = activeProgress[id]
             if (prev == null || abs(prev - progress) > 0.0005f) {
                 activeProgress[id] = progress
@@ -264,10 +271,13 @@ class LiquidMorphHost {
         } else {
             if (takenOver.containsKey(id)) takenOver.remove(id)
             if (activeProgress.containsKey(id)) activeProgress.remove(id)
+            if (expandingMap.containsKey(id)) expandingMap.remove(id)
         }
     }
 
     fun isTakenOver(id: String): Boolean = takenOver[id] == true
+
+    fun isExpanding(id: String): Boolean = expandingMap[id] == true
 
     fun progressOf(id: String): Float = activeProgress[id] ?: 0f
 }
@@ -323,11 +333,13 @@ data class LiquidMorphState(
     val glassAlpha: Float
         get() {
             val base = if (anchor != null) {
-                1f
+                // Instant full glass from Frame 0 on open; smooth handoff back to anchor bar on close
+                if (expanding) 1f else smoothstep(0.005f, 0.06f, progress)
             } else if (expanding) {
-                smoothstep(0f, 0.16f, progress)
+                // Unanchored popovers (numpad, menus) start visibly frosted immediately on Frame 0
+                lerpf(0.65f, 1f, smoothstep(0f, 0.10f, progress))
             } else {
-                smoothstep(0f, 0.28f, progress)
+                smoothstep(0f, 0.24f, progress)
             }
             return (base * alphaOverride).coerceIn(0f, 1f)
         }
@@ -420,8 +432,17 @@ data class LiquidMorphState(
             .coerceAtLeast(minOf(sH * 1.25f, minOf(tW, tH)))
         val orbW = orbSize
         val orbH = (orbSize * 1.06f).coerceAtMost(tH)
-        val orbCX = lerpf(tapX, tCX, 0.22f)
-        val orbCY = lerpf(sCY, tCY, 0.16f)
+        val isTallRail = anchor != null && sH > sW * 1.15f
+        val tapY = if (isTallRail) {
+            val yInset = minOf(sW * 0.5f, sH * 0.45f)
+            val yMin = src.top + yInset
+            val yMax = maxOf(yMin, src.bottom - yInset)
+            (src.top + sH * (anchor?.tapYFraction ?: origin.pivotFractionY).coerceIn(0f, 1f)).coerceIn(yMin, yMax)
+        } else {
+            sCY
+        }
+        val orbCX = lerpf(if (isTallRail) sCX else tapX, tCX, 0.22f)
+        val orbCY = lerpf(tapY, tCY, 0.16f)
 
         val hasWideSource = anchor != null && sW > orbW * 1.15f
         val toOrb = if (hasWideSource) smoothstep(0.00f, 0.34f, t) else smoothstep(0.00f, 0.18f, t)
@@ -575,11 +596,6 @@ fun rememberLiquidMorph(
                 vel[1] = 0f
             }
 
-            // Let first composition, layout, Popup attach, and onGloballyPositioned complete before ticking
-            if (freshOpen || switched) {
-                withFrameNanos { }
-            }
-
             val kp = spec.openStiffness
             val cp = 2f * spec.openDamping * sqrt(kp)
             val kPos = spec.posOpenStiffness
@@ -591,6 +607,23 @@ fun rememberLiquidMorph(
             var curVp = vel[0]
             var curVPosP = vel[1]
             var lastNs = withFrameNanos { it }
+            // Immediate first spring kick so the panel starts morphing on frame 1 with zero dead pause
+            if (freshOpen || switched) {
+                val kickDt = (0.012f / paceDiv).coerceIn(0.004f, 0.016f)
+                val subDt = kickDt * 0.25f
+                repeat(4) {
+                    val ap = kp * (1f - curP) - cp * curVp
+                    curVp += ap * subDt
+                    curP += curVp * subDt
+                    val aPos = kPos * (1f - curPosP) - cPos * curVPosP
+                    curVPosP += aPos * subDt
+                    curPosP += curVPosP * subDt
+                }
+                p = curP
+                posP = curPosP
+                vel[0] = curVp
+                vel[1] = curVPosP
+            }
 
             while (true) {
                 val nowNs = withFrameNanos { it }
@@ -735,6 +768,10 @@ fun LiquidMorphAnchor(
     val iconAlpha = if (!takenOver) 1f else (1f - smoothstep(0.02f, 0.16f, progress)).coerceIn(0f, 1f)
     val iconScale = if (!takenOver) 1f else lerpf(0.68f, 1f, iconAlpha)
     val tapX = host?.anchorOf(anchorId)?.tapXFraction ?: 0.5f
+    val tapY = host?.anchorOf(anchorId)?.tapYFraction ?: 0.5f
+    // Keep the anchor bar's Rust backdrop alive until the morphing panel's own glass is on screen
+    // AND restore it cleanly BEFORE the closing panel unmounts (eliminates 1-2 frame glass blink).
+    val barGlassTaken = takenOver && (host?.isExpanding(anchorId) == true || progress >= 0.055f)
 
     Box(
         modifier
@@ -756,13 +793,17 @@ fun LiquidMorphAnchor(
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
                         val down = event.changes.firstOrNull { it.pressed && !it.previousPressed }
-                        if (down != null && size.width > 0) {
-                            host?.recordTap(anchorId, down.position.x / size.width.toFloat())
+                        if (down != null && size.width > 0 && size.height > 0) {
+                            host?.recordTap(
+                                anchorId,
+                                down.position.x / size.width.toFloat(),
+                                down.position.y / size.height.toFloat(),
+                            )
                         }
                     }
                 }
             }
-            .then(glassSurface(if (takenOver) 0f else 1f)),
+            .then(glassSurface(if (barGlassTaken) 0f else 1f)),
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -770,7 +811,7 @@ fun LiquidMorphAnchor(
                 alpha = iconAlpha
                 scaleX = iconScale
                 scaleY = iconScale
-                transformOrigin = TransformOrigin(tapX, 0.5f)
+                transformOrigin = TransformOrigin(tapX, tapY)
             },
             contentAlignment = Alignment.Center,
             content = content,
@@ -1001,9 +1042,9 @@ fun LiquidGlassMorphContainer(
     val host = LocalLiquidMorphHost.current
     val morph = rememberLiquidMorph(expanded = expanded, triggerKey = if (expanded) (anchorId ?: true) else null, preset = preset)
     val active = morph.visible
-    LaunchedEffect(host, anchorId, active, morph.progress) {
+    LaunchedEffect(host, anchorId, active, morph.progress, morph.expanding) {
         if (host != null && anchorId != null) {
-            host.setMorphActive(anchorId, morph.progress, active)
+            host.setMorphActive(anchorId, morph.progress, active, morph.expanding)
         }
     }
     DisposableEffect(host, anchorId) {
@@ -1052,9 +1093,9 @@ fun LiquidGlassContextMenu(
     val host = LocalLiquidMorphHost.current
     val morph = rememberLiquidMorph(expanded = expanded, triggerKey = if (expanded) (anchorId ?: true) else null, preset = LiquidMorphPreset.CONTEXT_MENU)
     val active = morph.visible
-    LaunchedEffect(host, anchorId, active, morph.progress) {
+    LaunchedEffect(host, anchorId, active, morph.progress, morph.expanding) {
         if (host != null && anchorId != null) {
-            host.setMorphActive(anchorId, morph.progress, active)
+            host.setMorphActive(anchorId, morph.progress, active, morph.expanding)
         }
     }
     DisposableEffect(host, anchorId) {

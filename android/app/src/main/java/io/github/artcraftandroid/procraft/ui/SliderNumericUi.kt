@@ -100,28 +100,36 @@ fun SliderNumericUi(vm: CanvasViewModel) {
         ),
     ) {
         val width = NUMERIC_WIDTH.dp
-        val sideBarTop = io.github.artcraftandroid.procraft.core.sideBarFit(maxHeight.value, Pc.barShown.value, vm.sideBarCentre).top.dp
-
-        val rightHanded = vm.rightHanded
-        val sideBarWidth = Pc.SideBarWidth
-
-        val floatPadding = 16.dp
-        val percentageExtension = 30.dp
-        val gap = 12.dp
-
-        val left = if (rightHanded) {
-            maxWidth - sideBarWidth - floatPadding - gap - width
-        } else {
-            sideBarWidth + floatPadding + gap
-        }
-
-        val tapCenterY = with(density) { vm.sliderNumericPos.y.toDp() } + 9.dp
-        val at = sideBarTop + (percentageExtension * 6) + tapCenterY
-
         val height = tall ?: 384.dp
-        val top = (at - height / 2).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
+        val isBottomAnchored = vm.bottomInterface && vm.sliderNumericPos.x >= 0f
 
-        val origin = if (rightHanded) TransformOrigin(1f, 0.5f) else TransformOrigin(0f, 0.5f)
+        val left: Dp
+        val top: Dp
+        val origin: TransformOrigin
+        if (isBottomAnchored) {
+            val anchorX = with(density) { vm.sliderNumericPos.x.toDp() }
+            val anchorTopY = with(density) { vm.sliderNumericPos.y.toDp() }
+            left = (anchorX - width / 2).coerceIn(12.dp, (maxWidth - width - 12.dp).coerceAtLeast(12.dp))
+            top = (anchorTopY - height - 18.dp).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
+            val pivotX = ((anchorX - left) / width).coerceIn(0.12f, 0.88f)
+            origin = TransformOrigin(pivotX, 1f)
+        } else {
+            val sideBarTop = io.github.artcraftandroid.procraft.core.sideBarFit(maxHeight.value, Pc.barShown.value, vm.sideBarCentre).top.dp
+            val rightHanded = vm.rightHanded
+            val sideBarWidth = Pc.SideBarWidth
+            val floatPadding = 16.dp
+            val percentageExtension = 30.dp
+            val gap = 12.dp
+            left = if (rightHanded) {
+                maxWidth - sideBarWidth - floatPadding - gap - width
+            } else {
+                sideBarWidth + floatPadding + gap
+            }
+            val tapCenterY = with(density) { vm.sliderNumericPos.y.toDp() } + 9.dp
+            val at = sideBarTop + (percentageExtension * 6) + tapCenterY
+            top = (at - height / 2).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
+            origin = if (rightHanded) TransformOrigin(1f, 0.5f) else TransformOrigin(0f, 0.5f)
+        }
         val anchored = morph.withContext(anchorId = null, anchor = null, origin = origin, clampToTarget = false)
         val panelLook = PanelLook(
             alpha = anchored.glassAlpha,

@@ -731,6 +731,8 @@ impl CanvasSession {
         // first stroke
         if let Some(hooks) = st.hooks.clone() {
             crate::plugin_brushes::look_of(&hooks, st.brush(st.tool), false);
+        } else {
+            crate::plugin_brushes::look_of_native(st.brush(st.tool));
         }
         // version 2 plugins subscribed are told, once the canvas is let go
         let event = crate::plugin_host::PluginEvent::BrushChange;
@@ -1264,9 +1266,7 @@ impl CanvasSession {
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
         let layer = doc.current();
         canvas.wipe_layer(layer);
-        if let Some(hooks) = hooks
-            && let Some(drawn) = self.engine_preview(hooks, brush, gpu, canvas, doc)
-        {
+        if let Some(drawn) = self.engine_preview(hooks, brush, gpu, canvas, doc) {
             return Some(drawn);
         }
         let mut style = StrokeStyle::for_brush(brush, StrokeTool::Paint, [1.0, 1.0, 1.0], 1.0, false);
@@ -1345,7 +1345,7 @@ impl CanvasSession {
     /// draw it.
     fn engine_preview(
         &self,
-        hooks: &std::sync::Arc<crate::hooks::Hooks>,
+        hooks: Option<&std::sync::Arc<crate::hooks::Hooks>>,
         brush: &procraft_engine::brush::Brush,
         gpu: &procraft_gpu::Gpu,
         canvas: &mut Canvas,
@@ -1368,7 +1368,7 @@ impl CanvasSession {
         };
         // (drawn off the interface's threads, it waits for the look being made, showing none
         // meanwhile)
-        let o = crate::plugin_brushes::engine_stroke(
+        let o = crate::plugin_brushes::engine_stroke_opt(
             hooks,
             brush,
             StrokeTool::Paint,

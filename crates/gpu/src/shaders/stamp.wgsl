@@ -200,8 +200,14 @@ fn tip_colour(colour: vec3<f32>, t: vec4<f32>, strength: f32) -> vec3<f32> {
     var c = straight;
     if (su.tip_kind == 2u) {
         c = lightness_from(colour, straight.r, strength);
-    } else if (su.tip_kind != 1u) {
+    } else if (su.tip_kind == 3u) {
         c = mix(colour, su.secondary.rgb, straight.r);
+    } else if (su.tip_kind == 4u) {
+        // ibisPaint red-template tinting: neutral white (G/B) stays pure white even on black ink,
+        // while red ink (R - white) tints linearly to the stroke's colour.
+        let white = min(straight.g, straight.b);
+        let ink = max(straight.r - white, 0.0);
+        c = clamp(colour * ink + vec3<f32>(white), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return c;
 }
@@ -291,7 +297,8 @@ fn stamp_paint(i: StampOut) -> vec4<f32> {
         // the mip level that matches the quad's size on the canvas, along its narrower way
         // (a brush file's own image is bigger than the brush images, by as many levels)
         let side = f32(textureDimensions(shapes).x);
-        let lod = clamp(log2(0.5 * side / narrow_reach(r, i.fill)), 0.0, su.shape_lod_cap + log2(side / 256.0));
+        let tip_reach = select(narrow_reach(r, i.fill), r + QUAD_REACH, su.tip_kind == 1u || su.tip_kind == 4u);
+        let lod = clamp(log2(0.5 * side / tip_reach), 0.0, su.shape_lod_cap + log2(side / 256.0));
         let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
         var t = textureSampleLevel(shapes, shape_smp, uv, i.layer, lod);
         if (su.shape_sharp == 1u) {

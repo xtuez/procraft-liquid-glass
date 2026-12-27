@@ -75,6 +75,16 @@ import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.geometry.Size
 import androidx.compose.runtime.mutableIntStateOf
 import kotlin.math.roundToInt
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.cos
+import kotlin.math.sin
 
 private fun zLerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
@@ -1183,6 +1193,19 @@ private fun OpeningFlightCard(
     val layHdp = with(density) { (aspectH * fitK).coerceAtLeast(1f).toDp() }
     val winCenter = Offset(winW * 0.5f, winH * 0.5f)
 
+    if (z.artboardItems.size > 1) {
+        MultiArtboardOpeningFlight(
+            vm = vm,
+            z = z,
+            clock = clock,
+            rootOriginRef = rootOriginRef,
+            winW = winW,
+            winH = winH,
+            densityPx = densityPx,
+        )
+        return
+    }
+
     // Opening 3D Artwork Card (pure tilt, cached quantized RoundedCornerShape, zero peel)
     Box(
         Modifier
@@ -1441,6 +1464,21 @@ private fun ClosingFlightCard(
     val minParallelFade = remember(z.id) { floatArrayOf(z.minParallelFade) }
     val lastGoodCellRef = remember(z.id) { arrayOf(z.cell) }
 
+    if (z.artboardItems.size > 1) {
+        MultiArtboardClosingFlight(
+            vm = vm,
+            z = z,
+            clock = clock,
+            openBackdrop = openBackdrop,
+            rootOriginRef = rootOriginRef,
+            winW = winW,
+            winH = winH,
+            densityPx = densityPx,
+            closeRemFrac = closeRemFrac,
+        )
+        return
+    }
+
     // Closing 3D Artwork Card (pure tilt + elastic zoom-out 1.0 -> 0.5 -> 1.04 -> 1.0)
     Box(
         Modifier
@@ -1573,6 +1611,716 @@ private fun ClosingFlightCard(
                 contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+    }
+}
+
+// =========================================================================
+// Multi-Artboard Per-Thumbnail Flights (HyperOS Folder <-> World-Space)
+// =========================================================================
+
+private class TileBlurCache {
+    var lastRx: Float = -1f
+    var lastRy: Float = -1f
+    var effect: androidx.compose.ui.graphics.RenderEffect? = null
+
+    fun get(rx: Float, ry: Float): androidx.compose.ui.graphics.RenderEffect? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        if (rx <= 0.45f && ry <= 0.45f) {
+            lastRx = -1f
+            lastRy = -1f
+            effect = null
+            return null
+        }
+        val crx = rx.coerceIn(0.5f, 96f)
+        val cry = ry.coerceIn(0.5f, 96f)
+        if (effect != null && abs(crx - lastRx) < 0.45f && abs(cry - lastRy) < 0.45f) {
+            return effect
+        }
+        lastRx = crx
+        lastRy = cry
+        effect = RenderEffect.createBlurEffect(crx, cry, Shader.TileMode.DECAL).asComposeRenderEffect()
+        return effect
+    }
+}
+
+private fun hyperOsFolderTileRect(
+    folderRect: androidx.compose.ui.geometry.Rect,
+    totalCount: Int,
+    tileIndex: Int,
+    densityPx: Float,
+): Pair<androidx.compose.ui.geometry.Rect, Float> {
+    val cols = if (totalCount <= 4) 2 else 3
+    val pad = (if (cols == 2) 9f else 7f) * densityPx
+    val gap = (if (cols == 2) 7f else 4.5f) * densityPx
+    val corner = (if (cols == 2) 10f else 6.5f) * densityPx
+    val innerW = (folderRect.width - pad * 2f - gap * (cols - 1)).coerceAtLeast(1f)
+    val innerH = (folderRect.height - pad * 2f - gap * (cols - 1)).coerceAtLeast(1f)
+    val tileW = innerW / cols
+    val tileH = innerH / cols
+    val safeIdx = tileIndex.coerceIn(0, cols * cols - 1)
+    val row = safeIdx / cols
+    val col = safeIdx % cols
+    val l = folderRect.left + pad + col * (tileW + gap)
+    val t = folderRect.top + pad + row * (tileH + gap)
+    return androidx.compose.ui.geometry.Rect(l, t, l + tileW, t + tileH) to corner
+}
+
+private fun artboardWorldRect(
+    item: CanvasViewModel.ArtboardFlightItem,
+    activeItem: CanvasViewModel.ArtboardFlightItem,
+    activePlace: CanvasViewModel.CanvasPlace,
+): Triple<Offset, Float, Float> {
+    val activeW = activeItem.boardW.toFloat().coerceAtLeast(1f)
+    val zoom = (activePlace.size.width / activeW).coerceAtLeast(1e-4f)
+    val mSign = if (activePlace.mirrored) -1f else 1f
+    val cosA = cos(activePlace.angle)
+    val sinA = sin(activePlace.angle)
+    val dx = (item.boardX + item.boardW * 0.5f) - (activeItem.boardX + activeW * 0.5f)
+    val dy = (item.boardY + item.boardH * 0.5f) - (activeItem.boardY + activeItem.boardH * 0.5f)
+    val cx = activePlace.centre.x + (cosA * mSign * dx - sinA * dy) * zoom
+    val cy = activePlace.centre.y + (sinA * mSign * dx + cosA * dy) * zoom
+    return Triple(Offset(cx, cy), (item.boardW * zoom).coerceAtLeast(1f), (item.boardH * zoom).coerceAtLeast(1f))
+}
+
+private class SmoothTargetBlend(initial: CanvasViewModel.CanvasPlace) {
+    var target: CanvasViewModel.CanvasPlace = initial
+    var offCx: Float = 0f
+    var offCy: Float = 0f
+    var offW: Float = 0f
+    var offH: Float = 0f
+    var offAngle: Float = 0f
+    var blendStartT: Float = 0f
+
+    fun resolved(latest: CanvasViewModel.CanvasPlace, tNow: Float): CanvasViewModel.CanvasPlace {
+        if (latest !== target) {
+            val cur = sample(tNow)
+            offCx = cur.centre.x - latest.centre.x
+            offCy = cur.centre.y - latest.centre.y
+            offW = cur.size.width - latest.size.width
+            offH = cur.size.height - latest.size.height
+            var dA = cur.angle - latest.angle
+            while (dA > PI) dA -= (2.0 * PI).toFloat()
+            while (dA < -PI) dA += (2.0 * PI).toFloat()
+            offAngle = dA
+            blendStartT = tNow
+            target = latest
+        }
+        return sample(tNow)
+    }
+
+    private fun sample(tNow: Float): CanvasViewModel.CanvasPlace {
+        if (offCx == 0f && offCy == 0f && offW == 0f && offH == 0f && offAngle == 0f) return target
+        val endT = maxOf(blendStartT + 0.22f, 0.92f).coerceAtMost(0.98f)
+        val rem = 1f - zSmoothstep(blendStartT, endT, tNow)
+        if (rem <= 0.001f) {
+            offCx = 0f; offCy = 0f; offW = 0f; offH = 0f; offAngle = 0f
+            return target
+        }
+        return CanvasViewModel.CanvasPlace(
+            centre = Offset(target.centre.x + offCx * rem, target.centre.y + offCy * rem),
+            size = Size((target.size.width + offW * rem).coerceAtLeast(1f), (target.size.height + offH * rem).coerceAtLeast(1f)),
+            angle = target.angle + offAngle * rem,
+            mirrored = target.mirrored,
+        )
+    }
+}
+
+@Composable
+private fun MultiArtboardOpeningFlight(
+    vm: CanvasViewModel,
+    z: CanvasViewModel.GalleryZoom,
+    clock: FlightClock,
+    rootOriginRef: Array<Offset>,
+    winW: Float,
+    winH: Float,
+    densityPx: Float,
+) {
+    val items = z.artboardItems
+    val totalCount = z.artboardTotalCount.coerceAtLeast(items.size)
+    val activeItem = items.firstOrNull { it.isActive } ?: items.first()
+    val cols = if (totalCount <= 4) 2 else 3
+    val maxFolderSlots = cols * cols
+    val density = LocalDensity.current
+    val winCenter = Offset(winW * 0.5f, winH * 0.5f)
+    val startBgScale = bgScaleFor(z.startBgProgress)
+    val isLight = Pc.light
+    val folderBg = if (isLight) Color(0xD6DFE2E8) else Color(0xD42E3038)
+    val folderEdge = if (isLight) Color(0xAAFFFFFF) else Color(0x36FFFFFF)
+    val targetBlender = remember(z.id) { SmoothTargetBlend(z.canvas) }
+
+    // 1. HyperOS folder shell smoothly expands & fades away as individual artboard thumbnails fly out
+    val shellLayDp = with(density) { z.cell.width.coerceAtLeast(1f).toDp() }
+    val shellLayHDp = with(density) { z.cell.height.coerceAtLeast(1f).toDp() }
+    Box(
+        Modifier
+            .size(shellLayDp, shellLayHDp)
+            .zIndex(0.5f)
+            .graphicsLayer {
+                val t = clock.rawT.coerceIn(0f, 1f)
+                val u = OpenSizeGraph.transform(t)
+                val cardAlpha = (1f - clock.cardHandoff).coerceIn(0f, 1f)
+                val shellFade = (1f - zSmoothstep(0.03f, 0.34f, t)) * cardAlpha
+                alpha = shellFade
+                if (shellFade <= 0.004f) return@graphicsLayer
+                val orig = rootOriginRef[0]
+                val cell = z.cell.translate(-orig)
+                val startC = winCenter + (cell.center - winCenter) * startBgScale
+                val curScale = startBgScale * zLerp(1f, 1.42f, u)
+                scaleX = curScale
+                scaleY = curScale
+                translationX = startC.x - size.width * 0.5f
+                translationY = startC.y - size.height * 0.5f
+                transformOrigin = TransformOrigin.Center
+            },
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(20.dp))
+                .background(folderBg)
+                .border(1.dp, folderEdge, RoundedCornerShape(20.dp)),
+        )
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .size(22.dp)
+                .graphicsLayer {
+                    translationX = 4f * densityPx
+                    translationY = -4f * densityPx
+                }
+                .clip(CircleShape)
+                .background(Pc.Accent)
+                .border(1.2.dp, if (isLight) Color(0xF0FFFFFF) else Color(0xCC1A1B1E), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "$totalCount",
+                color = Color.White,
+                fontSize = if (totalCount >= 10) 9.5.sp else 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
+    }
+
+    // 2. Each artboard thumbnail zooms individually from its exact HyperOS grid slot to its world-space position
+    //    Non-active artboards immediately blur + fade to 25% if the landing view focuses on the active artboard!
+    val shownItems = remember(items, maxFolderSlots) {
+        items.filterIndexed { idx, it -> idx < maxFolderSlots || it.isActive }
+    }
+    for (item in shownItems) {
+        val ratio = (item.boardW.toFloat() / item.boardH.toFloat().coerceAtLeast(1f)).coerceIn(0.15f, 6f)
+        val baseSide = minOf(winW, winH) * 0.55f
+        val layW = (if (ratio >= 1f) baseSide else baseSide * ratio).coerceAtLeast(48f)
+        val layH = (if (ratio >= 1f) baseSide / ratio else baseSide).coerceAtLeast(48f)
+        val layWdp = with(density) { layW.toDp() }
+        val layHdp = with(density) { layH.toDp() }
+        val inFolderGrid = item.tileIndex < maxFolderSlots && items.indexOf(item) < maxFolderSlots
+        val blurCache = remember(z.id, item.boardId) { TileBlurCache() }
+
+        Box(
+            Modifier
+                .size(layWdp, layHdp)
+                .zIndex(if (item.isActive) 2f else 1f)
+                .graphicsLayer {
+                    val lw = size.width.coerceAtLeast(1f)
+                    val lh = size.height.coerceAtLeast(1f)
+                    val t = clock.rawT.coerceIn(0f, 1f)
+                    val uSize = OpenSizeGraph.transform(t)
+                    val uPos = OpenPosGraph.transform(t)
+                    val cardAlpha = (1f - clock.cardHandoff).coerceIn(0f, 1f)
+
+                    val orig = rootOriginRef[0]
+                    val folderLocal = z.cell.translate(-orig)
+                    val (tileRect, tileCornerPx) = hyperOsFolderTileRect(folderLocal, totalCount, item.tileIndex, densityPx)
+                    val startW = (tileRect.width * startBgScale).coerceAtLeast(1f)
+                    val startH = (tileRect.height * startBgScale).coerceAtLeast(1f)
+                    val startCenter = winCenter + (tileRect.center - winCenter) * startBgScale
+
+                    val resolvedPlace = targetBlender.resolved(z.canvas, t)
+                    val (rawEndCenter, endW, endH) = artboardWorldRect(item, activeItem, resolvedPlace)
+                    val endCenter = rawEndCenter - orig
+                    val endAngleDeg = Math.toDegrees(resolvedPlace.angle.toDouble()).toFloat()
+                    val endMirrorX = if (resolvedPlace.mirrored) -1f else 1f
+
+                    // Match CanvasCollectionOverlay focus blur right from the start of opening flight
+                    val targetFillRatio = maxOf(resolvedPlace.size.width / winW, resolvedPlace.size.height / winH)
+                    val targetBlurFactor = ((targetFillRatio - 0.58f) / 0.16f).coerceIn(0f, 1f)
+                    val curBlurFactor = if (!item.isActive && targetBlurFactor > 0.01f) {
+                        targetBlurFactor * zLerp(0.55f, 1f, zSmoothstep(0.0f, 0.28f, t))
+                    } else {
+                        0f
+                    }
+                    val focusAlphaMul = 1f - 0.75f * curBlurFactor
+                    val tileAlpha = (if (inFolderGrid) cardAlpha else cardAlpha * zSmoothstep(0.12f, 0.52f, t)) * focusAlphaMul
+                    alpha = tileAlpha
+
+                    val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
+                    val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
+                    val curCenter = lerp(startCenter, endCenter, uPos)
+
+                    val tiltBell = smoothThreeKeyBell(t, peakT = TILT_PEAK_T)
+                    val nx = ((tileRect.center.x - winW * 0.5f) / (winW * 0.5f)).coerceIn(-1f, 1f)
+                    val ny = ((tileRect.center.y - winH * 0.5f) / (winH * 0.5f)).coerceIn(-1f, 1f)
+                    val rotX = ny * (OPEN_TILT_X_DEG * 0.45f) * tiltBell
+                    val rotY = -nx * (OPEN_TILT_Y_DEG * 0.45f) * tiltBell
+                    val drawAngleDeg = zLerp(0f, endAngleDeg, uSize)
+                    val mirrorScaleX = zLerp(1f, endMirrorX, uSize)
+                    val screenCornerPx = zLerp(tileCornerPx * startBgScale, 0f, zSmoothstep(0.20f, 0.90f, t))
+
+                    if (item.isActive) {
+                        val lp = z.livePose
+                        lp.centerX = curCenter.x
+                        lp.centerY = curCenter.y
+                        lp.width = cardW
+                        lp.height = cardH
+                        lp.rotX = rotX
+                        lp.rotY = rotY
+                        lp.rotZ = drawAngleDeg
+                        lp.cornerPx = screenCornerPx
+                        lp.mirrorX = mirrorScaleX
+                        lp.bgProgress = vm.zoomBgProgress
+                        lp.valid = true
+                    }
+
+                    if (tileAlpha <= 0.004f) {
+                        renderEffect = null
+                        return@graphicsLayer
+                    }
+
+                    val sx = (cardW / lw).coerceAtLeast(0.01f)
+                    val sy = (cardH / lh).coerceAtLeast(0.01f)
+                    val screenBlurPx = curBlurFactor * 12f * densityPx
+
+                    scaleX = sx * mirrorScaleX
+                    scaleY = sy
+                    translationX = curCenter.x - lw * 0.5f
+                    translationY = curCenter.y - lh * 0.5f
+                    rotationX = rotX
+                    rotationY = rotY
+                    rotationZ = drawAngleDeg
+                    cameraDistance = WIDE_CAMERA_DISTANCE * this.density
+                    transformOrigin = TransformOrigin.Center
+                    renderEffect = if (screenBlurPx > 0.4f) {
+                        blurCache.get(screenBlurPx / sx, screenBlurPx / sy)
+                    } else {
+                        null
+                    }
+                    clip = false
+                },
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val lw = size.width.coerceAtLeast(1f)
+                        val lh = size.height.coerceAtLeast(1f)
+                        val t = clock.rawT.coerceIn(0f, 1f)
+                        val uSize = OpenSizeGraph.transform(t)
+                        val orig = rootOriginRef[0]
+                        val folderLocal = z.cell.translate(-orig)
+                        val (tileRect, tileCornerPx) = hyperOsFolderTileRect(folderLocal, totalCount, item.tileIndex, densityPx)
+                        val startW = (tileRect.width * startBgScale).coerceAtLeast(1f)
+                        val startH = (tileRect.height * startBgScale).coerceAtLeast(1f)
+                        val resolvedPlace = targetBlender.resolved(z.canvas, t)
+                        val (_, endW, endH) = artboardWorldRect(item, activeItem, resolvedPlace)
+                        val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
+                        val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
+                        val avgScale = ((cardW / lw) + (cardH / lh)) * 0.5f
+                        val screenCornerPx = zLerp(tileCornerPx * startBgScale, 0f, zSmoothstep(0.20f, 0.90f, t))
+                        val localCornerPx = (screenCornerPx / avgScale.coerceAtLeast(0.01f)).coerceIn(0f, minOf(lw, lh) * 0.48f)
+                        val shouldClip = localCornerPx > 0.8f
+                        clip = shouldClip
+                        if (shouldClip) shape = CornerShapeCache.get(localCornerPx)
+                    }
+                    .background(Color.White),
+            ) {
+                val pic = item.picture
+                if (pic != null) {
+                    val painter = remember(pic) { BitmapPainter(pic, filterQuality = FilterQuality.Medium) }
+                    Image(
+                        painter = painter,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val lw = size.width.coerceAtLeast(1f)
+                                val lh = size.height.coerceAtLeast(1f)
+                                val t = clock.rawT.coerceIn(0f, 1f)
+                                val uSize = OpenSizeGraph.transform(t)
+                                val orig = rootOriginRef[0]
+                                val folderLocal = z.cell.translate(-orig)
+                                val (tileRect, _) = hyperOsFolderTileRect(folderLocal, totalCount, item.tileIndex, densityPx)
+                                val startW = (tileRect.width * startBgScale).coerceAtLeast(1f)
+                                val startH = (tileRect.height * startBgScale).coerceAtLeast(1f)
+                                val resolvedPlace = targetBlender.resolved(z.canvas, t)
+                                val (_, endW, endH) = artboardWorldRect(item, activeItem, resolvedPlace)
+                                val cardW = zLerp(startW, endW, uSize).coerceAtLeast(1f)
+                                val cardH = zLerp(startH, endH, uSize).coerceAtLeast(1f)
+                                val sx = (cardW / lw).coerceAtLeast(0.01f)
+                                val sy = (cardH / lh).coerceAtLeast(0.01f)
+                                val u = maxOf(sx, sy)
+                                scaleX = u / sx
+                                scaleY = u / sy
+                                transformOrigin = TransformOrigin.Center
+                            },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MultiArtboardClosingFlight(
+    vm: CanvasViewModel,
+    z: CanvasViewModel.GalleryZoom,
+    clock: FlightClock,
+    openBackdrop: OpenBackdropState,
+    rootOriginRef: Array<Offset>,
+    winW: Float,
+    winH: Float,
+    densityPx: Float,
+    closeRemFrac: Float,
+) {
+    val items = z.artboardItems
+    val totalCount = z.artboardTotalCount.coerceAtLeast(items.size)
+    val activeItem = items.firstOrNull { it.isActive } ?: items.first()
+    val cols = if (totalCount <= 4) 2 else 3
+    val maxFolderSlots = cols * cols
+    val density = LocalDensity.current
+    val winCenter = Offset(winW * 0.5f, winH * 0.5f)
+    val isLight = Pc.light
+    val folderBg = if (isLight) Color(0xD6DFE2E8) else Color(0xD42E3038)
+    val folderEdge = if (isLight) Color(0xAAFFFFFF) else Color(0x36FFFFFF)
+    val minParallelFade = remember(z.id) { floatArrayOf(z.minParallelFade) }
+    val lastGoodCellRef = remember(z.id) { arrayOf(z.cell) }
+    val interruptedT = z.interruptFromOpenT
+
+    fun liveFolderRect(orig: Offset): androidx.compose.ui.geometry.Rect {
+        val sameStack = vm.openStack?.dir?.path == z.fromStackPath
+        val visKey = "${z.fromStackPath.orEmpty()}|${z.folderName.orEmpty()}"
+        val rawCell = if (vm.screen == Screen.GALLERY && sameStack && z.folderName != null && visKey in vm.visibleThumbKeys) {
+            val updated = vm.thumbAt[z.folderName]
+                ?: vm.thumbBoxAt[z.folderName]?.let { fittedIn(it, 1f) }
+                ?: lastGoodCellRef[0]
+            lastGoodCellRef[0] = updated
+            updated
+        } else {
+            lastGoodCellRef[0]
+        }
+        return rawCell.translate(-orig)
+    }
+
+    // 1. HyperOS folder shell fades in smoothly behind the landing artboard tiles
+    val shellLayDp = with(density) { z.cell.width.coerceAtLeast(1f).toDp() }
+    val shellLayHDp = with(density) { z.cell.height.coerceAtLeast(1f).toDp() }
+    Box(
+        Modifier
+            .size(shellLayDp, shellLayHDp)
+            .zIndex(0.5f)
+            .graphicsLayer {
+                val t = clock.rawT.coerceIn(0f, 1f)
+                val rawParallelFade = if (openBackdrop.ownerId != -1L) (1f - zSmoothstep(0.28f, 0.98f, openBackdrop.backdropFade)).coerceIn(0f, 1f) else minParallelFade[0]
+                val parallelFade = minOf(minParallelFade[0], rawParallelFade)
+                minParallelFade[0] = parallelFade
+                z.minParallelFade = parallelFade
+                val alphaNow = parallelFade * clock.dismissAlpha
+                val shellFade = zSmoothstep(0.14f, 0.56f, t) * alphaNow
+                alpha = shellFade
+                if (shellFade <= 0.004f) return@graphicsLayer
+
+                val orig = rootOriginRef[0]
+                val folderLocal = liveFolderRect(orig)
+                val liveBgScale = bgScaleFor(vm.zoomBgProgress)
+                val cellW = (folderLocal.width * liveBgScale).coerceAtLeast(1f)
+                val cellH = (folderLocal.height * liveBgScale).coerceAtLeast(1f)
+                val cellCenter = winCenter + (folderLocal.center - winCenter) * liveBgScale
+                val fromShellW = cellW * 1.38f
+                val fromShellH = cellH * 1.38f
+                val (curW, curH) = closeElasticSize(t, fromShellW, fromShellH, cellW, cellH, closeElasticDepth(fromShellW, fromShellH, cellW, cellH, interruptedT >= 0f))
+                scaleX = curW / size.width.coerceAtLeast(1f)
+                scaleY = curH / size.height.coerceAtLeast(1f)
+                translationX = cellCenter.x - size.width * 0.5f
+                translationY = cellCenter.y - size.height * 0.5f
+                transformOrigin = TransformOrigin.Center
+            },
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(20.dp))
+                .background(folderBg)
+                .border(1.dp, folderEdge, RoundedCornerShape(20.dp)),
+        )
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .size(22.dp)
+                .graphicsLayer {
+                    translationX = 4f * densityPx
+                    translationY = -4f * densityPx
+                }
+                .clip(CircleShape)
+                .background(Pc.Accent)
+                .border(1.2.dp, if (isLight) Color(0xF0FFFFFF) else Color(0xCC1A1B1E), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "$totalCount",
+                color = Color.White,
+                fontSize = if (totalCount >= 10) 9.5.sp else 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
+    }
+
+    // 2. Each artboard flies individually from its live world-space position straight back into its own grid tile slot
+    val shownItems = remember(items, maxFolderSlots) {
+        items.filterIndexed { idx, it -> idx < maxFolderSlots || it.isActive }
+    }
+    val startCanvasAngleDeg = Math.toDegrees(z.canvas.angle.toDouble()).toFloat()
+    val startMirrorX = if (z.canvas.mirrored) -1f else 1f
+    val startBgScale = bgScaleFor(z.startBgProgress)
+    val startFillRatio = maxOf(z.canvas.size.width / winW, z.canvas.size.height / winH)
+    val baseStartBlur = ((startFillRatio - 0.58f) / 0.16f).coerceIn(0f, 1f)
+
+    for (item in shownItems) {
+        val ratio = (item.boardW.toFloat() / item.boardH.toFloat().coerceAtLeast(1f)).coerceIn(0.15f, 6f)
+        val baseSide = minOf(winW, winH) * 0.55f
+        val layW = (if (ratio >= 1f) baseSide else baseSide * ratio).coerceAtLeast(48f)
+        val layH = (if (ratio >= 1f) baseSide / ratio else baseSide).coerceAtLeast(48f)
+        val layWdp = with(density) { layW.toDp() }
+        val layHdp = with(density) { layH.toDp() }
+        val inFolderGrid = item.tileIndex < maxFolderSlots && items.indexOf(item) < maxFolderSlots
+        val blurCache = remember(z.id, item.boardId) { TileBlurCache() }
+
+        Box(
+            Modifier
+                .size(layWdp, layHdp)
+                .zIndex(if (item.isActive) 2f else 1f)
+                .graphicsLayer {
+                    val lw = size.width.coerceAtLeast(1f)
+                    val lh = size.height.coerceAtLeast(1f)
+                    val t = clock.rawT.coerceIn(0f, 1f)
+                    val ePhase = closeElasticProgress(t)
+                    val uSize = 1f - ePhase
+                    val rawParallelFade = if (openBackdrop.ownerId != -1L) (1f - zSmoothstep(0.28f, 0.98f, openBackdrop.backdropFade)).coerceIn(0f, 1f) else minParallelFade[0]
+                    val parallelFade = minOf(minParallelFade[0], rawParallelFade)
+                    minParallelFade[0] = parallelFade
+                    z.minParallelFade = parallelFade
+                    val baseAlpha = parallelFade * clock.dismissAlpha
+
+                    val curBlurFactor = if (!item.isActive && baseStartBlur > 0.01f) {
+                        val initMul = if (interruptedT >= 0f) zLerp(0.55f, 1f, zSmoothstep(0.0f, 0.28f, interruptedT)) else 1f
+                        baseStartBlur * initMul * (1f - zSmoothstep(0.08f, 0.52f, t))
+                    } else {
+                        0f
+                    }
+                    val focusAlphaMul = 1f - 0.75f * curBlurFactor
+                    val alphaNow = (if (inFolderGrid) baseAlpha else baseAlpha * (1f - zSmoothstep(0.10f, 0.50f, t))) * focusAlphaMul
+                    alpha = alphaNow
+
+                    val orig = rootOriginRef[0]
+                    val folderLocal = liveFolderRect(orig)
+                    val (tileRect, tileCornerPx) = hyperOsFolderTileRect(folderLocal, totalCount, item.tileIndex, densityPx)
+                    val liveBgScale = bgScaleFor(vm.zoomBgProgress)
+                    val cellW = (tileRect.width * liveBgScale).coerceAtLeast(1f)
+                    val cellH = (tileRect.height * liveBgScale).coerceAtLeast(1f)
+                    val cellCenter = winCenter + (tileRect.center - winCenter) * liveBgScale
+
+                    val (rawWorldCenter, worldW, worldH) = artboardWorldRect(item, activeItem, z.canvas)
+                    val worldCenter = rawWorldCenter - orig
+
+                    val fromCenter: Offset
+                    val fromW: Float
+                    val fromH: Float
+                    val fromAngleDeg: Float
+                    val fromCornerPx: Float
+                    val fromMirrorX: Float
+                    if (interruptedT >= 0f) {
+                        val openUSize = OpenSizeGraph.transform(interruptedT.coerceIn(0f, 1f))
+                        val openUPos = OpenPosGraph.transform(interruptedT.coerceIn(0f, 1f))
+                        val initFolderLocal = z.cell.translate(-orig)
+                        val (initTileRect, initTileCorner) = hyperOsFolderTileRect(initFolderLocal, totalCount, item.tileIndex, densityPx)
+                        val initStartC = winCenter + (initTileRect.center - winCenter) * startBgScale
+                        fromCenter = lerp(initStartC, worldCenter, openUPos)
+                        fromW = zLerp(initTileRect.width * startBgScale, worldW, openUSize).coerceAtLeast(1f)
+                        fromH = zLerp(initTileRect.height * startBgScale, worldH, openUSize).coerceAtLeast(1f)
+                        fromAngleDeg = zLerp(0f, startCanvasAngleDeg, openUSize)
+                        fromCornerPx = zLerp(initTileCorner * startBgScale, 0f, zSmoothstep(0.20f, 0.90f, interruptedT))
+                        fromMirrorX = zLerp(1f, startMirrorX, openUSize)
+                    } else {
+                        fromCenter = worldCenter
+                        fromW = worldW
+                        fromH = worldH
+                        fromAngleDeg = startCanvasAngleDeg
+                        fromCornerPx = 0f
+                        fromMirrorX = startMirrorX
+                    }
+
+                    val (cardW, cardH) = closeElasticSize(
+                        t,
+                        fromW,
+                        fromH,
+                        cellW,
+                        cellH,
+                        closeElasticDepth(fromW, fromH, cellW, cellH, interruptedT >= 0f),
+                    )
+                    val curCenter = lerp(fromCenter, cellCenter, ePhase)
+                    val sizeRatio = (cardW / cellW.coerceAtLeast(1f)).coerceIn(0.45f, 1f)
+
+                    val tiltBell = smoothThreeKeyBell(t, peakT = TILT_PEAK_T)
+                    val nx = ((tileRect.center.x - winW * 0.5f) / (winW * 0.5f)).coerceIn(-1f, 1f)
+                    val ny = ((tileRect.center.y - winH * 0.5f) / (winH * 0.5f)).coerceIn(-1f, 1f)
+                    val tiltMul = if (interruptedT >= 0f) 0.35f * closeRemFrac else 0.45f
+                    val rotX = -ny * (CLOSE_TILT_X_DEG * tiltMul) * tiltBell
+                    val rotY = nx * (CLOSE_TILT_Y_DEG * tiltMul) * tiltBell
+                    val drawAngleDeg = zLerp(0f, fromAngleDeg, uSize)
+                    val mirrorScaleX = zLerp(1f, fromMirrorX, uSize)
+                    val screenCornerPx = zLerp(fromCornerPx, tileCornerPx * liveBgScale, zSmoothstep(0.05f, 0.55f, t)) * sizeRatio
+
+                    if (item.isActive) {
+                        val lp = z.livePose
+                        lp.centerX = curCenter.x
+                        lp.centerY = curCenter.y
+                        lp.width = cardW
+                        lp.height = cardH
+                        lp.rotX = rotX
+                        lp.rotY = rotY
+                        lp.rotZ = drawAngleDeg
+                        lp.cornerPx = screenCornerPx
+                        lp.mirrorX = mirrorScaleX
+                        lp.bgProgress = vm.zoomBgProgress
+                        lp.valid = true
+                    }
+
+                    if (alphaNow <= 0.004f) {
+                        renderEffect = null
+                        return@graphicsLayer
+                    }
+
+                    val sx = (cardW / lw).coerceAtLeast(0.01f)
+                    val sy = (cardH / lh).coerceAtLeast(0.01f)
+                    val screenBlurPx = curBlurFactor * 12f * densityPx
+
+                    scaleX = sx * mirrorScaleX
+                    scaleY = sy
+                    translationX = curCenter.x - lw * 0.5f
+                    translationY = curCenter.y - lh * 0.5f
+                    rotationX = rotX
+                    rotationY = rotY
+                    rotationZ = drawAngleDeg
+                    cameraDistance = WIDE_CAMERA_DISTANCE * this.density
+                    transformOrigin = TransformOrigin.Center
+                    renderEffect = if (screenBlurPx > 0.4f) {
+                        blurCache.get(screenBlurPx / sx, screenBlurPx / sy)
+                    } else {
+                        null
+                    }
+                    clip = false
+                },
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val lw = size.width.coerceAtLeast(1f)
+                        val lh = size.height.coerceAtLeast(1f)
+                        val t = clock.rawT.coerceIn(0f, 1f)
+                        val orig = rootOriginRef[0]
+                        val folderLocal = liveFolderRect(orig)
+                        val (tileRect, tileCornerPx) = hyperOsFolderTileRect(folderLocal, totalCount, item.tileIndex, densityPx)
+                        val liveBgScale = bgScaleFor(vm.zoomBgProgress)
+                        val cellW = (tileRect.width * liveBgScale).coerceAtLeast(1f)
+                        val cellH = (tileRect.height * liveBgScale).coerceAtLeast(1f)
+                        val (_, worldW, worldH) = artboardWorldRect(item, activeItem, z.canvas)
+                        val fromW: Float
+                        val fromH: Float
+                        val fromCornerPx: Float
+                        if (interruptedT >= 0f) {
+                            val openUSize = OpenSizeGraph.transform(interruptedT.coerceIn(0f, 1f))
+                            val initFolderLocal = z.cell.translate(-orig)
+                            val (initTileRect, initTileCorner) = hyperOsFolderTileRect(initFolderLocal, totalCount, item.tileIndex, densityPx)
+                            fromW = zLerp(initTileRect.width * startBgScale, worldW, openUSize).coerceAtLeast(1f)
+                            fromH = zLerp(initTileRect.height * startBgScale, worldH, openUSize).coerceAtLeast(1f)
+                            fromCornerPx = zLerp(initTileCorner * startBgScale, 0f, zSmoothstep(0.20f, 0.90f, interruptedT))
+                        } else {
+                            fromW = worldW
+                            fromH = worldH
+                            fromCornerPx = 0f
+                        }
+                        val (cardW, cardH) = closeElasticSize(
+                            t,
+                            fromW,
+                            fromH,
+                            cellW,
+                            cellH,
+                            closeElasticDepth(fromW, fromH, cellW, cellH, interruptedT >= 0f),
+                        )
+                        val sizeRatio = (cardW / cellW.coerceAtLeast(1f)).coerceIn(0.45f, 1f)
+                        val screenCornerPx = zLerp(fromCornerPx, tileCornerPx * liveBgScale, zSmoothstep(0.05f, 0.55f, t)) * sizeRatio
+                        val avgScale = ((cardW / lw) + (cardH / lh)) * 0.5f
+                        val localCornerPx = (screenCornerPx / avgScale.coerceAtLeast(0.01f)).coerceIn(0f, minOf(lw, lh) * 0.48f)
+                        val shouldClip = localCornerPx > 0.8f
+                        clip = shouldClip
+                        if (shouldClip) shape = CornerShapeCache.get(localCornerPx)
+                    }
+                    .background(Color.White),
+            ) {
+                val pic = item.picture
+                if (pic != null) {
+                    val painter = remember(pic) { BitmapPainter(pic, filterQuality = FilterQuality.Medium) }
+                    Image(
+                        painter = painter,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val lw = size.width.coerceAtLeast(1f)
+                                val lh = size.height.coerceAtLeast(1f)
+                                val t = clock.rawT.coerceIn(0f, 1f)
+                                val orig = rootOriginRef[0]
+                                val folderLocal = liveFolderRect(orig)
+                                val (tileRect, _) = hyperOsFolderTileRect(folderLocal, totalCount, item.tileIndex, densityPx)
+                                val liveBgScale = bgScaleFor(vm.zoomBgProgress)
+                                val cellW = (tileRect.width * liveBgScale).coerceAtLeast(1f)
+                                val cellH = (tileRect.height * liveBgScale).coerceAtLeast(1f)
+                                val (_, worldW, worldH) = artboardWorldRect(item, activeItem, z.canvas)
+                                val fromW: Float
+                                val fromH: Float
+                                if (interruptedT >= 0f) {
+                                    val openUSize = OpenSizeGraph.transform(interruptedT.coerceIn(0f, 1f))
+                                    val initFolderLocal = z.cell.translate(-orig)
+                                    val (initTileRect, _) = hyperOsFolderTileRect(initFolderLocal, totalCount, item.tileIndex, densityPx)
+                                    fromW = zLerp(initTileRect.width * startBgScale, worldW, openUSize).coerceAtLeast(1f)
+                                    fromH = zLerp(initTileRect.height * startBgScale, worldH, openUSize).coerceAtLeast(1f)
+                                } else {
+                                    fromW = worldW
+                                    fromH = worldH
+                                }
+                                val (cardW, cardH) = closeElasticSize(
+                                    t,
+                                    fromW,
+                                    fromH,
+                                    cellW,
+                                    cellH,
+                                    closeElasticDepth(fromW, fromH, cellW, cellH, interruptedT >= 0f),
+                                )
+                                val sx = (cardW / lw).coerceAtLeast(0.01f)
+                                val sy = (cardH / lh).coerceAtLeast(0.01f)
+                                val u = maxOf(sx, sy)
+                                scaleX = u / sx
+                                scaleY = u / sy
+                                transformOrigin = TransformOrigin.Center
+                            },
+                    )
+                }
+            }
         }
     }
 }

@@ -153,17 +153,18 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
-    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
+    // Frosted Liquid Glass v3: wider 15.5 dp stretched edge refraction
+    float bezel = max(min(15.5 * uDensity, minHalf * 0.72), 4.5 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
-    float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
-    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
+    float uCurve = uEdge * sqrt(max(uEdge, 0.0));
+    float bend = (uCurve * 1.15) / sqrt(max(1.0 - uEdge * uEdge * 0.94, 0.06));
+    float refractAmp = min(22.5 * uDensity, minHalf * 0.92);
+    float refractPx = refractAmp * clamp(bend, 0.0, 3.4);
     float2 warpedPos = fragCoord - n2d * refractPx;
 
-    // 13-tap light Gaussian (~2.2 pt) so curved refraction stays clearly visible
-    float s = max(2.2 * uDensity, 1.5);
+    // 13-tap frosted Gaussian (~4.2 dp) for richer frost with stretched edge refraction
+    float s = max(4.2 * uDensity, 2.8);
     float r1 = 0.62 * s;
     float r2 = 1.45 * s;
     float r2d = 1.025 * s;
@@ -190,28 +191,28 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
 
-    // Keep underlying colors vivid and clear behind the glass
+    // Keep underlying colors vibrant as they diffuse through the frosted glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.28, 1.18, uIsLight);
+    float satBoost = mix(1.22, 1.16, uIsLight);
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
-    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
-    float tintAmt = mix(0.26, 0.23, uIsLight);
+    // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
+    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
-    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    // Readability & frost diffusion guard on high-contrast backgrounds
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
-        float glare = smoothstep(0.66, 0.96, postLuma);
-        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+        float glare = smoothstep(0.62, 0.95, postLuma);
+        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
     } else {
-        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
-        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+        float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
     }
 
-    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
-    float rimW = max(2.2 * uDensity, 2.0);
+    // Crisp frosted bevel catchlight + wider luminous meniscus glow
+    float rimW = max(2.4 * uDensity, 2.2);
     float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
     float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
     float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
@@ -220,10 +221,10 @@ half4 main(float2 fragCoord) {
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
-        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
-    float fresnelRing = mix(0.14, 0.20, uIsLight);
-    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
+    float dirSpec = dKey * dKey * mix(0.46, 0.44, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.22, uIsLight);
+    float fresnelRing = mix(0.15, 0.24, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.26 + mix(0.032, 0.062, uIsLight)) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * finalAlpha), half(finalAlpha));

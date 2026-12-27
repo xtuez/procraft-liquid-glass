@@ -755,16 +755,33 @@ pub fn read_ibis_qr_files(
         return None;
     }
 
-    let brushes: Vec<Brush> = ibis_list.iter().map(ibis_brush).collect();
+    let brushes: Vec<Brush> = seen_codes
+        .iter()
+        .zip(&ibis_list)
+        .map(|(raw_code, parsed)| {
+            let mut b = ibis_brush(parsed);
+            if let Some((version, chunk)) = procraft_engine::ibis::unpack_code(raw_code) {
+                let mut rec = crate::plugin_layers::Record::default();
+                rec.field(1, &version.to_le_bytes()).field(2, &chunk);
+                b.engine = Some(procraft_engine::brush::OutsideBrush {
+                    engine: "io.github.artcraftandroid.ibis-brushes.ibis".to_owned(),
+                    data: rec.bytes().into(),
+                });
+            }
+            b
+        })
+        .collect();
     let count = brushes.len();
     let head = if count == 1 {
         crate::tr("1 ibisPaint brush imported from QR.").to_owned()
     } else {
         crate::trf("{0} ibisPaint brushes imported from QR.", &[("0", &count)])
     };
-    let notice = match ibis_note(&ibis_list) {
-        Some(extra) => format!("{head} {extra}"),
-        None => head,
+    let missing_pat = crate::ibis_native::missing_pattern_count(&ibis_list);
+    let notice = if missing_pat > 0 {
+        format!("{head} ({missing_pat} use custom pattern not stored in QR)")
+    } else {
+        head
     };
     reading.told(Some((None, notice)));
 
@@ -776,6 +793,28 @@ pub fn read_ibis_qr_files(
     // `file: None` bypasses WASM brush engine plugins completely (100% built-in).
     let read = ReadBrushes::Set { name: chosen_name, brushes, file: None, note: None };
     Some(std::sync::Arc::new(BrushesRead(std::sync::Mutex::new(Some(read)))))
+}
+
+#[uniffi::export]
+pub fn set_ibis_pattern_folder(path: String) {
+    crate::ibis_native::set_custom_pattern_dir(path);
+}
+
+#[uniffi::export]
+pub fn missing_ibis_patterns_in_qr(paths: Vec<String>) -> Vec<String> {
+    let mut parsed = Vec::new();
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(img) = image::load_from_memory(&bytes) else { continue };
+        let grey = img.to_luma8();
+        let (w, h) = (grey.width() as usize, grey.height() as usize);
+        for code in procraft_engine::ibis::read_picture_codes(w, h, grey.as_raw()) {
+            if let Some(b) = procraft_engine::ibis::read_code(&code) {
+                parsed.push(b);
+            }
+        }
+    }
+    crate::ibis_native::missing_digests(&parsed)
 }
 
 
@@ -1212,8 +1251,30 @@ const IBIS_UNNAMED: &str = crate::message!("Untitled Brush");
 fn ibis_brushes(bytes: &[u8]) -> Option<(Vec<Brush>, Option<String>)> {
     let (w, h, channels, pixels) = decode_picture(bytes)?;
     let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
-    let brushes = procraft_engine::ibis::read_picture(w, h, &grey);
-    (!brushes.is_empty()).then(|| (brushes.iter().map(ibis_brush).collect(), ibis_note(&brushes)))
+    let codes = procraft_engine::ibis::read_picture_codes(w, h, &grey);
+    let pairs: Vec<(Vec<u8>, procraft_engine::ibis::IbisBrush)> = codes
+        .into_iter()
+        .filter_map(|raw| procraft_engine::ibis::read_code(&raw).map(|parsed| (raw, parsed)))
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let brushes: Vec<Brush> = pairs
+        .iter()
+        .map(|(raw, parsed)| {
+            let mut b = ibis_brush(parsed);
+            if let Some((version, chunk)) = procraft_engine::ibis::unpack_code(raw) {
+                let mut rec = crate::plugin_layers::Record::default();
+                rec.field(1, &version.to_le_bytes()).field(2, &chunk);
+                b.engine = Some(procraft_engine::brush::OutsideBrush {
+                    engine: crate::ibis_native::ENGINE_KEY.to_owned(),
+                    data: rec.bytes().into(),
+                });
+            }
+            b
+        })
+        .collect();
+    Some((brushes, None))
 }
 
 /// What of an ibisPaint brush our engine doesn't draw, as its plugin does, in plain words: its type

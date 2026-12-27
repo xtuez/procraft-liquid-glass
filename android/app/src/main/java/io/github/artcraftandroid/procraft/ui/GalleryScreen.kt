@@ -1985,17 +1985,18 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
-    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
+    // Frosted Liquid Glass v3: wider 15.5 dp stretched edge refraction
+    float bezel = max(min(15.5 * uDensity, minHalf * 0.72), 4.5 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
-    float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
-    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
+    float uCurve = uEdge * sqrt(max(uEdge, 0.0));
+    float bend = (uCurve * 1.15) / sqrt(max(1.0 - uEdge * uEdge * 0.94, 0.06));
+    float refractAmp = min(22.5 * uDensity, minHalf * 0.92);
+    float refractPx = refractAmp * clamp(bend, 0.0, 3.4);
     float2 warpedPos = fragCoord - n2d * refractPx;
 
-    // 13-tap light Gaussian blur so curved refraction pops cleanly
-    float s = max(2.6 * uDensity, 1.8);
+    // Input is hardware pre-blurred via RenderEffect.createBlurEffect (~6.8 dp); subtle 0.85 dp finish pass
+    float s = max(0.85 * uDensity, 0.8);
     float r1 = 0.62 * s;
     float r2 = 1.45 * s;
     float r2d = 1.025 * s;
@@ -2022,28 +2023,28 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(imgAlpha, 0.001);
 
-    // Keep underlying colors vivid and clear behind the glass
+    // Keep underlying colors vibrant as they diffuse through the frosted glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.28, 1.18, uIsLight);
+    float satBoost = mix(1.22, 1.16, uIsLight);
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
-    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
-    float tintAmt = mix(0.26, 0.23, uIsLight);
+    // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
+    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
-    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    // Readability & frost diffusion guard on high-contrast backgrounds
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
-        float glare = smoothstep(0.66, 0.96, postLuma);
-        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+        float glare = smoothstep(0.62, 0.95, postLuma);
+        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
     } else {
-        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
-        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+        float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
     }
 
-    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
-    float rimW = max(2.2 * uDensity, 2.0);
+    // Crisp frosted bevel catchlight + wider luminous meniscus glow
+    float rimW = max(2.4 * uDensity, 2.2);
     float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
     float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
     float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
@@ -2052,10 +2053,10 @@ half4 main(float2 fragCoord) {
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
-        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
-    float fresnelRing = mix(0.14, 0.20, uIsLight);
-    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
+    float dirSpec = dKey * dKey * mix(0.46, 0.44, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.22, uIsLight);
+    float fresnelRing = mix(0.15, 0.24, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.26 + mix(0.032, 0.062, uIsLight)) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * finalAlpha), half(finalAlpha));
@@ -2115,8 +2116,15 @@ internal fun GalleryLiquidGlassPill(
                                 runtimeShader.setFloatUniform("uRadius", h * 0.5f)
                                 runtimeShader.setFloatUniform("uDensity", density)
                                 runtimeShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
+                                val blurPx = (6.8f * density).coerceAtLeast(1f)
+                                val blurFx = android.graphics.RenderEffect.createBlurEffect(
+                                    blurPx,
+                                    blurPx,
+                                    android.graphics.Shader.TileMode.CLAMP,
+                                )
+                                val glassFx = android.graphics.RenderEffect.createRuntimeShaderEffect(runtimeShader, "content")
                                 renderEffect = android.graphics.RenderEffect
-                                    .createRuntimeShaderEffect(runtimeShader, "content")
+                                    .createChainEffect(glassFx, blurFx)
                                     .asComposeRenderEffect()
                             }
                         }
@@ -2183,8 +2191,15 @@ internal fun GalleryLiquidGlassSurface(
                             runtimeShader.setFloatUniform("uRadius", corner.toPx().coerceAtMost(minOf(w, h) * 0.5f))
                             runtimeShader.setFloatUniform("uDensity", density)
                             runtimeShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
+                            val blurPx = (6.8f * density).coerceAtLeast(1f)
+                            val blurFx = android.graphics.RenderEffect.createBlurEffect(
+                                blurPx,
+                                blurPx,
+                                android.graphics.Shader.TileMode.CLAMP,
+                            )
+                            val glassFx = android.graphics.RenderEffect.createRuntimeShaderEffect(runtimeShader, "content")
                             renderEffect = android.graphics.RenderEffect
-                                .createRuntimeShaderEffect(runtimeShader, "content")
+                                .createChainEffect(glassFx, blurFx)
                                 .asComposeRenderEffect()
                         }
                     }
@@ -3068,17 +3083,18 @@ half4 main(float2 fragCoord) {
 
     float2 n2d = liquidNormal(p, halfSize, radius);
 
-    // iOS26 transparent liquid glass v2: consistent 9.0 dp refraction bezel across small pills & large panels
-    float bezel = max(min(9.0 * uDensity, minHalf * 0.56), 3.0 * uDensity);
+    // Frosted Liquid Glass v3: wider 15.5 dp stretched edge refraction
+    float bezel = max(min(15.5 * uDensity, minHalf * 0.72), 4.5 * uDensity);
     float t = clamp(-d / bezel, 0.0, 1.0);
     float uEdge = 1.0 - t;
-    float bend = (uEdge * uEdge) / sqrt(max(1.0 - uEdge * uEdge * 0.90, 0.10));
-    float refractAmp = min(14.5 * uDensity, minHalf * 0.85);
-    float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
+    float uCurve = uEdge * sqrt(max(uEdge, 0.0));
+    float bend = (uCurve * 1.15) / sqrt(max(1.0 - uEdge * uEdge * 0.94, 0.06));
+    float refractAmp = min(22.5 * uDensity, minHalf * 0.92);
+    float refractPx = refractAmp * clamp(bend, 0.0, 3.4);
     float2 warpedCardPos = uPillOffset + fragCoord - n2d * refractPx;
 
-    // 13-tap light Gaussian (~2.2 pt) so curved optical refraction remains crisp
-    float s = max(2.2 * uDensity, 1.5);
+    // 13-tap frosted Gaussian (~4.2 dp) for richer frosted glass with stretched rim refraction
+    float s = max(4.2 * uDensity, 2.8);
     float r1 = 0.62 * s;
     float r2 = 1.45 * s;
     float r2d = 1.025 * s;
@@ -3099,28 +3115,28 @@ half4 main(float2 fragCoord) {
 
     float3 rgb = float3(acc.rgb) / max(float(acc.a), 0.001);
 
-    // Keep underlying colors vivid and clear behind the glass
+    // Keep underlying colors vibrant as they diffuse through the frosted glass
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float satBoost = mix(1.28, 1.18, uIsLight);
+    float satBoost = mix(1.22, 1.16, uIsLight);
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    // Clean transparent smoked-black (dark) / crystal-white (light) tint — no muddy gray, no inner shadow
-    float3 tintRgb = mix(float3(0.05, 0.05, 0.07), float3(0.98, 0.985, 1.00), uIsLight);
-    float tintAmt = mix(0.26, 0.23, uIsLight);
+    // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
+    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
-    // Gentle readability guard only at extreme pure-white (dark mode) or pure-black (light mode)
+    // Readability & frost diffusion guard on high-contrast backgrounds
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
-        float glare = smoothstep(0.66, 0.96, postLuma);
-        rgb = mix(rgb, float3(0.06, 0.06, 0.08), glare * 0.16);
+        float glare = smoothstep(0.62, 0.95, postLuma);
+        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
     } else {
-        float deep = 1.0 - smoothstep(0.08, 0.28, postLuma);
-        rgb = mix(rgb, float3(0.96, 0.97, 0.99), deep * 0.14);
+        float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
+        rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
     }
 
-    // Crisp 2.2 dp Control-Center-style glass edge catchlight + soft meniscus sheen
-    float rimW = max(2.2 * uDensity, 2.0);
+    // Crisp frosted bevel catchlight + wider luminous meniscus glow
+    float rimW = max(2.4 * uDensity, 2.2);
     float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
     float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.85 * uDensity, 0.8), -d);
     float wideSheen = (uEdge > 0.0 ? uEdge * uEdge * uEdge : 0.0) * smoothstep(0.0, max(1.2 * uDensity, 1.0), -d);
@@ -3129,10 +3145,10 @@ half4 main(float2 fragCoord) {
     float2 bounceDir = normalize(float2(0.55, 0.83));
     float dKey = max(dot(n2d, keyDir), 0.0);
     float dBounce = max(dot(n2d, bounceDir), 0.0);
-    float dirSpec = dKey * dKey * mix(0.46, 0.42, uIsLight)
-        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.20, uIsLight);
-    float fresnelRing = mix(0.14, 0.20, uIsLight);
-    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.22 + 0.015) * wideSheen;
+    float dirSpec = dKey * dKey * mix(0.46, 0.44, uIsLight)
+        + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.22, 0.22, uIsLight);
+    float fresnelRing = mix(0.15, 0.24, uIsLight);
+    float highlight = (dirSpec + fresnelRing) * crispRim + (dirSpec * 0.26 + mix(0.032, 0.062, uIsLight)) * wideSheen;
 
     rgb = clamp(rgb + float3(highlight), float3(0.0), float3(1.0));
     return half4(half3(rgb * coverage), half(coverage));
@@ -4065,10 +4081,193 @@ internal fun peekShownThumbnail(path: String): ImageBitmap? = ThumbnailsShown.ge
  * An artwork's thumbnail, as large as fits in its cell's box, with a soft shadow; while selecting,
  * a circle at its top right ([chosen]: filled blue with a tick).
  */
+internal data class ArtboardFolderPreview(
+    val totalCount: Int,
+    val boards: List<io.github.artcraftandroid.procraft.canvas.CollectionBoard>,
+    val tiles: List<ImageBitmap?>,
+    val activeId: String = "main",
+)
+
+private val CollectionFolderCache = android.util.LruCache<String, ArtboardFolderPreview>(64)
+private val CollectionFolderByPath = java.util.concurrent.ConcurrentHashMap<String, ArtboardFolderPreview>()
+
+internal fun peekArtboardFolderPreview(dir: java.io.File): ArtboardFolderPreview? =
+    CollectionFolderByPath[dir.path]
+
+internal fun updateArtboardFolderPreview(
+    dir: java.io.File,
+    boards: List<io.github.artcraftandroid.procraft.canvas.CollectionBoard>,
+    thumbs: List<ImageBitmap?>,
+    activeId: String = "main",
+) {
+    if (boards.size <= 1) {
+        CollectionFolderByPath.remove(dir.path)
+        return
+    }
+    val maxTiles = if (boards.size <= 4) 4 else 9
+    val preview = ArtboardFolderPreview(
+        totalCount = boards.size,
+        boards = boards,
+        tiles = thumbs.take(maxTiles),
+        activeId = activeId,
+    )
+    CollectionFolderByPath[dir.path] = preview
+}
+
+private fun decodeFolderTile(file: java.io.File, targetPx: Int): ImageBitmap? {
+    if (!file.isFile) return null
+    return runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, opts)
+        val maxDim = maxOf(opts.outWidth, opts.outHeight)
+        var sample = 1
+        while (maxDim / (sample * 2) >= targetPx) sample *= 2
+        val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeFile(file.path, decOpts)?.asImageBitmap()
+    }.getOrNull()
+}
+
+private fun loadArtboardFolderPreview(a: Artwork): ArtboardFolderPreview? {
+    val manifestFile = io.github.artcraftandroid.procraft.canvas.CanvasCollectionStore.manifestFile(a.dir)
+    if (!manifestFile.isFile) return null
+    val manifest = io.github.artcraftandroid.procraft.canvas.CanvasCollectionStore.load(a.dir, a.width, a.height)
+    if (manifest.boards.size <= 1) return null
+    val maxTiles = if (manifest.boards.size <= 4) 4 else 9
+    val targetPx = if (maxTiles == 4) 360 else 240
+    val tiles = manifest.boards.take(maxTiles).map { b ->
+        decodeFolderTile(java.io.File(b.resolveDir(a.dir), "thumbnail.png"), targetPx)
+    }
+    return ArtboardFolderPreview(totalCount = manifest.boards.size, boards = manifest.boards, tiles = tiles, activeId = manifest.activeId)
+}
+
 @Composable
 private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: Boolean = false, onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit = {}) {
-    // the last one decoded shows while it loads again (an artwork opened or closed, saved meanwhile),
-    // so a canvas of another colour never flashes white
+    val folderCacheKey = "${a.dir.path}|${a.modified}|$version"
+    val initialFolder = CollectionFolderCache.get(folderCacheKey) ?: CollectionFolderByPath[a.dir.path]
+    val folderPreview by produceState(initialFolder, a.dir.path, a.modified, version) {
+        val loaded = withContext(Dispatchers.IO) { loadArtboardFolderPreview(a) }
+        if (loaded != null) {
+            CollectionFolderCache.put(folderCacheKey, loaded)
+            CollectionFolderByPath[a.dir.path] = loaded
+        } else {
+            CollectionFolderCache.remove(folderCacheKey)
+            CollectionFolderByPath.remove(a.dir.path)
+        }
+        value = loaded
+    }
+
+    val folder = folderPreview
+    if (folder != null && folder.totalCount > 1) {
+        val cell = LocalCell.current
+        val tall = 1f <= cell.width / cell.thumb
+        val cols = if (folder.totalCount <= 4) 2 else 3
+        val outerCorner = 20.dp
+        val tileCorner = if (cols == 2) 10.dp else 6.5.dp
+        val tileGap = if (cols == 2) 7.dp else 4.5.dp
+        val innerPad = if (cols == 2) 9.dp else 7.dp
+        val isLight = Pc.light
+        val folderBg = if (isLight) Color(0xD6DFE2E8) else Color(0xD42E3038)
+        val folderEdge = if (isLight) Color(0xAAFFFFFF) else Color(0x36FFFFFF)
+
+        Box(
+            Modifier
+                .then(if (tall) Modifier.fillMaxHeight() else Modifier.fillMaxWidth())
+                .aspectRatio(1f, matchHeightConstraintsFirst = tall)
+                .onGloballyPositioned { onPlaced(GalleryCoordSpace.unclippedRect(it)) },
+        ) {
+            // HyperOS-style rounded folder container with side-by-side artboard tiles
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(outerCorner))
+                    .background(folderBg)
+                    .border(1.dp, folderEdge, RoundedCornerShape(outerCorner))
+                    .padding(innerPad),
+            ) {
+                Column(
+                    Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(tileGap),
+                ) {
+                    for (row in 0 until cols) {
+                        Row(
+                            Modifier.fillMaxWidth().weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(tileGap),
+                        ) {
+                            for (col in 0 until cols) {
+                                val idx = row * cols + col
+                                if (idx < folder.tiles.size) {
+                                    val bmp = folder.tiles[idx]
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(tileCorner))
+                                            .background(Color.White)
+                                            .border(0.6.dp, Color(0x1E000000), RoundedCornerShape(tileCorner)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (bmp != null) {
+                                            Image(
+                                                painter = remember(bmp) {
+                                                    androidx.compose.ui.graphics.painter.BitmapPainter(
+                                                        bmp,
+                                                        filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                                                    )
+                                                },
+                                                contentDescription = a.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Spacer(Modifier.weight(1f).fillMaxHeight())
+                                }
+                            }
+                        }
+                    }
+                }
+                if (wash) Box(Modifier.matchParentSize().background(DropWash))
+            }
+
+            // HyperOS-style artboard count badge at top-right when not in Select mode
+            if (chosen == null) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 4.dp, y = (-4).dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(Pc.Accent)
+                        .border(1.2.dp, if (isLight) Color(0xF0FFFFFF) else Color(0xCC1A1B1E), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "${folder.totalCount}",
+                        color = Color.White,
+                        fontSize = if (folder.totalCount >= 10) 9.5.sp else 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // Select mode checkmark
+            FadingValue(chosen, Motion.selectMode()) { isPicked, shown ->
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 10.dp).size(16.dp).graphicsLayer { alpha = shown }.clip(CircleShape)
+                        .background(if (isPicked) Color(0xFF0F7EFD) else Color.Transparent)
+                        .then(if (isPicked) Modifier else Modifier.border(1.2.dp, Color(0xFFCCCCCC), CircleShape)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isPicked) Icon(PcIcons.MenuTick, contentDescription = tr("Picked"), tint = Color.White, modifier = Modifier.size(11.dp))
+                }
+            }
+        }
+        return
+    }
+
+    // Standard single-canvas artwork thumbnail (unchanged)
     val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
         val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
         if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)

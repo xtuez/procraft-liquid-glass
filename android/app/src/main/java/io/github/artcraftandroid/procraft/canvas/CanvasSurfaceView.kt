@@ -93,8 +93,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             if (session === s && windowWidth > 0 && rotation != windowRotation) followTurn(s, windowRotation, rotation)
             session = s
             attached = true
-            vm.refreshView()
             remember(width, height, rotation)
+            vm.onSessionAttached(s)
         } catch (e: MobileException) {
             NativeWindows.release(id)
             AppLog.e(TAG, "attaching the window", e)
@@ -166,10 +166,60 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         s.followScreenTurn(ox, oy, atan2(uy - oy, ux - ox))
     }
 
+    /** Releases the view's reference to the old session before IO-thread detachWindow/releaseCanvas. */
+    private val detachHook: () -> CanvasSession? = {
+        val prev = session
+        session = null
+        attached = false
+        prev
+    }
+
+    /** Re-attaches a new artboard session onto the ALREADY-LIVE SurfaceView (zero black SurfaceControl flash). */
+    private val rebindHook: (CanvasSession) -> Boolean = { next ->
+        rebindSession(next)
+    }
+
+    private fun rebindSession(next: CanvasSession): Boolean {
+        if (attached && session === next) return true
+        if (windowWidth <= 0 || windowHeight <= 0) return false
+        val surface = holder.surface ?: return false
+        if (!surface.isValid) return false
+        val id = NativeWindows.acquire(surface)
+        if (id == 0L) {
+            AppLog.e(TAG, "no native window for in-place rebind")
+            return false
+        }
+        return try {
+            next.attachWindow(id.toULong(), windowWidth.toUInt(), windowHeight.toUInt())
+            next.setDisplayScale(resources.displayMetrics.density)
+            session = next
+            attached = true
+            vm.onSessionAttached(next)
+            remember(windowWidth, windowHeight, display?.rotation ?: windowRotation)
+            // Safety frame nudge right after attach so render loop & glass backdrops always latch immediately
+            postDelayed(
+                {
+                    if (session === next && attached) {
+                        if (!next.viewMoving()) runCatching { next.viewGesture(0f, 0f, 0f, 0f, 1f, 0f) }
+                        vm.backdrops.resend()
+                        vm.refreshView()
+                    }
+                },
+                24L,
+            )
+            true
+        } catch (e: MobileException) {
+            NativeWindows.release(id)
+            AppLog.e(TAG, "in-place rebind failed, will fallback to remount", e)
+            false
+        }
+    }
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         // returns once the render thread has stopped drawing into the surface
-        session?.detachWindow()
+        val prev = session
+        prev?.detachWindow()
         attached = false
+        if (prev != null) vm.onSessionDetached(prev)
     }
 
     // every touch is the shared touches' (crates/core touch.rs): painting, picking, the snapped shape,
@@ -466,10 +516,162 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         true
     }
 
+    private var boardTapId: String? = null
+    private var boardTapDownX = 0f
+    private var boardTapDownY = 0f
+    private var boardTapDownMs = 0L
+    private var boardTapMaxPointers = 0
+    private var lastBoardTapId: String? = null
+    private var lastBoardTapMs = 0L
+
+    // Live 2-finger pan/zoom/rotate passthrough during artboard switch handoff
+    private var blockedGestureActive = false
+    private var handoffNavActive = false
+    private var handoffLastCx = 0f
+    private var handoffLastCy = 0f
+    private var handoffLastSpan = 0f
+    private var handoffLastAngle = 0f
+    private var handoffLastCount = 0
+
+    private fun handleHandoffNavigation(e: MotionEvent) {
+        val action = e.actionMasked
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            blockedGestureActive = false
+            handoffNavActive = false
+            handoffLastCount = 0
+            return
+        }
+        val skipIdx = if (action == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+        var count = 0
+        var sumX = 0f
+        var sumY = 0f
+        var x0 = 0f; var y0 = 0f
+        var x1 = 0f; var y1 = 0f
+        for (i in 0 until e.pointerCount) {
+            if (i == skipIdx) continue
+            val px = e.getX(i)
+            val py = e.getY(i)
+            if (count == 0) { x0 = px; y0 = py } else if (count == 1) { x1 = px; y1 = py }
+            sumX += px
+            sumY += py
+            count++
+        }
+        if (count < 2) {
+            handoffLastCount = count
+            return
+        }
+        val cx = sumX / count
+        val cy = sumY / count
+        val span = kotlin.math.hypot(x1 - x0, y1 - y0).coerceAtLeast(1f)
+        val angle = kotlin.math.atan2((y1 - y0).toDouble(), (x1 - x0).toDouble()).toFloat()
+        val topologyChanged = !handoffNavActive ||
+            handoffLastCount != count ||
+            action == MotionEvent.ACTION_POINTER_DOWN ||
+            action == MotionEvent.ACTION_POINTER_UP
+        if (topologyChanged) {
+            handoffNavActive = true
+            handoffLastCx = cx
+            handoffLastCy = cy
+            handoffLastSpan = span
+            handoffLastAngle = angle
+            handoffLastCount = count
+            vm.cancelCollectionViewAnim()
+            return
+        }
+        val dx = cx - handoffLastCx
+        val dy = cy - handoffLastCy
+        val scale = (span / handoffLastSpan.coerceAtLeast(1f)).coerceIn(0.25f, 4f)
+        var dRot = angle - handoffLastAngle
+        while (dRot > Math.PI) dRot -= (2.0 * Math.PI).toFloat()
+        while (dRot < -Math.PI) dRot += (2.0 * Math.PI).toFloat()
+        handoffLastCx = cx
+        handoffLastCy = cy
+        handoffLastSpan = span
+        handoffLastAngle = angle
+        vm.applyHandoffViewGesture(cx, cy, dx, dy, scale, dRot)
+    }
+
     private fun touchEvent(e: MotionEvent): Boolean {
-        val s = session ?: return true
         // Edit Layout moves the bars: the canvas takes no touch (no colour picked, nothing painted)
         if (vm.editingLayout) return true
+        val curSession = session
+        val blocked = vm.collectionTouchBlocked || curSession == null
+        if (blocked || blockedGestureActive || handoffNavActive) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                blockedGestureActive = blocked
+                handoffNavActive = false
+                handoffLastCount = 0
+                if (!blocked) {
+                    // Fresh gesture after handoff ended: fall through to normal touch path
+                } else {
+                    boardTapId = null
+                    return true
+                }
+            } else {
+                if (blocked && !blockedGestureActive && !handoffNavActive) {
+                    // Transitioned into handoff mid-gesture: cancel old stroke cleanly and continue 2-finger nav!
+                    blockedGestureActive = true
+                    boardTapId = null
+                    edgeSwipes.forget()
+                    palms.clear()
+                    runCatching { curSession?.touchCancel() }
+                }
+                if (blocked || blockedGestureActive || handoffNavActive) {
+                    handleHandoffNavigation(e)
+                    return true
+                }
+            }
+        }
+        val s = curSession ?: return true
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) vm.cancelCollectionViewAnim()
+        if (vm.collectionBoards.size > 1) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val canPickBoard = kindOf(e, 0) == PointerKind.FINGER &&
+                        vm.panel == Panel.NONE &&
+                        !vm.transforming &&
+                        !vm.selecting &&
+                        !vm.guideEditing &&
+                        vm.cropRect == null &&
+                        vm.adjustment == null &&
+                        vm.dropBand != CanvasViewModel.DropBand.FILLING
+                    val hit = if (canPickBoard) vm.hitInactiveCollectionBoard(e.x, e.y) else null
+                    boardTapId = hit?.id
+                    boardTapDownX = e.x
+                    boardTapDownY = e.y
+                    boardTapDownMs = e.eventTime
+                    boardTapMaxPointers = 1
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    boardTapMaxPointers = maxOf(boardTapMaxPointers, e.pointerCount)
+                    boardTapId = null
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (boardTapId != null) {
+                        val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+                        if (kotlin.math.hypot(e.x - boardTapDownX, e.y - boardTapDownY) > slop) {
+                            boardTapId = null
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    val target = boardTapId
+                    boardTapId = null
+                    if (target != null && boardTapMaxPointers == 1 && (e.eventTime - boardTapDownMs) < 350L) {
+                        edgeSwipes.forget()
+                        palms.clear()
+                        runCatching { s.touchCancel() }
+                        lastBoardTapId = target
+                        lastBoardTapMs = e.eventTime
+                        vm.switchCollectionBoard(target, fitAfter = false)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    boardTapId = null
+                }
+            }
+        }
         if (penButton(e)) return true
         predictor.use { it.record(e) }
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -640,12 +842,16 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         vm.penKeyHeard = penKeyHeard
         vm.canvasTouch = passedTouch
         vm.canvasJoined = joinedTouch
+        vm.canvasDetach = detachHook
+        vm.canvasRebind = rebindHook
     }
 
     override fun onDetachedFromWindow() {
         if (vm.penKeyHeard === penKeyHeard) vm.penKeyHeard = null
         if (vm.canvasTouch === passedTouch) vm.canvasTouch = null
         if (vm.canvasJoined === joinedTouch) vm.canvasJoined = null
+        if (vm.canvasDetach === detachHook) vm.canvasDetach = null
+        if (vm.canvasRebind === rebindHook) vm.canvasRebind = null
         joined.forget()
         letGoTouches()
         super.onDetachedFromWindow()

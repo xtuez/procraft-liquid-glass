@@ -37,16 +37,27 @@ pub struct Mask {
     pub shrunk: u32,
     /// Whether the person inverted it (its pixels are kept inverted).
     pub inverted: bool,
+    /// Optional straight RGBA pixels (4 bytes/pixel) for colour or lightness-mapped tips.
+    pub rgba: Option<Vec<u8>>,
+    /// Host `TipKind` for `rgba`: 0 = Mask, 1 = Picture (own colours), 2 = Lightness (grey + alpha).
+    pub tip_kind: u8,
 }
 
 impl Mask {
     pub fn plain(width: u32, height: u32, pixels: Vec<u8>) -> Mask {
-        Mask { width, height, pixels, digest: None, shrunk: 1, inverted: false }
+        Mask { width, height, pixels, digest: None, shrunk: 1, inverted: false, rgba: None, tip_kind: 0 }
     }
 
     /// Paint where it laid none, and none where it laid all.
     pub fn invert(&mut self) {
         self.pixels.iter_mut().for_each(|v| *v = 255 - *v);
+        if let Some(rgba) = &mut self.rgba {
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = 255 - px[0];
+                px[1] = 255 - px[1];
+                px[2] = 255 - px[2];
+            }
+        }
         self.inverted = !self.inverted;
     }
 
@@ -63,6 +74,26 @@ impl Mask {
         if self.inverted {
             r.byte(6, 1);
         }
+        if let Some(rgba) = &self.rgba {
+            r.field(7, rgba);
+        }
+        if self.tip_kind > 0 {
+            r.byte(8, self.tip_kind);
+        }
+        r.bytes()
+    }
+
+    /// Tip record formatted as straight RGBA for `TipKind::Picture` (1) or `TipKind::Lightness` (2).
+    pub fn tip_record_rgba(&self, kind: u8) -> Vec<u8> {
+        let mut r = Record::new();
+        r.word(1, self.width).word(2, self.height);
+        if let Some(rgba) = &self.rgba {
+            r.field(3, rgba);
+        } else {
+            let tone = if kind == 2 { 128_u8 } else { 255_u8 };
+            let px: Vec<u8> = self.pixels.iter().flat_map(|&a| [tone, tone, tone, a]).collect();
+            r.field(3, &px);
+        }
         r.bytes()
     }
 
@@ -76,10 +107,17 @@ impl Mask {
                 4 => m.digest = v.try_into().ok(),
                 5 => m.shrunk = u32_of(v)?.max(1),
                 6 => m.inverted = v.first() == Some(&1),
+                7 => m.rgba = Some(v.to_vec()),
+                8 => m.tip_kind = v.first().copied().unwrap_or(0),
                 _ => {}
             }
         }
-        (m.width > 0 && m.height > 0 && m.pixels.len() as u64 == u64::from(m.width) * u64::from(m.height)).then_some(m)
+        let n = u64::from(m.width) * u64::from(m.height);
+        if m.rgba.as_ref().is_some_and(|r| r.len() as u64 != n * 4) {
+            m.rgba = None;
+            m.tip_kind = 0;
+        }
+        (m.width > 0 && m.height > 0 && m.pixels.len() as u64 == n).then_some(m)
     }
 
     /// Its coverage at (u, v), 0..1 across it, the nearest pixel's.
@@ -189,6 +227,42 @@ pub fn mask_of(w: usize, h: usize, rgba: &[u8]) -> Mask {
     Mask::plain(w as u32, h as u32, coverage(rgba.as_chunks::<4>().0).collect())
 }
 
+/// Converts a colour pattern RGBA image into GPU tip pixels and its `TipKind`:
+/// - Multi-hue pictures (rainbow, prism, multi-colour stripes) stay `TipKind::Picture` (1).
+/// - Red-tone / monochrome-shaded patterns (braids, feathers, leaves, chains, stitches) become
+///   `TipKind::Lightness` (2) so the stroke's colour tints red while keeping black outlines & white fills crisp.
+pub fn colour_tip_data(rgba: &[u8]) -> (Vec<u8>, u8) {
+    let px = rgba.as_chunks::<4>().0;
+    let multi_hue = px.iter().any(|&[r, g, b, a]| {
+        a >= 64 && (g > r.saturating_add(24) || b > r.saturating_add(24) || (i16::from(g) - i16::from(b)).abs() > 40)
+    });
+    if multi_hue {
+        return (rgba.to_vec(), 1);
+    }
+    let mut out = Vec::with_capacity(rgba.len());
+    for &[r, g, b, a] in px {
+        let hi = f32::from(r.max(g).max(b)) / 255.0;
+        let lo = f32::from(r.min(g).min(b)) / 255.0;
+        let mut l = 0.5 * (hi + lo);
+        // Lift near-white fills (>0.85) slightly so white feather/braid interiors stay crisp on black ink
+        if l > 0.85 {
+            l = (0.85 + (l - 0.85) * 1.55).min(1.0);
+        }
+        let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
+        out.extend_from_slice(&[v, v, v, a]);
+    }
+    (out, 2)
+}
+
+/// A colour pattern picture: keeps its alpha coverage in `pixels` plus full RGBA tip data for GPU rendering.
+pub fn mask_of_colour(w: usize, h: usize, rgba: &[u8]) -> Mask {
+    let mut m = mask_of(w, h, rgba);
+    let (tip_rgba, kind) = colour_tip_data(rgba);
+    m.rgba = Some(tip_rgba);
+    m.tip_kind = kind;
+    m
+}
+
 /// A picture file the person attaches: a mask of it (no larger than a tip is kept), with the
 /// [`digest`] its brush's code would name it by (`colour` for a Color brush's pattern); none if it
 /// isn't a picture.
@@ -197,7 +271,8 @@ pub fn attached(bytes: &[u8], colour: bool) -> Option<Mask> {
     if w == 0 || h == 0 || rgba.len() != w * h * 4 {
         return None;
     }
-    let mut m = fitted(&mask_of(w, h, &rgba));
+    let raw = if colour { mask_of_colour(w, h, &rgba) } else { mask_of(w, h, &rgba) };
+    let mut m = fitted(&raw);
     m.digest = Some(digest(&rgba, colour));
     Some(m)
 }
@@ -213,19 +288,46 @@ pub fn fitted(m: &Mask) -> Mask {
     }
     let (w, h) = (m.width.div_ceil(scale), m.height.div_ceil(scale));
     let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut rgba_out = m.rgba.as_ref().map(|_| Vec::with_capacity((w * h * 4) as usize));
     for y in 0..h {
         for x in 0..w {
             let (mut sum, mut n) = (0_u32, 0_u32);
+            let (mut sr, mut sg, mut sb, mut sa) = (0_u32, 0_u32, 0_u32, 0_u32);
             for sy in y * scale..((y + 1) * scale).min(m.height) {
                 for sx in x * scale..((x + 1) * scale).min(m.width) {
-                    sum += u32::from(m.pixels[(sy * m.width + sx) as usize]);
+                    let idx = (sy * m.width + sx) as usize;
+                    sum += u32::from(m.pixels[idx]);
+                    if let Some(src) = &m.rgba {
+                        let o = idx * 4;
+                        let a = u32::from(src[o + 3]);
+                        sr += u32::from(src[o]) * a;
+                        sg += u32::from(src[o + 1]) * a;
+                        sb += u32::from(src[o + 2]) * a;
+                        sa += a;
+                    }
                     n += 1;
                 }
             }
-            pixels.push((sum / n.max(1)) as u8);
+            let cnt = n.max(1);
+            pixels.push((sum / cnt) as u8);
+            if let Some(dst) = &mut rgba_out {
+                let a = (sa / cnt) as u8;
+                if sa > 0 {
+                    dst.extend_from_slice(&[(sr / sa).min(255) as u8, (sg / sa).min(255) as u8, (sb / sa).min(255) as u8, a]);
+                } else {
+                    dst.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
         }
     }
-    Mask { digest: m.digest, shrunk: m.shrunk * scale, ..Mask::plain(w, h, pixels) }
+    Mask {
+        digest: m.digest,
+        shrunk: m.shrunk * scale,
+        inverted: m.inverted,
+        rgba: rgba_out,
+        tip_kind: m.tip_kind,
+        ..Mask::plain(w, h, pixels)
+    }
 }
 
 /// The MD5 a brush's code names a picture by: its pixels as the app holds them, top row first. In
@@ -391,6 +493,10 @@ impl Brush {
     /// How the brush looks to the app (see the guide's "Brush engines of its own").
     pub fn look(&self) -> Vec<u8> {
         let mut look = Record::new();
+        let tip_kind = self.pictures[0].as_ref().map_or(0, |p| if p.rgba.is_some() { p.tip_kind } else { 0 });
+        if tip_kind > 0 {
+            look.byte(7, tip_kind);
+        }
         let aliased = self.ibis.switches() & switch::ANTI_ALIASING == 0;
         for k in 0..SOFT_TIPS {
             let tip = match &self.pictures[2] {
@@ -398,10 +504,18 @@ impl Brush {
                 _ if k == 0 && aliased => aliased_tip(),
                 _ => round_tip(k),
             };
-            look.field(1, &tip.record());
+            if tip_kind > 0 {
+                look.field(1, &tip.tip_record_rgba(tip_kind));
+            } else {
+                look.field(1, &tip.record());
+            }
         }
         if let Some(p) = &self.pictures[0] {
-            look.field(1, &p.record());
+            if tip_kind > 0 {
+                look.field(1, &p.tip_record_rgba(tip_kind));
+            } else {
+                look.field(1, &p.record());
+            }
         }
         let kind = self.ibis.kind();
         // a Mono brush of constant opacity builds each stroke up to its opacity, never past it

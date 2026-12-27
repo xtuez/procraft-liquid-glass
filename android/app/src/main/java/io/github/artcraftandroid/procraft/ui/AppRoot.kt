@@ -218,10 +218,15 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             // a touch the canvas joins late (the modify button held, then the canvas touched) never
             // comes through the view holding it: the canvas takes its part from here (a touch that
             // begins on the canvas goes on coming through that view)
-            AndroidView(
-                factory = { CanvasSurfaceView(it, vm).also(adaptiveGlass::attachSurface) },
-                modifier = Modifier.fillMaxSize().joinsCanvasTouches { e -> vm.canvasJoined?.invoke(e) },
-            )
+            if (vm.collectionSurfaceActive) {
+                androidx.compose.runtime.key(vm.sessionEpoch) {
+                    AndroidView(
+                        factory = { CanvasSurfaceView(it, vm).also(adaptiveGlass::attachSurface) },
+                        modifier = Modifier.fillMaxSize().joinsCanvasTouches { e -> vm.canvasJoined?.invoke(e) },
+                    )
+                }
+            }
+            CanvasCollectionOverlay(vm)
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)
             if (vm.transforming) TransformOverlay(vm)
@@ -547,9 +552,10 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         Panel.ACTIONS -> 486.dp to 0
                         Panel.SHAPE_TOOL -> 320.dp to 1
                     Panel.ADJUSTMENTS -> 330.dp to 2
+                    Panel.ARTBOARDS -> 356.dp to 5
                     Panel.NONE -> 0.dp to 0
                 }
-                val fromLeft = shown == Panel.SHAPE_TOOL || shown == Panel.ACTIONS || shown == Panel.ADJUSTMENTS
+                val fromLeft = shown == Panel.SHAPE_TOOL || shown == Panel.ACTIONS || shown == Panel.ADJUSTMENTS || shown == Panel.ARTBOARDS
                 // its button where the top bar shows it, at the bar's size
                 val bar = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR)
                 val buttonX = if (fromLeft) Pc.actionCentre(button, maxWidth / bar) * bar else maxWidth - Pc.toolCentreFromRight(button, maxWidth / bar) * bar
@@ -579,6 +585,31 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 }
                 val isBottomDockPanel = vm.bottomInterface && (shown == Panel.COLOR || shown == Panel.LAYERS)
                 val isBottomTopRightPanel = vm.bottomInterface && shown == Panel.SHAPE_TOOL
+                val isBottomRailPanel = vm.bottomInterface && (
+                    shown == Panel.ACTIONS ||
+                        shown == Panel.ADJUSTMENTS ||
+                        shown == Panel.BRUSHES ||
+                        shown == Panel.SPECIAL_PEN ||
+                        shown == Panel.ARTBOARDS
+                    )
+                val railBtnKey = if (isBottomRailPanel) {
+                    when (shown) {
+                        Panel.ACTIONS -> "ACTIONS"
+                        Panel.ADJUSTMENTS -> "ADJUSTMENTS"
+                        Panel.ARTBOARDS -> "ARTBOARDS"
+                        Panel.SPECIAL_PEN -> "SPECIAL_PEN"
+                        Panel.BRUSHES -> when (vm.tool) {
+                            ToolKind.BLUR -> "BRUSH_BLUR"
+                            ToolKind.SMUDGE -> "BRUSH_SMUDGE"
+                            ToolKind.ERASE -> "BRUSH_ERASE"
+                            else -> "BRUSH_PAINT"
+                        }
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+                val railBtnCenterYPx = railBtnKey?.let { vm.bottomRailButtonCenterY[it] }
                 val railClear = 74.dp
                 val hangSide = when {
                     isBottomDockPanel -> ArrowSide.BOTTOM
@@ -595,7 +626,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     vm.bottomInterface -> when (shown) {
                         Panel.SHAPE_TOOL -> "bottom_top_right"
                         Panel.COLOR, Panel.LAYERS -> "bottom_dock"
-                        Panel.ACTIONS, Panel.ADJUSTMENTS, Panel.BRUSHES, Panel.SPECIAL_PEN -> "bottom_rail"
+                        Panel.ACTIONS, Panel.ADJUSTMENTS, Panel.BRUSHES, Panel.SPECIAL_PEN, Panel.ARTBOARDS -> "bottom_rail"
                         Panel.NONE -> null
                     }
                     hang == null -> if (fromLeft) "top_left" else "top_right"
@@ -666,7 +697,25 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 } else {
                     Modifier
                 }
+                val railAlign = if (isBottomRailPanel && railBtnCenterYPx != null) {
+                    val minTopPx = with(density) { (Pc.barDrop + 10.dp).toPx() }
+                    val maxBotPx = with(density) { (maxHeight - 76.dp).toPx() }
+                    Modifier.layout { measurable, constraints ->
+                        val p = measurable.measure(constraints)
+                        val clampedY = (railBtnCenterYPx - p.height * 0.5f)
+                            .coerceIn(minTopPx, (maxBotPx - p.height).coerceAtLeast(minTopPx))
+                        layout(p.width, p.height) { p.place(0, (clampedY - top).roundToInt()) }
+                    }
+                } else {
+                    Modifier
+                }
+                val railPivotY = if (isBottomRailPanel && railBtnCenterYPx != null && maxHeight.value > 1f) {
+                    (railBtnCenterYPx / with(density) { maxHeight.toPx() }).coerceIn(0.12f, 0.88f)
+                } else {
+                    0.25f
+                }
                 val growFrom = when {
+                    isBottomRailPanel -> androidx.compose.ui.graphics.TransformOrigin(if (vm.rightHanded) 1f else 0f, railPivotY)
                     vm.bottomInterface && !isBottomDockPanel -> androidx.compose.ui.graphics.TransformOrigin(if (vm.rightHanded) 1f else 0f, 0.25f)
                     hangSide == ArrowSide.BOTTOM -> androidx.compose.ui.graphics.TransformOrigin((arrowShown / (width * k)).coerceIn(0f, 1f), 1f)
                     hangSide == ArrowSide.LEFT -> androidx.compose.ui.graphics.TransformOrigin(0f, 0.2f)
@@ -677,13 +726,14 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 val morphActive = rawMorph != null && rawMorph.visible && !undocking
                 androidx.compose.runtime.SideEffect {
                     if (morphHostNow != null) {
-                        val pVal = rawMorph?.progress ?: 0f
-                        morphHostNow.setMorphActive("top_left", pVal, anchorId == "top_left" && morphActive)
-                        morphHostNow.setMorphActive("top_right", pVal, anchorId == "top_right" && morphActive)
-                        morphHostNow.setMorphActive("bottom_rail", pVal, anchorId == "bottom_rail" && morphActive)
-                        morphHostNow.setMorphActive("bottom_dock", pVal, anchorId == "bottom_dock" && morphActive)
+                        val pVal = if (vm.panelFading) (rawMorph?.progress ?: 0f) * alpha else (rawMorph?.progress ?: 0f)
+                        val isExp = rawMorph?.expanding == true && !vm.panelFading
+                        morphHostNow.setMorphActive("top_left", pVal, anchorId == "top_left" && morphActive, isExp)
+                        morphHostNow.setMorphActive("top_right", pVal, anchorId == "top_right" && morphActive, isExp)
+                        morphHostNow.setMorphActive("bottom_rail", pVal, anchorId == "bottom_rail" && morphActive, isExp)
+                        morphHostNow.setMorphActive("bottom_dock", pVal, anchorId == "bottom_dock" && morphActive, isExp)
                         if (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting) {
-                            morphHostNow.setMorphActive("bottom_top_right", pVal, anchorId == "bottom_top_right" && morphActive)
+                            morphHostNow.setMorphActive("bottom_top_right", pVal, anchorId == "bottom_top_right" && morphActive, isExp)
                         }
                     }
                 }
@@ -736,9 +786,10 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     Panel.LAYERS -> "panel_layers"
                     Panel.BRUSHES -> "panel_brushes"
                     Panel.COLOR -> "panel_color"
+                    Panel.ARTBOARDS -> "panel_artboards"
                     else -> "panel_other"
                 }
-                val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.jellySkew(panelGroupId, strength = 1.0f, pivotY = 0f).then(above).then(morphMod)
+                val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.jellySkew(panelGroupId, strength = 1.0f, pivotY = if (isBottomRailPanel) railPivotY else 0f).then(above).then(railAlign).then(morphMod)
                     .then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
                     .onGloballyPositioned { vm.covers(cover, it.boundsInRoot().translate(-keptClear.corner)) }
                 val room = if (vm.bottomInterface) ((maxHeight - (if (isBottomDockPanel && anchorId != null) 22.dp else 74.dp) - 16.dp).coerceAtLeast(240.dp)) / k + Pc.BarHeight else (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
@@ -759,10 +810,15 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                             LayersPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - Pc.PopoverGap))
                         }
                         Panel.COLOR -> ColorPanel(vm, arrowX, room, at)
-                        Panel.BRUSHES -> BrushLibrary(vm, arrowX, at.height(room - Pc.BarHeight - 25.dp))
+                        Panel.BRUSHES -> BrushLibrary(
+                            vm,
+                            arrowX,
+                            at.height(if (isBottomRailPanel) (room - Pc.BarHeight - 25.dp).coerceAtMost(480.dp) else (room - Pc.BarHeight - 25.dp)),
+                        )
                         // ending 25 above the screen's edge, their rows scrolling (as measured)
                         Panel.ACTIONS -> ActionsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - 25.dp))
                         Panel.SPECIAL_PEN -> SpecialPenPanel(vm, arrowX, at)
+                        Panel.ARTBOARDS -> ArtboardsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - Pc.PopoverGap))
                             Panel.SHAPE_TOOL -> ShapeToolPanel(vm, arrowX, at.heightIn(max = if (vm.bottomInterface) room - Pc.BarHeight - 25.dp else maxHeight - Pc.barShown - 25.dp))
                             Panel.ADJUSTMENTS -> AdjustmentsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - 25.dp))
                         Panel.NONE -> Unit
@@ -803,7 +859,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     val morphActive = rawMorph != null && rawMorph.visible
                     androidx.compose.runtime.SideEffect {
                         if (morphHostNow != null && anchorId != null && vm.panel != Panel.SHAPE_TOOL && !vm.guideEditing && !vm.selecting) {
-                            morphHostNow.setMorphActive(anchorId, rawMorph?.progress ?: 0f, morphActive)
+                            morphHostNow.setMorphActive(anchorId, rawMorph?.progress ?: 0f, morphActive, rawMorph?.expanding == true)
                         }
                     }
                     DisposableEffect(morphHostNow) {

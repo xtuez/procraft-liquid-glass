@@ -49,6 +49,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerType
@@ -672,10 +674,10 @@ private var studioPadButtonBottomPx by mutableFloatStateOf(0f)
 private val StudioGlassInk get() = if (Pc.light) Color(0xFF16181D) else Color(0xFFF2F3F6)
 private val StudioGlassSubInk get() = if (Pc.light) Color(0xFF4A4E59) else Color(0xFFAAB0BC)
 private val StudioGlassDisabledInk get() = if (Pc.light) Color(0xFF7D828E) else Color(0xFF6B707B)
-private val StudioPaneFill get() = if (Pc.disableLiquidGlass) StudioTabs else if (Pc.light) Color(0x8EFFFFFF) else Color(0x4623262E)
-private val StudioPaneEdge get() = if (Pc.disableLiquidGlass) StudioCardEdge else if (Pc.light) Color(0xB8FFFFFF) else Color(0x2EFFFFFF)
-private val StudioSubCardFill get() = if (Pc.disableLiquidGlass) StudioList else if (Pc.light) Color(0xB8FFFFFF) else Color(0x5230333D)
-private val StudioSubCardEdge get() = if (Pc.disableLiquidGlass) StudioLine else if (Pc.light) Color(0x24000000) else Color(0x28FFFFFF)
+private val StudioPaneFill get() = if (Pc.disableLiquidGlass) StudioTabs else if (Pc.light) Color(0x48FFFFFF) else Color(0x281E2028)
+private val StudioPaneEdge get() = if (Pc.disableLiquidGlass) StudioCardEdge else if (Pc.light) Color(0x80FFFFFF) else Color(0x24FFFFFF)
+private val StudioSubCardFill get() = if (Pc.disableLiquidGlass) StudioList else if (Pc.light) Color(0x6EFFFFFF) else Color(0x3A282B34)
+private val StudioSubCardEdge get() = if (Pc.disableLiquidGlass) StudioLine else if (Pc.light) Color(0x22000000) else Color(0x22FFFFFF)
 private val StudioSourceDarkFill = Color(0xFF191B20)
 
 /**
@@ -689,10 +691,39 @@ fun BrushStudio(vm: CanvasViewModel) {
         enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(200)),
         exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
     ) {
+        val scrimCol = if (Pc.light) Color(0x34000000) else Color(0x4E000000)
         Box(
             Modifier
                 .fillMaxSize()
-                .background(if (Pc.light) Color(0x3C000000) else Color(0x5A000000))
+                .drawBehind {
+                    if (Pc.disableLiquidGlass) {
+                        drawRect(scrimCol)
+                    } else {
+                        val _ver = vm.backdrops.version
+                        val glassRects = vm.backdrops.allGlassRects()
+                        if (_ver < 0 || glassRects.isEmpty()) {
+                            drawRect(scrimCol)
+                        } else {
+                            val holes = Path().apply {
+                                for (r in glassRects) {
+                                    val cr = r[4].coerceAtLeast(0f)
+                                    addRoundRect(
+                                        androidx.compose.ui.geometry.RoundRect(
+                                            r[0], r[1], r[2], r[3],
+                                            CornerRadius(cr, cr),
+                                        ),
+                                    )
+                                }
+                            }
+                            clipPath(
+                                holes,
+                                androidx.compose.ui.graphics.ClipOp.Difference,
+                            ) {
+                                drawRect(scrimCol)
+                            }
+                        }
+                    }
+                }
                 .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
         )
     }
@@ -707,24 +738,6 @@ fun BrushStudio(vm: CanvasViewModel) {
 private fun Studio(vm: CanvasViewModel) {
     val outerCorner = 26.dp
     val outerShape = RoundedCornerShape(outerCorner)
-    val glassVeil = if (Pc.light) {
-        androidx.compose.ui.graphics.Brush.verticalGradient(
-            listOf(Color(0xD4F8F9FB), Color(0xC6EEF1F6), Color(0xD0E7ECF3)),
-        )
-    } else {
-        androidx.compose.ui.graphics.Brush.verticalGradient(
-            listOf(Color(0xD6262830), Color(0xCC1C1E24), Color(0xD417191F)),
-        )
-    }
-    val glassRim = if (Pc.light) {
-        androidx.compose.ui.graphics.Brush.verticalGradient(
-            listOf(Color(0xFAFFFFFF), Color(0x94FFFFFF), Color(0xCCFFFFFF)),
-        )
-    } else {
-        androidx.compose.ui.graphics.Brush.verticalGradient(
-            listOf(Color(0x5CFFFFFF), Color(0x22FFFFFF), Color(0x3AFFFFFF)),
-        )
-    }
     val surfaceMod = if (Pc.disableLiquidGlass) {
         Modifier
             .shadow(22.dp, outerShape, ambientColor = Color(0x34000000), spotColor = Color(0x44000000))
@@ -732,11 +745,33 @@ private fun Studio(vm: CanvasViewModel) {
             .background(StudioBack)
     } else {
         Modifier
-            .shadow(28.dp, outerShape, ambientColor = Color(0x38000000), spotColor = Color(0x4C000000))
             .then(rememberFrost(outerCorner, BarGlass()))
+            .drawBehind {
+                val rPx = outerCorner.toPx()
+                val outline = Path().apply {
+                    addRoundRect(
+                        androidx.compose.ui.geometry.RoundRect(
+                            0f, 0f, size.width, size.height,
+                            CornerRadius(rPx, rPx),
+                        ),
+                    )
+                }
+                drawIntoCanvas { canvas ->
+                    val shadowPaint = androidx.compose.ui.graphics.Paint().apply {
+                        color = Pc.PopoverShadow
+                        asFrameworkPaint().maskFilter = android.graphics.BlurMaskFilter(
+                            Pc.PopoverShadowRadius.toPx(),
+                            android.graphics.BlurMaskFilter.Blur.NORMAL,
+                        )
+                    }
+                    canvas.save()
+                    canvas.clipPath(outline, androidx.compose.ui.graphics.ClipOp.Difference)
+                    canvas.drawPath(outline, shadowPaint)
+                    canvas.restore()
+                }
+                drawPath(outline, Pc.PopoverFrost)
+            }
             .clip(outerShape)
-            .background(glassVeil)
-            .border(1.25.dp, glassRim, outerShape)
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

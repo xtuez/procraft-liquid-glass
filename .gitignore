@@ -12,3 +12,10 @@ replay_pid*.log
 /ios/ProCraft.xcodeproj/
 # Python bytecode from the tools
 __pycache__/
+
+# Local extracted ibisPaint assets & temporary helper scripts (never push)
+crates/core/src/ibis_native/ibis_assets.bin
+/patch_*.py
+/dump_*.py
+/diag_*.py
+/inspect_*.py

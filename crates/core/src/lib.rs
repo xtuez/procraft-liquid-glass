@@ -157,6 +157,7 @@ mod outline_tests;
 mod paper_picture;
 mod plugin_api;
 mod plugin_artwork;
+mod ibis_native;
 mod plugin_brushes;
 mod plugin_canvas;
 mod plugin_commands;
@@ -518,11 +519,11 @@ pub(crate) const STRIPE_PERIOD_PT: f32 = 10.0;
 pub(crate) const STRIPE_SPEED_PT: f32 = 10.0;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// How far what is behind a frosted panel is blurred (Gaussian sigma, points).
-pub(crate) const BACKDROP_SIGMA_PT: f32 = 2.5;
+pub(crate) const BACKDROP_SIGMA_PT: f32 = 6.8;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// How far what is behind the thin glass of the side bar's slider tracks is softened (Gaussian
 /// sigma, points).
-pub(crate) const WINDOW_SIGMA_PT: f32 = 1.9;
+pub(crate) const WINDOW_SIGMA_PT: f32 = 5.4;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// How dark the bands over what is not selected are, at full selection mask visibility.
 pub(crate) const STRIPE_COVERAGE: f32 = 0.25;
@@ -5448,4 +5449,168 @@ pub(crate) fn grain_start(seed: u32) -> [f32; 2] {
     let a = mix(seed);
     let b = mix(a ^ 0x9e37_79b9);
     [(a >> 8) as f32 / (1 << 24) as f32, (b >> 8) as f32 / (1 << 24) as f32]
+}
+
+
+/// Downsampled composite preview of paint stored outside the canvas bounds (premultiplied RGBA8),
+/// shown semi-transparently outside the canvas while the artboard indicator frame is visible.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct OffCanvasPreview {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// Composites every visible layer's off-canvas tiles into a lightweight premultiplied RGBA8 bitmap
+    /// (at most `max_side` pixels on its longest edge), or `None` when nothing extends past the canvas.
+    pub fn off_canvas_preview(&self, max_side: u32) -> Option<OffCanvasPreview> {
+        use procraft_engine::geom::IRect;
+        use procraft_engine::outside::SIDE;
+
+        let (cw, ch, entries): (i32, i32, Vec<(f32, std::sync::Arc<procraft_engine::outside::Paint>)>) = {
+            let guard = self.shared.lock();
+            let st = &*guard;
+            let cw = st.doc.width() as i32;
+            let ch = st.doc.height() as i32;
+            let mut list = Vec::new();
+            for layer in st.doc.layers().iter() {
+                let Some(paint) = &layer.outside else { continue };
+                if !layer.visible || layer.opacity <= 0.0 {
+                    continue;
+                }
+                let mut alpha = layer.opacity.clamp(0.0, 1.0);
+                let mut parent = layer.parent;
+                let mut hops = 0u32;
+                let mut shown = true;
+                while let Some(pid) = parent {
+                    if hops > 32 {
+                        break;
+                    }
+                    hops += 1;
+                    let Some(p) = st.doc.layer(pid) else { break };
+                    if !p.visible || p.opacity <= 0.0 {
+                        shown = false;
+                        break;
+                    }
+                    alpha *= p.opacity.clamp(0.0, 1.0);
+                    parent = p.parent;
+                }
+                if shown && alpha > 0.001 {
+                    list.push((alpha, std::sync::Arc::clone(paint)));
+                }
+            }
+            (cw, ch, list)
+        };
+
+        if entries.is_empty() {
+            return None;
+        }
+
+        let mut total = IRect::EMPTY;
+        for (_, paint) in &entries {
+            let b = paint.bounds();
+            if !b.is_empty() {
+                total = total.union(b);
+            }
+        }
+        if total.is_empty() {
+            return None;
+        }
+
+        let bw = total.width();
+        let bh = total.height();
+        if bw == 0 || bh == 0 {
+            return None;
+        }
+        let limit = max_side.clamp(64, 1024);
+        let (iw, ih) = if bw.max(bh) <= limit {
+            (bw, bh)
+        } else if bw >= bh {
+            (limit, ((u64::from(bh) * u64::from(limit)) / u64::from(bw)).max(1) as u32)
+        } else {
+            (((u64::from(bw) * u64::from(limit)) / u64::from(bh)).max(1) as u32, limit)
+        };
+
+        let mut out = vec![0u8; (iw as usize) * (ih as usize) * 4];
+        let mut any_pixel = false;
+
+        for (layer_alpha, paint) in &entries {
+            let Ok(tiles) = paint.tiles() else { continue };
+            let la = (layer_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+            if la == 0 {
+                continue;
+            }
+            for (&(tx, ty), tile) in tiles {
+                let tb = tile.bounds();
+                if tb.is_empty() {
+                    continue;
+                }
+                let Some(rgba) = tile.pixels() else { continue };
+                let dx0 = ((i64::from(tb.x0 - total.x0) * i64::from(iw)) / i64::from(bw)).clamp(0, i64::from(iw)) as u32;
+                let dx1 = ((i64::from(tb.x1 - total.x0) * i64::from(iw) + i64::from(bw) - 1) / i64::from(bw))
+                    .clamp(0, i64::from(iw)) as u32;
+                let dy0 = ((i64::from(tb.y0 - total.y0) * i64::from(ih)) / i64::from(bh)).clamp(0, i64::from(ih)) as u32;
+                let dy1 = ((i64::from(tb.y1 - total.y0) * i64::from(ih) + i64::from(bh) - 1) / i64::from(bh))
+                    .clamp(0, i64::from(ih)) as u32;
+
+                for dy in dy0..dy1 {
+                    let cy = total.y0 + (((i64::from(dy) * 2 + 1) * i64::from(bh)) / (2 * i64::from(ih))) as i32;
+                    let sy = cy - ty;
+                    if !(0..SIDE).contains(&sy) {
+                        continue;
+                    }
+                    let row_src = (sy as usize) * (SIDE as usize);
+                    let row_dst = (dy as usize) * (iw as usize);
+                    for dx in dx0..dx1 {
+                        let cx = total.x0 + (((i64::from(dx) * 2 + 1) * i64::from(bw)) / (2 * i64::from(iw))) as i32;
+                        if cx >= 0 && cx < cw && cy >= 0 && cy < ch {
+                            continue;
+                        }
+                        let sx = cx - tx;
+                        if !(0..SIDE).contains(&sx) {
+                            continue;
+                        }
+                        let si = (row_src + sx as usize) * 4;
+                        let sa0 = u32::from(rgba[si + 3]);
+                        if sa0 == 0 {
+                            continue;
+                        }
+                        let sr = (u32::from(rgba[si]) * la + 127) / 255;
+                        let sg = (u32::from(rgba[si + 1]) * la + 127) / 255;
+                        let sb = (u32::from(rgba[si + 2]) * la + 127) / 255;
+                        let sa = (sa0 * la + 127) / 255;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let di = (row_dst + dx as usize) * 4;
+                        let inv = 255 - sa;
+                        out[di] = (sr + (u32::from(out[di]) * inv + 127) / 255).min(255) as u8;
+                        out[di + 1] = (sg + (u32::from(out[di + 1]) * inv + 127) / 255).min(255) as u8;
+                        out[di + 2] = (sb + (u32::from(out[di + 2]) * inv + 127) / 255).min(255) as u8;
+                        out[di + 3] = (sa + (u32::from(out[di + 3]) * inv + 127) / 255).min(255) as u8;
+                        any_pixel = true;
+                    }
+                }
+            }
+        }
+
+        if !any_pixel {
+            return None;
+        }
+        Some(OffCanvasPreview {
+            x: total.x0,
+            y: total.y0,
+            width: bw,
+            height: bh,
+            img_width: iw,
+            img_height: ih,
+            rgba: out,
+        })
+    }
 }

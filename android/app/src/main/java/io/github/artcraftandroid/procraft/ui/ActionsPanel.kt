@@ -190,6 +190,30 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
     var interfaceMenu by remember { mutableStateOf(false) }
     // a PDF waiting on its quality
     var pdfAsking by remember { mutableStateOf<CanvasViewModel.Export?>(null) }
+    var pdfAskingArtboards by remember { mutableStateOf(false) }
+    var pdfAskingShareAll by remember { mutableStateOf(false) }
+    fun shareArtboards(format: String, pdfQuality: Int = 100) {
+        vm.viewModelScope.launch {
+            vm.exportAllArtboardsSeparate(format, pdfQuality)?.let { (files, mime) ->
+                offerToShare(vm, context, files, mime)
+            }
+        }
+    }
+    fun shareAllCombined(format: String, pdfQuality: Int = 100) {
+        vm.viewModelScope.launch {
+            vm.exportAllArtboardsCombined(format, pdfQuality)?.let { (file, mime) ->
+                offerToShare(vm, context, listOf(file), mime)
+            }
+        }
+    }
+    PdfQualityAlert(pdfAskingArtboards, onCancel = { pdfAskingArtboards = false }) { quality ->
+        pdfAskingArtboards = false
+        shareArtboards("PDF", quality.jpeg)
+    }
+    PdfQualityAlert(pdfAskingShareAll, onCancel = { pdfAskingShareAll = false }) { quality ->
+        pdfAskingShareAll = false
+        shareAllCombined("PDF", quality.jpeg)
+    }
     // made outside the panel, which may be closed meanwhile; cancelled or failed (that is told),
     // nothing is shared
     fun share(kind: CanvasViewModel.Export, pdfQuality: Int = 100) {
@@ -360,6 +384,23 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                 Act(tr("Animated PNG")) { vm.animatedExport = CanvasViewModel.Animated.PNG },
                 Act(tr("Animated MP4")) { vm.animatedExport = CanvasViewModel.Animated.MP4 },
                 Act(tr("Animated HEVC")) { vm.animatedExport = CanvasViewModel.Animated.HEVC },
+            ),
+            listOf(
+                Heading(tr("Share All")),
+                Act(CanvasViewModel.OWN_LABEL) { shareAllCombined(CanvasViewModel.OWN_LABEL) },
+                Act(CanvasViewModel.PACKAGE_LABEL) { shareAllCombined(CanvasViewModel.PACKAGE_LABEL) },
+                Act(tr("PSD")) { shareAllCombined("PSD") },
+                Act(tr("PDF")) { pdfAskingShareAll = true },
+            ),
+            listOf(
+                Heading(tr("Share Artboards")),
+                Act(tr("PNG Files")) { shareArtboards("PNG") },
+                Act(tr("JPEG Files")) { shareArtboards("JPEG") },
+                Act(tr("PSD Files")) { shareArtboards("PSD") },
+                Act(tr("PDF Files")) { pdfAskingArtboards = true },
+                Act(tr("TIFF Files")) { shareArtboards("TIFF") },
+                Act("${CanvasViewModel.OWN_LABEL} Files") { shareArtboards(CanvasViewModel.OWN_LABEL) },
+                Act("${CanvasViewModel.PACKAGE_LABEL} Files") { shareArtboards(CanvasViewModel.PACKAGE_LABEL) },
             ),
         )
         5 -> listOfNotNull(

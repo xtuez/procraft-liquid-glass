@@ -241,8 +241,13 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
         if (open != null) last[0] = open
         last[0]?.let { (l, row) -> LayerOptions(open != null, vm, l, row.center.y, onRename = { renaming = l.id }, onDone = { options = null }) }
         Box {
+            val activeBoardLabel = if (vm.collectionBoards.size > 1) {
+                vm.collectionBoards.firstOrNull { it.id == vm.activeBoardId }?.name?.let { "${tr("Layers")} · $it" } ?: tr("Layers")
+            } else {
+                tr("Layers")
+            }
             PanelHeader(
-                tr("Layers"),
+                activeBoardLabel,
                 chevron = false,
                 onTitle = null,
                 menu = {},
@@ -731,26 +736,71 @@ private fun LayersTitleMenu(open: Boolean, vm: CanvasViewModel, onDismiss: () ->
     val flyWidth = 228.dp
     val mainWidth = 276.dp
     val totalWidth = flyWidth + 8.dp + mainWidth
-    MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f, 0f)) { look ->
+    val densityNow = LocalDensity.current
+    val viewNow = androidx.compose.ui.platform.LocalView.current
+    val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
+    val popupHeight = (screenH - 112.dp).coerceIn(360.dp, 620.dp)
+    var anchorBounds by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    // Track live window position of the (...) trigger button as LayersPanel grows/shrinks in Bottom interface
+    Box(
+        Modifier
+            .size(0.dp)
+            .onGloballyPositioned { c ->
+                val b = c.parentLayoutCoordinates?.boundsInWindow() ?: c.boundsInWindow()
+                if (b.height > 1f) anchorBounds = b
+            },
+    )
+    val winHeightPx = viewNow.height.toFloat().takeIf { it > 1f } ?: with(densityNow) { screenH.toPx() }
+    val safeTopPx = with(densityNow) { (Pc.barShown + 8.dp).toPx() }
+    val safeBotPx = with(densityNow) { 12.dp.toPx() }
+    val ab = anchorBounds
+    val liveAbove = if (ab != null) {
+        val spaceAbove = (ab.top - gapPx - safeTopPx).coerceAtLeast(0f)
+        val spaceBelow = (winHeightPx - ab.bottom - gapPx - safeBotPx).coerceAtLeast(0f)
+        val wantBelowPx = with(densityNow) { 420.dp.toPx() }
+        spaceBelow < wantBelowPx && spaceAbove > spaceBelow
+    } else {
+        false
+    }
+    val liveBoxH = if (ab != null) {
+        val spaceAbove = (ab.top - gapPx - safeTopPx).coerceAtLeast(0f)
+        val spaceBelow = (winHeightPx - ab.bottom - gapPx - safeBotPx).coerceAtLeast(0f)
+        with(densityNow) { (if (liveAbove) spaceAbove else spaceBelow).toDp() }.coerceIn(220.dp, popupHeight)
+    } else {
+        popupHeight
+    }
+    val latchedAbove = remember { mutableStateOf(liveAbove) }
+    val latchedBoxH = remember { mutableStateOf(liveBoxH) }
+    if (open) {
+        latchedAbove.value = liveAbove
+        latchedBoxH.value = liveBoxH
+    }
+    val openAbove = if (open) liveAbove else latchedAbove.value
+    val menuBoxH = if (open) liveBoxH else latchedBoxH.value
+
+    MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f, if (openAbove) 1f else 0f)) { look ->
         PcPopup(
-            popupPositionProvider = MenuPlace { a, size -> IntOffset(a.right - size.width, a.bottom + gapPx) },
+            popupPositionProvider = MenuPlace { a, size ->
+                val y = if (openAbove) a.top - gapPx - size.height else a.bottom + gapPx
+                IntOffset(a.right - size.width, y)
+            },
             onDismissRequest = dismissAll,
             properties = PopupProperties(focusable = true),
         ) {
-            // Fixed popup bounds so opening/closing the Adjustments fly-out NEVER shifts the (...) menu
+            // Fixed popup bounds anchored tightly to the (...) button so Adjustments fly-out never shifts it
             Box(
                 Modifier
                     .width(totalWidth)
-                    .height(480.dp)
+                    .height(menuBoxH)
                     .pointerInput(Unit) { detectTapGestures { dismissAll() } },
             ) {
-                Box(Modifier.align(Alignment.TopStart)) {
-                    MenuPresence(open && adjFlyout, androidx.compose.ui.graphics.TransformOrigin(1f, 0.16f)) { flyLook ->
+                Box(Modifier.align(if (openAbove) Alignment.BottomStart else Alignment.TopStart)) {
+                    MenuPresence(open && adjFlyout, androidx.compose.ui.graphics.TransformOrigin(1f, if (openAbove) 0.84f else 0.16f)) { flyLook ->
                         val flyScroll = rememberScrollState()
                         Column(
                             flyLook
                                 .width(flyWidth)
-                                .heightIn(max = 472.dp)
+                                .heightIn(max = (menuBoxH - 8.dp).coerceAtLeast(180.dp))
                                 .liquidGlassMenu(20.dp, overPanel = true)
                                 .clickable(interactionSource = null, indication = null) {}
                                 .verticalScroll(flyScroll)
@@ -790,15 +840,33 @@ private fun LayersTitleMenu(open: Boolean, vm: CanvasViewModel, onDismiss: () ->
                         }
                     }
                 }
+                val mainScroll = rememberScrollState()
                 Column(
                     Modifier
-                        .align(Alignment.TopEnd)
+                        .align(if (openAbove) Alignment.BottomEnd else Alignment.TopEnd)
                         .then(look)
                         .width(mainWidth)
+                        .heightIn(max = menuBoxH)
                         .liquidGlassMenu(20.dp, overPanel = true)
                         .clickable(interactionSource = null, indication = null) {}
+                        .verticalScroll(mainScroll)
                         .padding(vertical = 7.dp),
                 ) {
+                    MenuItem(PcIcons.PlusMedium, tr("Add Artboard"), iconSize = 22.dp) {
+                        dismissAll()
+                        vm.addCollectionArtboard()
+                    }
+                    if (vm.collectionBoards.size > 1) {
+                        MenuItem(PcIcons.Layers, tr("Duplicate Artboard"), iconSize = 24.dp) {
+                            dismissAll()
+                            vm.duplicateActiveArtboard()
+                        }
+                        MenuItem(PcIcons.FullScreen, tr("Fit All Artboards"), iconSize = 24.dp) {
+                            dismissAll()
+                            vm.fitAllCollectionBoards()
+                        }
+                    }
+                    MenuDivider(gap = 6.dp)
                     MenuItem(PcIcons.MenuSelectAll, tr("Select All")) {
                         dismissAll()
                         vm.pickAllLayers()

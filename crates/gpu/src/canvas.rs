@@ -4326,6 +4326,7 @@ pub(crate) struct Pipelines {
     uniform_layout: wgpu::BindGroupLayout,
     stamp: wgpu::RenderPipeline,
     stamp_max: wgpu::RenderPipeline,
+    stamp_behind: wgpu::RenderPipeline,
     /// What strokes build up in here (see [`Abilities::stroke_format`]).
     stroke_format: wgpu::TextureFormat,
     /// The compute passes, where the GPU runs them; else the fragment passes in their place.
@@ -10688,6 +10689,7 @@ impl Canvas {
                         if count > 0 {
                             pass.set_pipeline(match style.rendering {
                                 Rendering::Strongest => &self.pipelines.stamp_max,
+                                _ if style.blend == BRUSH_BEHIND => &self.pipelines.stamp_behind,
                                 _ => &self.pipelines.stamp,
                             });
                             pass.set_bind_group(0, &self.uniform_bind, &[offset]);
@@ -16532,7 +16534,9 @@ impl Canvas {
                 0,
                 self.stamp_buffer.slice(u64::from(predicted.start) * size..u64::from(predicted.end) * size),
             );
-            pass.draw(0..6, 0..predicted.end - predicted.start);
+            if style.full_shape.is_none() {
+                pass.draw(0..6, 0..predicted.end - predicted.start);
+            }
         }
 
         // the brush cursor's outline, on the window's own view: each of its pixels 1 - v² of what
@@ -16727,7 +16731,7 @@ impl Canvas {
     ) -> (f32, bool) {
         let device = &gpu.device;
         // Downsample proportionally so thin Liquid Glass (sigma ~5..7.5 px) runs at 1/4..1/9 pixels
-        let target_texels = if self.backdrop_texels <= 2.5 { 2.0 } else { 2.5 };
+        let target_texels = if self.backdrop_texels <= 2.5 { 2.5 } else { 4.2 };
         let k = (backdrop.sigma / target_texels).floor().clamp(1.0, 16.0);
         let size = (
             ((target.size.0 as f32 / k).ceil() as u32).max(1),
@@ -16958,7 +16962,7 @@ impl Canvas {
         if !(sigma_w.is_finite() && sigma_w > 0.0) {
             return None;
         }
-        let target_texels = if self.backdrop_texels <= 2.5 { 2.0 } else { 2.2 };
+        let target_texels = if self.backdrop_texels <= 2.5 { 2.2 } else { 3.6 };
         let k = (sigma_w / target_texels).floor().clamp(1.0, 16.0);
         let sigma = sigma_w / k;
         let radius = (sigma * 3.0).ceil().min(64.0);
@@ -19082,6 +19086,21 @@ impl Pipelines {
         };
         let stamp = stamp_pipeline("stamp", PREMULTIPLIED_OVER);
         let stamp_max = stamp_pipeline("stamp max", MAXIMUM);
+        let stamp_behind = stamp_pipeline(
+            "stamp behind",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+        );
         let full = |label, entry, blend| {
             crate::render_pipeline(
                 device,
@@ -19179,6 +19198,7 @@ impl Pipelines {
             ),
             stamp,
             stamp_max,
+            stamp_behind,
             stroke_format: abilities.stroke_format,
             fragments,
             compute,
@@ -20881,6 +20901,9 @@ pub enum TipKind {
     /// Each pixel's grey picks a colour between the stroke's (black) and its secondary colour
     /// (white), as far as it is opaque.
     Gradient = 3,
+    /// Red-template colour tip (ibisPaint): red ink channel tints to the stroke's colour while
+    /// neutral white (G/B) stays pure white even when painting with black, as far as it is opaque.
+    RedTint = 4,
 }
 
 impl TipKind {

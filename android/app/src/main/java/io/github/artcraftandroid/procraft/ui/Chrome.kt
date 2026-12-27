@@ -1,4 +1,5 @@
 package io.github.artcraftandroid.procraft.ui
+import androidx.compose.ui.layout.boundsInRoot
 
 import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
@@ -178,7 +179,7 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) 
             }
         }
 
-        val leftActive = !Pc.disableLiquidGlass && (vm.panel == Panel.ACTIONS || vm.panel == Panel.SHAPE_TOOL || vm.panel == Panel.ADJUSTMENTS)
+        val leftActive = !Pc.disableLiquidGlass && (vm.panel == Panel.ACTIONS || vm.panel == Panel.SHAPE_TOOL || vm.panel == Panel.ADJUSTMENTS || vm.panel == Panel.ARTBOARDS)
         val rightActive = !Pc.disableLiquidGlass && (vm.panel == Panel.BRUSHES || vm.panel == Panel.SPECIAL_PEN || vm.panel == Panel.LAYERS || vm.panel == Panel.COLOR)
         LiquidMorphAnchor(
             anchorId = "top_left",
@@ -243,6 +244,7 @@ private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean)
         onHold = { vm.reloadSelection() },
     ) { vm.toggleSelecting() }
     ActionButton(PcIcons.Transform, tr("Transform"), fit.button, selected = vm.transforming, glyph = 44.dp, upright = upright) { vm.toggleTransform() }
+    ArtboardTopBarButton(vm, fit.button, upright = upright)
 }
 
 /** The tools, Layers and the colour: the top bar's right half, standing in a column while [upright]. */
@@ -284,7 +286,7 @@ val TopBarHalfEnd = 10.dp
 fun topBarHalfLength(left: Boolean, barWidth: Dp): Dp {
     val fit = Pc.barFit(barWidth)
     return if (left) {
-        TopBarHalfEnd * 2 + Pc.GalleryWidth + (fit.button + fit.actionGap) * 5
+        TopBarHalfEnd * 2 + Pc.GalleryWidth + (fit.button + fit.actionGap) * 6
     } else {
         TopBarHalfEnd * 2 + fit.button * 7 + fit.toolGap * 6
     }
@@ -1480,12 +1482,22 @@ fun BottomUnifiedBar(
 
                     // Middle cluster: Proportional Size & Opacity sliders + Undo & Redo
                     if (showSliders) {
+                        val sizePctAnchorRef = remember { arrayOfNulls<androidx.compose.ui.geometry.Rect>(1) }
+                        val opacityPctAnchorRef = remember { arrayOfNulls<androidx.compose.ui.geometry.Rect>(1) }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Box(
-                                Modifier.widthIn(min = 32.dp).height(34.dp).tap { vm.openSliderNumeric(true, 120f) },
+                                Modifier
+                                    .widthIn(min = 32.dp)
+                                    .height(34.dp)
+                                    .onGloballyPositioned { sizePctAnchorRef[0] = it.boundsInRoot() }
+                                    .tap {
+                                        val b = sizePctAnchorRef[0]
+                                        if (b != null) vm.openSliderNumeric(true, b.top, b.center.x)
+                                        else vm.openSliderNumeric(true, 120f)
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text("${sideSliderShownPercent(true, vm.size)}%", color = dockText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -1510,7 +1522,15 @@ fun BottomUnifiedBar(
                                 notches = vm.opacityNotches,
                             )
                             Box(
-                                Modifier.widthIn(min = 36.dp).height(34.dp).tap { vm.openSliderNumeric(false, 120f) },
+                                Modifier
+                                    .widthIn(min = 36.dp)
+                                    .height(34.dp)
+                                    .onGloballyPositioned { opacityPctAnchorRef[0] = it.boundsInRoot() }
+                                    .tap {
+                                        val b = opacityPctAnchorRef[0]
+                                        if (b != null) vm.openSliderNumeric(false, b.top, b.center.x)
+                                        else vm.openSliderNumeric(false, 120f)
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text("${sideSliderShownPercent(false, vm.opacity)}%", color = dockText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -1708,7 +1728,8 @@ fun BottomToolRail(
         vm.panel == Panel.ACTIONS ||
             vm.panel == Panel.ADJUSTMENTS ||
             vm.panel == Panel.BRUSHES ||
-            vm.panel == Panel.SPECIAL_PEN
+            vm.panel == Panel.SPECIAL_PEN ||
+            vm.panel == Panel.ARTBOARDS
         )
     val btn = ((maxHeight - 180.dp) / 9f).coerceIn(32.dp, 42.dp)
     val panelOpen = vm.panel == Panel.LAYERS || vm.panel == Panel.COLOR || vm.transforming || vm.selecting || vm.adjustment != null
@@ -1742,26 +1763,30 @@ fun BottomToolRail(
                     fallbackText = Pc.BarText,
                     fallbackRing = Pc.ColorRing,
                 ) {
-                    ActionButton(
-                        PcIcons.Actions,
-                        tr("Actions"),
-                        btn,
-                        selected = vm.panel == Panel.ACTIONS,
-                        upright = true,
-                        panelGroup = "panel_actions",
-                        dragOpen = { if (vm.panel != Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
-                        dragDismiss = { if (vm.panel == Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
-                    ) { vm.toggle(Panel.ACTIONS) }
-                    ActionButton(
-                        PcIcons.Adjustments,
-                        tr("Adjustments"),
-                        btn,
-                        selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring,
-                        upright = true,
-                        panelGroup = "panel_adjustments",
-                        dragOpen = { if (vm.panel != Panel.ADJUSTMENTS) vm.adjustmentsPressed() },
-                        dragDismiss = { if (vm.panel == Panel.ADJUSTMENTS) vm.toggle(Panel.ADJUSTMENTS) },
-                    ) { vm.adjustmentsPressed() }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("ACTIONS", it.boundsInRoot().center.y) }) {
+                        ActionButton(
+                            PcIcons.Actions,
+                            tr("Actions"),
+                            btn,
+                            selected = vm.panel == Panel.ACTIONS,
+                            upright = true,
+                            panelGroup = "panel_actions",
+                            dragOpen = { if (vm.panel != Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
+                            dragDismiss = { if (vm.panel == Panel.ACTIONS) vm.toggle(Panel.ACTIONS) },
+                        ) { vm.toggle(Panel.ACTIONS) }
+                    }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("ADJUSTMENTS", it.boundsInRoot().center.y) }) {
+                        ActionButton(
+                            PcIcons.Adjustments,
+                            tr("Adjustments"),
+                            btn,
+                            selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring,
+                            upright = true,
+                            panelGroup = "panel_adjustments",
+                            dragOpen = { if (vm.panel != Panel.ADJUSTMENTS) vm.adjustmentsPressed() },
+                            dragDismiss = { if (vm.panel == Panel.ADJUSTMENTS) vm.toggle(Panel.ADJUSTMENTS) },
+                        ) { vm.adjustmentsPressed() }
+                    }
                     ActionButton(
                         PcIcons.Transform,
                         tr("Transform"),
@@ -1770,52 +1795,65 @@ fun BottomToolRail(
                         glyph = 40.dp,
                         upright = true,
                     ) { vm.toggleTransform() }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("ARTBOARDS", it.boundsInRoot().center.y) }) {
+                        ArtboardTopBarButton(vm, btn, upright = true)
+                    }
 
                     Box(Modifier.padding(vertical = 3.dp).size(24.dp, 1.dp).background(divColor))
 
-                    ToolButton(
-                        if (vm.adjustPencil) PcIcons.BrushPaintedOn else PcIcons.Brush,
-                        tr("Paint"),
-                        btn,
-                        selected = vm.adjustPencil || (!panelOpen && !vm.specialPenActive && vm.tool == ToolKind.PAINT),
-                        onHold = { vm.toolHeld(ToolKind.PAINT) },
-                        upright = true,
-                    ) { vm.toolPressed(ToolKind.PAINT) }
-                    ToolButton(
-                        PcIcons.BlurDrop,
-                        tr("Blur"),
-                        btn,
-                        selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.BLUR,
-                        onHold = { vm.toolHeld(ToolKind.BLUR) },
-                        upright = true,
-                        rotation = 45f,
-                    ) { vm.toolPressed(ToolKind.BLUR) }
-                    ToolButton(
-                        PcIcons.Smudge,
-                        tr("Smudge"),
-                        btn,
-                        selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.SMUDGE,
-                        onHold = { vm.toolHeld(ToolKind.SMUDGE) },
-                        upright = true,
-                    ) { vm.toolPressed(ToolKind.SMUDGE) }
-                    ToolButton(
-                        PcIcons.Erase,
-                        tr("Erase"),
-                        btn,
-                        selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.ERASE,
-                        onHold = { vm.toolHeld(ToolKind.ERASE) },
-                        upright = true,
-                    ) { vm.toolPressed(ToolKind.ERASE) }
-                    ToolButton(
-                        PcIcons.SpecialPen,
-                        tr("Special Pen"),
-                        btn,
-                        selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN,
-                        upright = true,
-                        panelGroup = "panel_special_pen",
-                        dragOpen = { if (vm.panel != Panel.SPECIAL_PEN) vm.specialPenPressed() },
-                        dragDismiss = { if (vm.panel == Panel.SPECIAL_PEN) vm.toggle(Panel.SPECIAL_PEN) },
-                    ) { vm.specialPenPressed() }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("BRUSH_PAINT", it.boundsInRoot().center.y) }) {
+                        ToolButton(
+                            if (vm.adjustPencil) PcIcons.BrushPaintedOn else PcIcons.Brush,
+                            tr("Paint"),
+                            btn,
+                            selected = vm.adjustPencil || (!panelOpen && !vm.specialPenActive && vm.tool == ToolKind.PAINT),
+                            onHold = { vm.toolHeld(ToolKind.PAINT) },
+                            upright = true,
+                        ) { vm.toolPressed(ToolKind.PAINT) }
+                    }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("BRUSH_BLUR", it.boundsInRoot().center.y) }) {
+                        ToolButton(
+                            PcIcons.BlurDrop,
+                            tr("Blur"),
+                            btn,
+                            selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.BLUR,
+                            onHold = { vm.toolHeld(ToolKind.BLUR) },
+                            upright = true,
+                            rotation = 45f,
+                        ) { vm.toolPressed(ToolKind.BLUR) }
+                    }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("BRUSH_SMUDGE", it.boundsInRoot().center.y) }) {
+                        ToolButton(
+                            PcIcons.Smudge,
+                            tr("Smudge"),
+                            btn,
+                            selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.SMUDGE,
+                            onHold = { vm.toolHeld(ToolKind.SMUDGE) },
+                            upright = true,
+                        ) { vm.toolPressed(ToolKind.SMUDGE) }
+                    }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("BRUSH_ERASE", it.boundsInRoot().center.y) }) {
+                        ToolButton(
+                            PcIcons.Erase,
+                            tr("Erase"),
+                            btn,
+                            selected = !panelOpen && !vm.specialPenActive && vm.tool == ToolKind.ERASE,
+                            onHold = { vm.toolHeld(ToolKind.ERASE) },
+                            upright = true,
+                        ) { vm.toolPressed(ToolKind.ERASE) }
+                    }
+                    Box(Modifier.onGloballyPositioned { vm.setBottomRailButtonY("SPECIAL_PEN", it.boundsInRoot().center.y) }) {
+                        ToolButton(
+                            PcIcons.SpecialPen,
+                            tr("Special Pen"),
+                            btn,
+                            selected = vm.specialPenActive || vm.panel == Panel.SPECIAL_PEN,
+                            upright = true,
+                            panelGroup = "panel_special_pen",
+                            dragOpen = { if (vm.panel != Panel.SPECIAL_PEN) vm.specialPenPressed() },
+                            dragDismiss = { if (vm.panel == Panel.SPECIAL_PEN) vm.toggle(Panel.SPECIAL_PEN) },
+                        ) { vm.specialPenPressed() }
+                    }
 
                     Box(Modifier.padding(vertical = 3.dp).size(24.dp, 1.dp).background(divColor))
 
@@ -2016,4 +2054,81 @@ private fun HorizontalBrushSlider(
                 }
             },
     )
+}
+
+/**
+ * Minimalist modern 45-degree Artboards button (clean rounded page + plus badge),
+ * placed right beside the Transform cursor on the left top bar pill.
+ */
+@Composable
+private fun ArtboardTopBarButton(
+    vm: CanvasViewModel,
+    width: Dp,
+    upright: Boolean,
+) {
+    val selected = vm.panel == Panel.ARTBOARDS
+    val lit = animateHighlight(selected)
+    val baseInk = LocalGlassInk.current?.glyph ?: Pc.BarGlyph
+    val ink = lerp(baseInk, Pc.BarGlyphSelected, lit)
+    val glyphScale = Pc.barGlyphScale(width)
+    val boxMod = if (upright) {
+        Modifier.size(Pc.BarButtonHeight, width)
+    } else {
+        Modifier.size(width, Pc.BarButtonHeight)
+    }
+    Box(
+        boxMod.tap { vm.toggle(Panel.ARTBOARDS) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(
+            Modifier
+                .size(16.5.dp * glyphScale)
+                .graphicsLayer {
+                    rotationZ = 45f
+                },
+        ) {
+            val w = size.width
+            val h = size.height
+            val sw = 1.35.dp.toPx() * glyphScale
+
+            // Minimalist rounded document outline with crisp folded top-right corner & open bottom-right for (+)
+            val page = Path().apply {
+                moveTo(w * 0.56f, h * 0.10f)
+                lineTo(w * 0.24f, h * 0.10f)
+                quadraticTo(w * 0.12f, h * 0.10f, w * 0.12f, h * 0.22f)
+                lineTo(w * 0.12f, h * 0.78f)
+                quadraticTo(w * 0.12f, h * 0.90f, w * 0.24f, h * 0.90f)
+                lineTo(w * 0.45f, h * 0.90f)
+            }
+            drawPath(page, ink, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+
+            // Folded corner & upper right side stopping neatly above the (+) circle
+            val fold = Path().apply {
+                moveTo(w * 0.56f, h * 0.10f)
+                lineTo(w * 0.80f, h * 0.34f)
+                lineTo(w * 0.80f, h * 0.46f)
+            }
+            drawPath(fold, ink, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            val innerFold = Path().apply {
+                moveTo(w * 0.56f, h * 0.10f)
+                lineTo(w * 0.56f, h * 0.28f)
+                quadraticTo(w * 0.56f, h * 0.34f, w * 0.62f, h * 0.34f)
+                lineTo(w * 0.80f, h * 0.34f)
+            }
+            drawPath(innerFold, ink, style = Stroke(sw * 0.9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+
+            // Two subtle minimalist content lines inside page
+            drawLine(ink.copy(alpha = 0.55f), Offset(w * 0.26f, h * 0.46f), Offset(w * 0.50f, h * 0.46f), sw * 0.85f, StrokeCap.Round)
+            drawLine(ink.copy(alpha = 0.55f), Offset(w * 0.26f, h * 0.62f), Offset(w * 0.44f, h * 0.62f), sw * 0.85f, StrokeCap.Round)
+
+            // Crisp modern (+) badge at bottom-right
+            val cx = w * 0.73f
+            val cy = h * 0.73f
+            val r = w * 0.23f
+            drawCircle(ink, radius = r, center = Offset(cx, cy), style = Stroke(sw))
+            val arm = r * 0.48f
+            drawLine(ink, Offset(cx - arm, cy), Offset(cx + arm, cy), sw, StrokeCap.Round)
+            drawLine(ink, Offset(cx, cy - arm), Offset(cx, cy + arm), sw, StrokeCap.Round)
+        }
+    }
 }

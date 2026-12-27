@@ -4306,6 +4306,27 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
 /// as it is read (a few side by side, as many as the memory work side by side may hold takes: each
 /// holds its pixels, what they are read from, and its file), none for a clear one; the thumbnail;
 /// the document last.
+/// Imports a layered PSD file on disk into an artwork folder at `dir` so multi-artboard
+/// combined exports can be packaged directly as `.procraft` or `.procreate` files.
+#[uniffi::export]
+pub fn import_psd_to_artwork_dir(psd_path: String, dir: String, name: String) -> Result<(), MobileError> {
+    let bytes = fs::read(&psd_path).map_err(|e| file_error(crate::message!("opening"), e))?;
+    let art = procraft_engine::psd::read(&bytes).map_err(|e| file_error(crate::message!("opening"), format!("{e:?}")))?;
+    let dir = Path::new(&dir);
+    let (w, h) = (art.document.width(), art.document.height());
+    fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
+    let mut files = Vec::with_capacity(art.pixels.len());
+    for (id, rgba) in &art.pixels {
+        let lp = layer_path(dir, *id);
+        write_atomically(&lp, |p| write_layer_file(p, w, h, rgba))?;
+        files.push((*id, Opened::File(lp)));
+    }
+    let name = if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name };
+    let session = CanvasSession::with_document(art.document.clone(), name, Vec::new());
+    session.shared.lock().pending_pixels = files;
+    session.save(dir.to_string_lossy().into_owned())
+}
+
 fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
     art: &procraft_engine::psd::PsdArtwork<'_, S>,
     dir: &Path,

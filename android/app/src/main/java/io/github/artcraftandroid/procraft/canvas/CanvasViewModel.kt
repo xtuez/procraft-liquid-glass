@@ -173,7 +173,7 @@ internal fun sliderPanelKeeps(at: androidx.compose.ui.geometry.Offset, bar: andr
 /** Whether [b] is the brush in use ([current]): the one the library shows highlighted, and opens in the studio when tapped. */
 internal fun isBrushInUse(b: BrushInfo, current: BrushInfo?): Boolean = current != null && current.set == b.set && current.index == b.index
 
-enum class Panel { NONE, LAYERS, COLOR, BRUSHES, ACTIONS, ADJUSTMENTS, SPECIAL_PEN, SHAPE_TOOL }
+enum class Panel { NONE, LAYERS, COLOR, BRUSHES, ACTIONS, ADJUSTMENTS, SPECIAL_PEN, SHAPE_TOOL, ARTBOARDS }
 
 enum class BottomTopPanel { NONE, GUIDES, PRESSURE, QUICK_MENU }
 
@@ -511,13 +511,93 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     var sliderNumericPos by mutableStateOf(Offset.Zero)
         private set
 
-    fun openSliderNumeric(isSize: Boolean, y: Float) {
+    fun openSliderNumeric(isSize: Boolean, y: Float, x: Float = -1f) {
         sliderNumeric = isSize
-        sliderNumericPos = Offset(0f, y)
+        sliderNumericPos = Offset(x, y)
     }
 
     fun closeSliderNumeric() {
         sliderNumeric = null
+    }
+
+    /** Root-space vertical centers (px) of Bottom interface sidebar buttons so each panel anchors to its button. */
+    val bottomRailButtonCenterY = androidx.compose.runtime.mutableStateMapOf<String, Float>()
+
+    fun setBottomRailButtonY(key: String, centerYPx: Float) {
+        val prev = bottomRailButtonCenterY[key]
+        if (prev == null || kotlin.math.abs(prev - centerYPx) > 0.5f) {
+            bottomRailButtonCenterY[key] = centerYPx
+        }
+    }
+
+    class OffCanvasOverlayBitmap(
+        val boardId: String,
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+        val bitmap: androidx.compose.ui.graphics.ImageBitmap,
+    )
+
+    var offCanvasPreview by mutableStateOf<OffCanvasOverlayBitmap?>(null)
+        private set
+    var offCanvasRevision by mutableIntStateOf(0)
+        private set
+    private var offCanvasPreviewJob: kotlinx.coroutines.Job? = null
+    private var offCanvasCheckedSession: CanvasSession? = null
+    private var offCanvasCheckedBoardId: String? = null
+    private var offCanvasCheckedRev: Int = -1
+
+    private fun buildOffCanvasPreview(boardId: String, s: CanvasSession): OffCanvasOverlayBitmap? {
+        val p = runCatching { s.offCanvasPreview(768u) }.getOrNull() ?: return null
+        return runCatching {
+            val w = p.imgWidth.toInt().coerceAtLeast(1)
+            val h = p.imgHeight.toInt().coerceAtLeast(1)
+            val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(p.rgba))
+            OffCanvasOverlayBitmap(
+                boardId = boardId,
+                x = p.x,
+                y = p.y,
+                width = p.width.toInt().coerceAtLeast(1),
+                height = p.height.toInt().coerceAtLeast(1),
+                bitmap = bmp.asImageBitmap(),
+            )
+        }.getOrNull()
+    }
+
+    fun refreshOffCanvasPreview() {
+        if (collectionSwitching) return
+        val s = session ?: run {
+            offCanvasPreview = null
+            offCanvasCheckedSession = null
+            offCanvasCheckedBoardId = null
+            offCanvasCheckedRev = -1
+            return
+        }
+        val targetBoardId = activeBoardId
+        val targetRev = offCanvasRevision
+        if (offCanvasCheckedSession === s &&
+            offCanvasCheckedBoardId == targetBoardId &&
+            offCanvasCheckedRev == targetRev
+        ) {
+            return
+        }
+        if (offCanvasPreview?.boardId != targetBoardId) {
+            offCanvasPreview = null
+        }
+        offCanvasPreviewJob?.cancel()
+        offCanvasPreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            val built = buildOffCanvasPreview(targetBoardId, s)
+            withContext(Dispatchers.Main) {
+                if (!collectionSwitching && session === s && activeBoardId == targetBoardId) {
+                    offCanvasPreview = built
+                    offCanvasCheckedSession = s
+                    offCanvasCheckedBoardId = targetBoardId
+                    offCanvasCheckedRev = targetRev
+                }
+            }
+        }
     }
 
     private var onMask = false
@@ -1956,6 +2036,55 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     var viewMatrix by mutableStateOf(listOf(1f, 0f, 0f, 1f, 0f, 0f))
         private set
 
+    // Canvas Collections (Procreate 6-style freeform multi-artboard inside one project)
+    var collectionRootDir: File? = null
+        private set
+    var sessionEpoch by mutableIntStateOf(0)
+        private set
+    var collectionBoards by mutableStateOf<List<CollectionBoard>>(emptyList())
+        private set
+    var collectionFlows by mutableStateOf<List<CollectionFlow>>(emptyList())
+        private set
+    var activeBoardId by mutableStateOf("main")
+        private set
+    val collectionThumbs = androidx.compose.runtime.mutableStateMapOf<String, ImageBitmap>()
+    var collectionSwitching by mutableStateOf(false)
+        private set
+    var collectionTouchBlocked by mutableStateOf(false)
+        private set
+    var collectionHandoffCover by mutableStateOf(false)
+        private set
+    var collectionHandoffMoved by mutableStateOf(false)
+        private set
+    var visualFocusBoardId by mutableStateOf<String?>(null)
+        private set
+    private var collectionViewAnimJob: kotlinx.coroutines.Job? = null
+
+    fun cancelCollectionViewAnim() {
+        collectionViewAnimJob?.cancel()
+        collectionViewAnimJob = null
+    }
+    var collectionSurfaceActive by mutableStateOf(true)
+        private set
+    var canvasDetach: (() -> CanvasSession?)? = null
+    var canvasRebind: ((CanvasSession) -> Boolean)? = null
+    var collectionSnapGuide by mutableStateOf<ArtboardSnapGuide?>(null)
+        private set
+    private var moveStartBoardPos: Pair<Float, Float>? = null
+    private var moveRawBoardPos: Pair<Float, Float>? = null
+    private var lastSnapLock: Pair<Float?, Float?> = null to null
+    private val collectionUndoStack = mutableListOf<ArtboardUndoNode>()
+    private val collectionRedoStack = mutableListOf<ArtboardUndoNode>()
+    private var sessionCanUndo = false
+    private var sessionCanRedo = false
+    private var inCollectionUndoOrRedo = false
+    var collectionMenuOpen by mutableStateOf(false)
+    private data class PendingBoardView(val zoom: Float, val rotationRad: Float, val originScreen: Offset, val fitAfter: Boolean)
+    private var pendingBoardView: PendingBoardView? = null
+    @Volatile private var handoffTargetFrame: ULong = 1uL
+    private var sessionDetachLatch: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    private var pendingFitAllOnAttach = false
+
     private var pickJob: Job? = null
     private var pendingPick: Pair<Float, Float>? = null
 
@@ -1972,6 +2101,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         refreshPalettes()
         // colour profiles the user imported
         io.github.artcraftandroid.procraft.core.setProfileFolder(File(app.filesDir, "icc").path)
+        io.github.artcraftandroid.procraft.core.setIbisPatternFolder(File(app.filesDir, "ibis_patterns").apply { mkdirs() }.path)
         // artworks being opened, noted until they show: one the app ended while opening is asked
         // about when next picked, not opened at once into the same end
         io.github.artcraftandroid.procraft.core.setOpenMarksFile(File(app.filesDir, "opening.txt").path)
@@ -4356,6 +4486,17 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         )
     }
 
+    data class ArtboardFlightItem(
+        val boardId: String,
+        val tileIndex: Int,
+        val boardX: Float,
+        val boardY: Float,
+        val boardW: Int,
+        val boardH: Int,
+        val picture: androidx.compose.ui.graphics.ImageBitmap?,
+        val isActive: Boolean,
+    )
+
     class GalleryZoom(
         val cell: androidx.compose.ui.geometry.Rect,
         canvas: CanvasPlace,
@@ -4367,10 +4508,15 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val startBgProgress: Float = if (opening) 0f else 1f,
         val picturePreTurned: Boolean = opening,
         val fromStackPath: String? = null,
+        artboardItems: List<ArtboardFlightItem> = emptyList(),
+        artboardTotalCount: Int = 0,
+        val interruptFromOpenT: Float = -1f,
         val id: Long = nextId.incrementAndGet(),
     ) {
         var canvas by mutableStateOf(canvas)
         var picture by mutableStateOf(picture)
+        var artboardItems by mutableStateOf(artboardItems)
+        var artboardTotalCount by mutableIntStateOf(artboardTotalCount)
         // Monotonic frame-clock anchor & lifecycle state owned per flight (never reset on recompose)
         var startNs: Long = 0L
         var durationSec: Float = 0f
@@ -4411,30 +4557,30 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     var gallerySnapVersion by mutableIntStateOf(0)
     var gallerySnapUiKey by mutableStateOf("")
     private val openIoMutex = kotlinx.coroutines.sync.Mutex()
-    fun isArtworkOpen(folderName: String?): Boolean = folderName == null || artworkDir?.name == folderName
+    fun isArtworkOpen(folderName: String?): Boolean = folderName == null || artworkDir?.name == folderName || collectionRootDir?.name == folderName
     private val lastCanvasPlace = mutableMapOf<String, CanvasPlace>()
     private var galleryRefreshJob: kotlinx.coroutines.Job? = null
 
-    private fun readSavedCanvasPlace(a: Artwork): CanvasPlace? = runCatching {
+    private fun readSavedCanvasPlaceFor(dir: File, docWidth: Int, docHeight: Int): CanvasPlace? = runCatching {
         val winW = windowPx.width
         val winH = windowPx.height
-        if (winW <= 1 || winH <= 1 || a.width <= 0 || a.height <= 0) return null
-        val file = File(a.dir, "last_view.json")
+        if (winW <= 1 || winH <= 1 || docWidth <= 0 || docHeight <= 0) return null
+        val file = File(dir, "last_view.json")
         if (!file.isFile) return null
         val obj = org.json.JSONObject(file.readText())
         val docW = obj.optInt("doc_w", 0)
         val docH = obj.optInt("doc_h", 0)
         val savedW = obj.optInt("win_w", 0)
         val savedH = obj.optInt("win_h", 0)
-        if (docW != a.width || docH != a.height || savedW <= 0 || savedH <= 0) return null
+        if (docW != docWidth || docH != docHeight || savedW <= 0 || savedH <= 0) return null
         val cx = obj.optDouble("cx", Double.NaN).toFloat()
         val cy = obj.optDouble("cy", Double.NaN).toFloat()
         val rawZoom = obj.optDouble("zoom", Double.NaN).toFloat()
         val rotation = obj.optDouble("rotation", Double.NaN).toFloat()
         val mirrorX = obj.optBoolean("mirror_x", false)
         if (!cx.isFinite() || !cy.isFinite() || !rawZoom.isFinite() || rawZoom <= 0f || !rotation.isFinite()) return null
-        val dw = a.width.toFloat()
-        val dh = a.height.toFloat()
+        val dw = docWidth.toFloat()
+        val dh = docHeight.toFloat()
         if (cx < -dw || cx > dw * 2f || cy < -dh || cy > dh * 2f) return null
         val sameWindow = kotlin.math.abs(winW - savedW) <= 2 && kotlin.math.abs(winH - savedH) <= 2
         val zoomScale = if (sameWindow) {
@@ -4460,6 +4606,16 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             mirrored = mirrorX,
         )
     }.getOrNull()
+
+    private fun readSavedCanvasPlace(a: Artwork): CanvasPlace? {
+        val folder = io.github.artcraftandroid.procraft.ui.peekArtboardFolderPreview(a.dir)
+        val targetBoard = folder?.boards?.firstOrNull { it.id == folder.activeId }
+        return if (targetBoard != null) {
+            readSavedCanvasPlaceFor(targetBoard.resolveDir(a.dir), targetBoard.width, targetBoard.height)
+        } else {
+            readSavedCanvasPlaceFor(a.dir, a.width, a.height)
+        }
+    }
 
     private fun approxCanvasPlace(a: Artwork): CanvasPlace {
         lastCanvasPlace[a.dir.name]?.let { return it }
@@ -4620,6 +4776,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                     startBgProgress = caughtBg,
                     picturePreTurned = openFlight.picturePreTurned,
                     fromStackPath = openFlight.fromStackPath,
+                    artboardItems = openFlight.artboardItems,
+                    artboardTotalCount = openFlight.artboardTotalCount,
+                    interruptFromOpenT = openFlight.lastRawT,
                 ).apply {
                     closeCoverDrawn.complete(Unit)
                     livePose.bgProgress = caughtBg
@@ -4640,6 +4799,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             val lapse = timeLapse
             session = null
             artworkDir = null
+            clearCollectionState()
             panel = Panel.NONE
             screen = Screen.GALLERY
             forgetReference()
@@ -4826,6 +4986,25 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             galleryFlights.removeAll { it.folderName == a.dir.name }
             val openPic = if (caughtPose != null && caught?.picture != null) caught.picture else quickPic
             val preTurned = if (caughtPose != null && caught?.picture != null) caught.picturePreTurned else true
+            val folderCached = io.github.artcraftandroid.procraft.ui.peekArtboardFolderPreview(a.dir)
+            val initialActiveId = folderCached?.activeId ?: "main"
+            val initialArtboards = if (folderCached != null && folderCached.boards.size > 1) {
+                val maxTiles = if (folderCached.boards.size <= 4) 4 else 9
+                folderCached.boards.mapIndexed { idx, b ->
+                    ArtboardFlightItem(
+                        boardId = b.id,
+                        tileIndex = idx.coerceAtMost(maxTiles - 1),
+                        boardX = b.x,
+                        boardY = b.y,
+                        boardW = b.width,
+                        boardH = b.height,
+                        picture = folderCached.tiles.getOrNull(idx) ?: if (b.id == "main") openPic else null,
+                        isActive = b.id == initialActiveId,
+                    )
+                }
+            } else {
+                emptyList()
+            }
             canvasUiReveal = 0f
             GalleryZoom(
                 cell = cell,
@@ -4838,6 +5017,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 startBgProgress = inheritedBg,
                 picturePreTurned = preTurned,
                 fromStackPath = openStack?.dir?.path,
+                artboardItems = initialArtboards,
+                artboardTotalCount = folderCached?.totalCount ?: 0,
             ).apply {
                 livePose.bgProgress = inheritedBg
                 seedLivePose(this, caughtPose)
@@ -4870,17 +5051,19 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                     } else {
                         runCatching {
                             syncDiskCache(refreshStats = false)
-                            val sess = CanvasSession.open(a.dir.path)
+                            val manifest = CanvasCollectionStore.load(a.dir, a.width, a.height)
+                            val targetBoard = manifest.boards.firstOrNull { it.id == manifest.activeId } ?: manifest.boards.first()
+                            val openTargetDir = targetBoard.resolveDir(a.dir)
+                            val sess = CanvasSession.open(openTargetDir.path)
                             if (openGeneration.get() != myGen) {
                                 runCatching { sess.stopAutosave() }
                                 runCatching { sess.releaseCanvas() }
                                 return@runCatching null
                             }
-                            // Tunda 16ms (di atas delay 50ms awal) agar preload menang dari surfaceChanged & tetap paralel
                             val tOpenDone = android.os.SystemClock.elapsedRealtime()
                             AppLog.w("open_perf", "session open ok: ${a.dir.name} at +${tOpenDone}ms")
-                            viewModelScope.launch(Dispatchers.IO) {
-                                kotlinx.coroutines.delay(16L)
+                            // Run preloadCanvas in parallel with loadBrushes, then join on IO so attachWindow() NEVER stalls the 120Hz flight!
+                            val preloadJob = viewModelScope.launch(Dispatchers.IO) {
                                 if (openGeneration.get() == myGen) {
                                     val tPre0 = android.os.SystemClock.elapsedRealtime()
                                     runCatching { sess.preloadCanvas() }
@@ -4891,28 +5074,35 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                             val tBr0 = android.os.SystemClock.elapsedRealtime()
                             loadBrushes(sess)
                             AppLog.w("open_perf", "loadBrushes done: ${android.os.SystemClock.elapsedRealtime() - tBr0}ms")
+                            if (isPlugin && openGeneration.get() == myGen) {
+                                sess.openPluginArtwork(plugins)
+                            }
+                            val m = sess.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+                            val pic = if (targetBoard.id == "main") {
+                                quickPic ?: if (cell != null) {
+                                    runCatching { android.graphics.BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }.getOrNull()
+                                } else {
+                                    null
+                                }
+                            } else {
+                                runCatching {
+                                    android.graphics.BitmapFactory.decodeFile(File(openTargetDir, "thumbnail.png").path)?.asImageBitmap()
+                                }.getOrNull() ?: quickPic
+                            }
+                            preloadJob.join()
                             if (openGeneration.get() != myGen) {
                                 runCatching { sess.stopAutosave() }
                                 runCatching { sess.releaseCanvas() }
                                 return@runCatching null
                             }
-                            if (isPlugin) {
-                                sess.openPluginArtwork(plugins)
-                            }
-                            val m = sess.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
-                            val pic = quickPic ?: if (cell != null) {
-                                runCatching { android.graphics.BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }.getOrNull()
-                            } else {
-                                null
-                            }
-                            Triple(sess, canvasPlace(sess, m), pic)
+                            Pair(Triple(sess, canvasPlace(sess, m), pic), Pair(openTargetDir, targetBoard.id))
                         }
                     }
                 }
             }
             if (gallerySnapReq === snap) gallerySnapReq = null
             if (openGeneration.get() != myGen || opened == null) {
-                opened?.getOrNull()?.first?.let { stray ->
+                opened?.getOrNull()?.first?.first?.let { stray ->
                     viewModelScope.launch(Dispatchers.IO) {
                         runCatching { stray.stopAutosave() }
                         runCatching { stray.releaseCanvas() }
@@ -4924,9 +5114,11 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             openingFolder = null
             openingTitle = null
             openingProgress = 1f
-            opened.onSuccess { triple ->
-                if (triple == null) return@onSuccess
+            opened.onSuccess { resPair ->
+                if (resPair == null) return@onSuccess
+                val (triple, boardMeta) = resPair
                 val (sess, exact, pic) = triple
+                val (openTargetDir, targetBoardId) = boardMeta
                 val prevPlace = lastCanvasPlace[a.dir.name]
                 if (prevPlace != null && (kotlin.math.abs(prevPlace.size.width - exact.size.width) > 40f || kotlin.math.abs(prevPlace.centre.x - exact.centre.x) > 40f)) {
                     AppLog.w(
@@ -4940,8 +5132,26 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                     if (launchedFlight.picture == null && pic != null) {
                         launchedFlight.picture = pic
                     }
+                    if (launchedFlight.artboardItems.isNotEmpty() && launchedFlight.artboardItems.none { it.isActive && it.boardId == targetBoardId }) {
+                        launchedFlight.artboardItems = launchedFlight.artboardItems.map { it.copy(isActive = it.boardId == targetBoardId) }
+                    }
                 }
-                start(sess, a.dir, brushesLoaded = true)
+                start(
+                    sess,
+                    openTargetDir,
+                    brushesLoaded = true,
+                    collectionRoot = a.dir,
+                    initialBoardId = targetBoardId,
+                    mainSize = a.width to a.height,
+                )
+                if (launchedFlight != null && launchedFlight.artboardItems.isNotEmpty()) {
+                    for (item in launchedFlight.artboardItems) {
+                        val bPic = item.picture
+                        if (bPic != null && !collectionThumbs.containsKey(item.boardId)) {
+                            collectionThumbs[item.boardId] = bPic
+                        }
+                    }
+                }
                 then?.invoke()
             }.onFailure {
                 if (launchedFlight != null) {
@@ -5341,7 +5551,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             when (outcome) {
                 is io.github.artcraftandroid.procraft.core.Leaving.Left -> {
                     told(Result.success(true))
-                    leave(s, dir, saved = true, then, preCapturedPicture = capturedPic)
+                    val galleryLeaveDir = collectionRootDir ?: dir
+                    leave(s, galleryLeaveDir, saved = true, then, preCapturedPicture = capturedPic)
                 }
                 is io.github.artcraftandroid.procraft.core.Leaving.Stays -> {
                     // still open: its time counts again, and the person chooses
@@ -5387,13 +5598,21 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         strokeSound.follow(null, false)
         s.detachProjection()
         // Gallery thumbnails stay upright (0°); closePlace carries the actual view angle for the closing animation
+        syncActiveBoardSizeFromSession(s, persist = false)
+        val boardsNow = collectionBoards
+        val activeIdNow = activeBoardId
+        val isMultiBoard = boardsNow.size > 1
         val turns = 0
         val cell = dir?.let { d ->
-            val info = s.info()
-            val shown = Artwork(d, "", info.width.toInt(), info.height.toInt(), 0, turns)
-            thumbBoxAt[d.name]?.let { io.github.artcraftandroid.procraft.ui.fittedIn(it, shown.ratio) } ?: thumbAt[d.name]
+            if (isMultiBoard) {
+                thumbAt[d.name] ?: thumbBoxAt[d.name]?.let { io.github.artcraftandroid.procraft.ui.fittedIn(it, 1f) }
+            } else {
+                val info = s.info()
+                val shown = Artwork(d, "", info.width.toInt(), info.height.toInt(), 0, turns)
+                thumbBoxAt[d.name]?.let { io.github.artcraftandroid.procraft.ui.fittedIn(it, shown.ratio) } ?: thumbAt[d.name]
+            }
         }
-        val meanwhile = saved && dir != null && turns == 0
+        val meanwhile = saved && dir != null && turns == 0 && (!isMultiBoard || activeIdNow == "main")
         val picture = preCapturedPicture ?: if (cell == null && !meanwhile) null else s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
             val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
@@ -5401,9 +5620,44 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         }
         val closePlace = canvasPlace(s, s.viewMatrix())
         if (dir != null) lastCanvasPlace[dir.name] = closePlace
+        val closeArtboards = if (isMultiBoard) {
+            val maxTiles = if (boardsNow.size <= 4) 4 else 9
+            boardsNow.mapIndexed { idx, b ->
+                val pic = if (b.id == activeIdNow) {
+                    picture ?: collectionThumbs[b.id]
+                } else {
+                    collectionThumbs[b.id]
+                }
+                ArtboardFlightItem(
+                    boardId = b.id,
+                    tileIndex = idx.coerceAtMost(maxTiles - 1),
+                    boardX = b.x,
+                    boardY = b.y,
+                    boardW = b.width,
+                    boardH = b.height,
+                    picture = pic,
+                    isActive = b.id == activeIdNow,
+                )
+            }
+        } else {
+            emptyList()
+        }
+        if (isMultiBoard && dir != null) {
+            io.github.artcraftandroid.procraft.ui.updateArtboardFolderPreview(
+                dir = dir,
+                boards = boardsNow,
+                thumbs = boardsNow.map { b ->
+                    if (b.id == activeIdNow) (picture ?: collectionThumbs[b.id]) else collectionThumbs[b.id]
+                },
+                activeId = activeIdNow,
+            )
+            viewModelScope.launch(Dispatchers.IO) {
+                CanvasCollectionStore.save(dir, boardsNow, activeIdNow, collectionFlows)
+            }
+        }
         AppLog.w(
             "open_perf",
-            "flight_diag leave folder=${dir?.name} closeW=${closePlace.size.width.toInt()} cellW=${cell?.width?.toInt()} hadOpenFlight=${activeOpeningFlight != null}",
+            "flight_diag leave folder=${dir?.name} closeW=${closePlace.size.width.toInt()} cellW=${cell?.width?.toInt()} boards=${boardsNow.size} hadOpenFlight=${activeOpeningFlight != null}",
         )
         val closeZoom = cell?.let { c ->
             GalleryZoom(
@@ -5415,6 +5669,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 folderName = dir?.name,
                 picturePreTurned = false,
                 fromStackPath = openStack?.dir?.path,
+                artboardItems = closeArtboards,
+                artboardTotalCount = if (isMultiBoard) boardsNow.size else 0,
             ).apply {
                 livePose.bgProgress = 1f
                 seedLivePose(this, null)
@@ -5432,6 +5688,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             session = null
             if (closeZoom == null) wideColorWindow = false
             artworkDir = null
+            clearCollectionState()
             panel = Panel.NONE
             screen = Screen.GALLERY
             forgetReference()
@@ -5908,7 +6165,15 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (!s.openBrushes(brushesDir.path)) brushPrefs.getString(BRUSH_CHANGES, null)?.let { s.applyBrushChanges(it) }
     }
 
-    private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false) {
+    private fun start(
+        s: CanvasSession,
+        dir: File,
+        brushesLoaded: Boolean = false,
+        isBoardSwitch: Boolean = false,
+        collectionRoot: File? = null,
+        initialBoardId: String = "main",
+        mainSize: Pair<Int, Int>? = null,
+    ) {
         // Gradient Map maps by the library
         s.useGradients(gradientLibrary)
         // the canvas's colours are P3 or sRGB numbers: the colour panel and swatches follow
@@ -5934,6 +6199,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
         session = s
+        if (!isBoardSwitch) sessionEpoch++
         reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
         modelOpen = model != null
@@ -5963,6 +6229,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         addPendingBrushes()
         pushSecondary()
         artworkDir = dir
+        if (!isBoardSwitch) {
+            initCollectionFor(s, collectionRoot ?: dir, initialBoardId, mainSize)
+        }
         applyFitInsets()
         attachProjection()
         activeSince = android.os.SystemClock.elapsedRealtime()
@@ -7456,6 +7725,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         }
         refresh()
         refreshView()
+        if (changed || hadTransform) {
+            syncActiveBoardSizeFromSession(s, persist = true)
+            refreshActiveBoardThumb()
+        }
         if (changed && layersShown) refreshThumbnails()
     }
 
@@ -7804,6 +8077,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
         /** Reads the canvas again for the window, at most every so often while changes come. */
         fun refresh() {
+        offCanvasRevision++
             if (!on || (mode != ReferenceMode.CANVAS && mode != ReferenceMode.MODEL)) return
             if (job?.isActive == true) {
                 stale = true
@@ -8985,6 +9259,39 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                     if (importCancelled) reading.cancel()
                     importStep = from + (1f - from) * reading.progress()
                     kotlinx.coroutines.delay(EXPORT_POLL_MS)
+                }
+            }
+            val patternDir = File(getApplication<Application>().filesDir, "ibis_patterns").apply { mkdirs() }
+            io.github.artcraftandroid.procraft.core.setIbisPatternFolder(patternDir.path)
+            withContext(Dispatchers.IO) {
+                val missing = runCatching {
+                    io.github.artcraftandroid.procraft.core.missingIbisPatternsInQr(tempFiles.map { it.path })
+                }.getOrDefault(emptyList())
+                for (md5 in missing) {
+                    if (importCancelled) break
+                    val dest = File(patternDir, "$md5.png")
+                    if (dest.isFile && dest.length() > 32) continue
+                    runCatching {
+                        val conn = java.net.URL("https://cdn.ibispaint.com/brushpattern/$md5.png").openConnection() as java.net.HttpURLConnection
+                        conn.connectTimeout = 8000
+                        conn.readTimeout = 12000
+                        conn.setRequestProperty("User-Agent", "ibisPaint/14.1.0 (Android)")
+                        try {
+                            if (conn.responseCode == 200) {
+                                val bytes = conn.inputStream.use { it.readBytes() }
+                                if (bytes.size >= 33 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()) {
+                                    val tmp = File(patternDir, "$md5.png.tmp")
+                                    tmp.writeBytes(bytes)
+                                    if (!tmp.renameTo(dest)) {
+                                        dest.writeBytes(bytes)
+                                        tmp.delete()
+                                    }
+                                }
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }.onFailure { AppLog.w("ProCraft", "ibis pattern download failed for $md5: ${it.message}") }
                 }
             }
             val read = try {
@@ -10753,9 +11060,24 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             transformBox = session?.transformApply(TransformAction.UNDO) ?: transformBox
             return
         }
+        if (!recoloring && tryUndoCollectionAction()) return
         // recoloring, the core takes the fill under the reticle back first (after the fills queued)
-        val could = canUndo
-        val name = session?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
+        val could = sessionCanUndo
+        inCollectionUndoOrRedo = true
+        val name = try {
+            session?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
+        } finally {
+            inCollectionUndoOrRedo = false
+        }
+        if (could || name != null) {
+            onRustStepUndone()
+            if (syncActiveBoardSizeFromSession(persist = true)) {
+                refreshActiveBoardThumb()
+            }
+        } else if (!recoloring && collectionUndoStack.isNotEmpty()) {
+            forceUndoCollectionAction()
+            return
+        }
         if (could || name != null) session?.stepNotice(true, name)?.let { showNotice(it) }
         // a freehand selection being drawn: the core took its last stretch or point back; a kept
         // selection deleted comes back
@@ -10837,11 +11159,26 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val editing = textInfo != null
         textInfo = null
         textStyleOpen = true
-        val could = canRedo
+        if (!editing && !recoloring && tryRedoCollectionAction()) return
+        val could = sessionCanRedo
         // a text edit redone is edited again
         val text = if (!editing) session?.textRedoLayer() else null
         // recoloring, the core steps the open fill aside and makes it again over what comes back
-        val name = session?.let { s -> if (recoloring) pourNow { s.redo() } else s.redo() }
+        inCollectionUndoOrRedo = true
+        val name = try {
+            session?.let { s -> if (recoloring) pourNow { s.redo() } else s.redo() }
+        } finally {
+            inCollectionUndoOrRedo = false
+        }
+        if (could || name != null) {
+            onRustStepRedone()
+            if (syncActiveBoardSizeFromSession(persist = true)) {
+                refreshActiveBoardThumb()
+            }
+        } else if (!editing && !recoloring && collectionRedoStack.isNotEmpty()) {
+            forceRedoCollectionAction()
+            return
+        }
         if (could) session?.stepNotice(false, name)?.let { showNotice(it) }
         if (selecting) freehandChanged()
         followSavedSelections()
@@ -11886,8 +12223,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         viewModelScope.launch(Dispatchers.Default) {
             val info = s.info()
             withContext(Dispatchers.Main) {
-                canUndo = info.canUndo
-                canRedo = info.canRedo
+                sessionCanUndo = info.canUndo
+                canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                sessionCanRedo = info.canRedo
+                canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
                 refreshReference()
                 recordFrame()
             }
@@ -12426,9 +12765,1531 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     private var settling: kotlinx.coroutines.Job? = null
 
+
+    // =========================================================================
+    // Canvas Collections (Freeform Multi-Artboard + Snapping + Full Undo/Redo)
+    // =========================================================================
+
+    private fun clearCollectionState() {
+        val oldRoot = collectionRootDir
+        collectionRootDir = null
+        collectionBoards = emptyList()
+        collectionFlows = emptyList()
+        offCanvasPreviewJob?.cancel()
+        offCanvasPreview = null
+        offCanvasCheckedSession = null
+        offCanvasCheckedBoardId = null
+        offCanvasCheckedRev = -1
+        activeBoardId = "main"
+        collectionThumbs.clear()
+        collectionSwitching = false
+        collectionTouchBlocked = false
+        collectionHandoffCover = false
+        collectionHandoffMoved = false
+        visualFocusBoardId = null
+        cancelCollectionViewAnim()
+        collectionSurfaceActive = true
+        collectionMenuOpen = false
+        collectionSnapGuide = null
+        moveStartBoardPos = null
+        moveRawBoardPos = null
+        lastSnapLock = null to null
+        collectionUndoStack.clear()
+        collectionRedoStack.clear()
+        pendingBoardView = null
+        pendingFitAllOnAttach = false
+        syncCollectionUndoFlags()
+        if (oldRoot != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                CanvasCollectionStore.clearTrash(oldRoot)
+            }
+        }
+    }
+
+    private fun initCollectionFor(
+        s: CanvasSession,
+        rootDir: File,
+        initialBoardId: String = "main",
+        mainSize: Pair<Int, Int>? = null,
+    ) {
+        collectionRootDir = rootDir
+        collectionSurfaceActive = true
+        collectionHandoffMoved = false
+        visualFocusBoardId = null
+        collectionThumbs.clear()
+        collectionMenuOpen = false
+        collectionSnapGuide = null
+        moveStartBoardPos = null
+        moveRawBoardPos = null
+        lastSnapLock = null to null
+        collectionUndoStack.clear()
+        collectionRedoStack.clear()
+        pendingBoardView = null
+        pendingFitAllOnAttach = false
+        syncCollectionUndoFlags()
+        viewModelScope.launch(Dispatchers.IO) {
+            CanvasCollectionStore.clearTrash(rootDir)
+        }
+        val info = s.info()
+        val mw = (mainSize?.first ?: info.width.toInt()).coerceAtLeast(1)
+        val mh = (mainSize?.second ?: info.height.toInt()).coerceAtLeast(1)
+        val manifest = CanvasCollectionStore.load(rootDir, mw, mh)
+        collectionBoards = manifest.boards
+        collectionFlows = manifest.flows
+        activeBoardId = initialBoardId.takeIf { id -> manifest.boards.any { it.id == id } } ?: "main"
+        syncActiveBoardSizeFromSession(s, persist = true)
+        if (manifest.boards.size > 1) {
+            loadSiblingThumbnails(rootDir, collectionBoards)
+        }
+    }
+
+    /** Keeps the active CollectionBoard's width/height in sync with the live Rust session (e.g. after Crop & Resize or Undo/Redo). */
+    private fun syncActiveBoardSizeFromSession(
+        s: CanvasSession? = session,
+        persist: Boolean = true,
+    ): Boolean {
+        val sess = s ?: return false
+        val boards = collectionBoards
+        if (boards.isEmpty()) return false
+        val idx = boards.indexOfFirst { it.id == activeBoardId }
+        if (idx < 0) return false
+        val info = runCatching { sess.info() }.getOrNull() ?: return false
+        val w = info.width.toInt().coerceAtLeast(1)
+        val h = info.height.toInt().coerceAtLeast(1)
+        val cur = boards[idx]
+        if (cur.width == w && cur.height == h) return false
+        val next = boards.toMutableList()
+        next[idx] = cur.copy(
+            x = cur.x + (cur.width - w) * 0.5f,
+            y = cur.y + (cur.height - h) * 0.5f,
+            width = w,
+            height = h,
+        )
+        collectionBoards = next
+        if (persist) {
+            val root = collectionRootDir
+            val actId = activeBoardId
+            if (root != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    CanvasCollectionStore.save(root, next, actId, collectionFlows)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun syncCollectionUndoFlags() {
+        canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+        canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+    }
+
+    private fun pushCollectionUndo(op: ArtboardOp) {
+        discardCollectionRedoStack()
+        collectionUndoStack.add(ArtboardUndoNode(op = op, canvasEditsAfter = 0, canvasEditsBefore = 0))
+        if (collectionUndoStack.size > 40) {
+            val dropped = collectionUndoStack.removeAt(0)
+            cleanupOpTrash(dropped.op)
+        }
+        syncCollectionUndoFlags()
+    }
+
+    private fun discardCollectionRedoStack() {
+        if (collectionRedoStack.isEmpty()) return
+        val dropped = collectionRedoStack.toList()
+        collectionRedoStack.clear()
+        val root = collectionRootDir
+        if (root != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                for (node in dropped) cleanupOpTrash(node.op, root)
+            }
+        }
+        syncCollectionUndoFlags()
+    }
+
+    private fun cleanupOpTrash(op: ArtboardOp, root: File? = collectionRootDir) {
+        if (root == null) return
+        when (op) {
+            is ArtboardOp.Add -> CanvasCollectionStore.deleteTrashEntry(root, op.trashDirName)
+            is ArtboardOp.Delete -> CanvasCollectionStore.deleteTrashEntry(root, op.trashDirName)
+            else -> Unit
+        }
+    }
+
+    private fun trackCanvasEditForCollectionUndo(visualChanged: Boolean) {
+        if (collectionSwitching || inCollectionUndoOrRedo || session == null) return
+        if (visualChanged) {
+            if (collectionRedoStack.isNotEmpty()) {
+                discardCollectionRedoStack()
+            }
+            collectionUndoStack.lastOrNull()?.let { it.canvasEditsAfter++ }
+        }
+        syncCollectionUndoFlags()
+    }
+
+    private fun onRustStepUndone() {
+        val topUndo = collectionUndoStack.lastOrNull()
+        if (topUndo != null && topUndo.canvasEditsAfter > 0) {
+            topUndo.canvasEditsAfter--
+        } else {
+            collectionRedoStack.lastOrNull()?.let { it.canvasEditsBefore++ }
+        }
+        syncCollectionUndoFlags()
+    }
+
+    private fun onRustStepRedone() {
+        val topRedo = collectionRedoStack.lastOrNull()
+        if (topRedo != null && topRedo.canvasEditsBefore > 0) {
+            topRedo.canvasEditsBefore--
+        } else {
+            collectionUndoStack.lastOrNull()?.let { it.canvasEditsAfter++ }
+        }
+        syncCollectionUndoFlags()
+    }
+
+    private fun tryUndoCollectionAction(): Boolean {
+        if (collectionSwitching) return true
+        val top = collectionUndoStack.lastOrNull() ?: return false
+        if (top.canvasEditsAfter > 0 && sessionCanUndo) return false
+        forceUndoCollectionAction()
+        return true
+    }
+
+    private fun forceUndoCollectionAction() {
+        val node = collectionUndoStack.removeLastOrNull() ?: return
+        node.canvasEditsAfter = 0
+        node.canvasEditsBefore = 0
+        collectionRedoStack.add(node)
+        syncCollectionUndoFlags()
+        applyCollectionUndo(node.op)
+    }
+
+    private fun tryRedoCollectionAction(): Boolean {
+        if (collectionSwitching) return true
+        val top = collectionRedoStack.lastOrNull() ?: return false
+        if (top.canvasEditsBefore > 0 && sessionCanRedo) return false
+        forceRedoCollectionAction()
+        return true
+    }
+
+    private fun forceRedoCollectionAction() {
+        val node = collectionRedoStack.removeLastOrNull() ?: return
+        node.canvasEditsAfter = 0
+        node.canvasEditsBefore = 0
+        collectionUndoStack.add(node)
+        syncCollectionUndoFlags()
+        applyCollectionRedo(node.op)
+    }
+
+    private fun applyBoardMoveImmediate(boardId: String, targetX: Float, targetY: Float) {
+        val boards = collectionBoards
+        val idx = boards.indexOfFirst { it.id == boardId }
+        if (idx < 0) return
+        val cur = boards[idx]
+        val dcx = targetX - cur.x
+        val dcy = targetY - cur.y
+        val next = boards.toMutableList()
+        next[idx] = cur.copy(x = targetX, y = targetY)
+        collectionBoards = next
+        if (boardId == activeBoardId) {
+            val s = session
+            if (s != null) {
+                val aff = CollectionAffine.from(s.viewMatrix())
+                val dsx = aff.m00 * dcx + aff.m01 * dcy
+                val dsy = aff.m10 * dcx + aff.m11 * dcy
+                s.viewGesture(0f, 0f, dsx, dsy, 1f, 0f)
+                refreshView()
+            }
+        }
+        val root = collectionRootDir ?: return
+        val actId = activeBoardId
+        viewModelScope.launch(Dispatchers.IO) {
+            CanvasCollectionStore.save(root, next, actId, collectionFlows)
+        }
+    }
+
+    private fun applyCollectionUndo(op: ArtboardOp) {
+        val root = collectionRootDir ?: return
+        when (op) {
+            is ArtboardOp.Move -> {
+                applyBoardMoveImmediate(op.boardId, op.fromX, op.fromY)
+                showNotice(tr("Undo {0}", op.label))
+            }
+            is ArtboardOp.Rename -> {
+                val idx = collectionBoards.indexOfFirst { it.id == op.boardId }
+                if (idx >= 0) {
+                    val next = collectionBoards.toMutableList()
+                    next[idx] = next[idx].copy(name = op.oldName)
+                    collectionBoards = next
+                    val actId = activeBoardId
+                    viewModelScope.launch(Dispatchers.IO) { CanvasCollectionStore.save(root, next, actId, collectionFlows) }
+                }
+                showNotice(tr("Undo {0}", op.label))
+            }
+            is ArtboardOp.Add -> {
+                val target = collectionBoards.firstOrNull { it.id == op.board.id } ?: return
+                if (collectionBoards.size <= 1) return
+                if (activeBoardId == target.id) {
+                    val fallback = collectionBoards.first { it.id != target.id }
+                    switchCollectionBoard(
+                        fallback.id,
+                        fitAfter = false,
+                        deleteBoardAfter = target,
+                        stashBoardToTrash = op.trashDirName,
+                    )
+                } else {
+                    val remaining = collectionBoards.filter { it.id != target.id }
+                    collectionBoards = remaining
+                    collectionThumbs.remove(target.id)
+                    val actId = activeBoardId
+                    viewModelScope.launch(Dispatchers.IO) {
+                        CanvasCollectionStore.moveToTrash(root, target.resolveDir(root), op.trashDirName)
+                        CanvasCollectionStore.save(root, remaining, actId, collectionFlows)
+                    }
+                }
+                showNotice(tr("Undo {0}", op.label))
+            }
+            is ArtboardOp.Delete -> {
+                if (op.board.id == "main" && op.promotedFrom != null) {
+                    undoDeleteMainBoard(root, op)
+                } else {
+                    val already = collectionBoards.any { it.id == op.board.id }
+                    if (already) return
+                    viewModelScope.launch {
+                        val restoredThumb = withContext(Dispatchers.IO) {
+                            val ok = CanvasCollectionStore.restoreFromTrash(root, op.trashDirName, op.board.resolveDir(root))
+                            if (!ok) return@withContext null
+                            val tf = File(op.board.resolveDir(root), "thumbnail.png")
+                            if (tf.isFile) runCatching { android.graphics.BitmapFactory.decodeFile(tf.path)?.asImageBitmap() }.getOrNull() else null
+                        }
+                        val next = collectionBoards.toMutableList()
+                        val insertAt = op.index.coerceIn(0, next.size)
+                        next.add(insertAt, op.board)
+                        collectionBoards = next
+                        if (restoredThumb != null) collectionThumbs[op.board.id] = restoredThumb
+                        val actId = activeBoardId
+                        withContext(Dispatchers.IO) {
+                            CanvasCollectionStore.save(root, next, actId, collectionFlows)
+                        }
+                        showNotice(tr("Undo {0}", op.label))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyCollectionRedo(op: ArtboardOp) {
+        val root = collectionRootDir ?: return
+        when (op) {
+            is ArtboardOp.Move -> {
+                applyBoardMoveImmediate(op.boardId, op.toX, op.toY)
+                showNotice(tr("Redo {0}", op.label))
+            }
+            is ArtboardOp.Rename -> {
+                val idx = collectionBoards.indexOfFirst { it.id == op.boardId }
+                if (idx >= 0) {
+                    val next = collectionBoards.toMutableList()
+                    next[idx] = next[idx].copy(name = op.newName)
+                    collectionBoards = next
+                    val actId = activeBoardId
+                    viewModelScope.launch(Dispatchers.IO) { CanvasCollectionStore.save(root, next, actId, collectionFlows) }
+                }
+                showNotice(tr("Redo {0}", op.label))
+            }
+            is ArtboardOp.Add -> {
+                if (collectionBoards.any { it.id == op.board.id }) return
+                viewModelScope.launch {
+                    val restoredThumb = withContext(Dispatchers.IO) {
+                        val ok = CanvasCollectionStore.restoreFromTrash(root, op.trashDirName, op.board.resolveDir(root))
+                        if (!ok) return@withContext null
+                        val tf = File(op.board.resolveDir(root), "thumbnail.png")
+                        if (tf.isFile) runCatching { android.graphics.BitmapFactory.decodeFile(tf.path)?.asImageBitmap() }.getOrNull() else null
+                    }
+                    val next = collectionBoards + op.board
+                    collectionBoards = next
+                    if (restoredThumb != null) collectionThumbs[op.board.id] = restoredThumb
+                    val actId = activeBoardId
+                    withContext(Dispatchers.IO) {
+                        CanvasCollectionStore.save(root, next, actId, collectionFlows)
+                    }
+                    showNotice(tr("Redo {0}", op.label))
+                }
+            }
+            is ArtboardOp.Delete -> {
+                if (op.board.id == "main") {
+                    deleteCollectionBoardInternal("main", recordUndo = false, reuseTrashName = op.trashDirName)
+                } else {
+                    val target = collectionBoards.firstOrNull { it.id == op.board.id } ?: return
+                    if (collectionBoards.size <= 1) return
+                    if (activeBoardId == target.id) {
+                        val fallback = collectionBoards.first { it.id != target.id }
+                        switchCollectionBoard(
+                            fallback.id,
+                            fitAfter = false,
+                            deleteBoardAfter = target,
+                            stashBoardToTrash = op.trashDirName,
+                        )
+                    } else {
+                        val remaining = collectionBoards.filter { it.id != target.id }
+                        collectionBoards = remaining
+                        collectionThumbs.remove(target.id)
+                        val actId = activeBoardId
+                        viewModelScope.launch(Dispatchers.IO) {
+                            CanvasCollectionStore.moveToTrash(root, target.resolveDir(root), op.trashDirName)
+                            CanvasCollectionStore.save(root, remaining, actId, collectionFlows)
+                        }
+                    }
+                }
+                showNotice(tr("Redo {0}", op.label))
+            }
+        }
+    }
+
+    private fun undoDeleteMainBoard(root: File, op: ArtboardOp.Delete) {
+        val promoted = op.promotedFrom ?: return
+        val s = session ?: return
+        if (collectionSwitching) return
+        val curBoard = collectionBoards.firstOrNull { it.id == activeBoardId } ?: collectionBoards.first()
+        val curAff = CollectionAffine.from(s.viewMatrix())
+        val mainOrigin = curAff.toScreen(op.board.x - curBoard.x, op.board.y - curBoard.y)
+        val lockedMatrix = listOf(curAff.a, curAff.b, curAff.c, curAff.d, mainOrigin.x, mainOrigin.y)
+        collectionMenuOpen = false
+        collectionSwitching = true
+        closePanels()
+        viewModelScope.launch {
+            try {
+                val curPic = withContext(Dispatchers.IO) {
+                    val p = captureSessionThumb(s)
+                    runCatching { s.stopAutosave() }
+                    runCatching { s.save(curBoard.resolveDir(root).path) }
+                    p
+                }
+                val detachedPrev = canvasDetach?.invoke() ?: s
+                val newS = withContext(Dispatchers.IO) {
+                    runCatching { detachedPrev.detachWindow() }
+                    runCatching { detachedPrev.releaseCanvas() }
+                    // Move current root (the promoted board) back into its subfolder
+                    val promotedDir = promoted.resolveDir(root)
+                    CanvasCollectionStore.copyBoardDirectory(root, promotedDir)
+                    // Restore old main from trash into root
+                    CanvasCollectionStore.restoreTrashToRoot(root, op.trashDirName)
+                    CanvasSession.open(root.path).also {
+                        loadBrushes(it)
+                        runCatching { it.preloadCanvas() }
+                    }
+                }
+                val others = collectionBoards.filter { it.id != "main" }.toMutableList()
+                val pIdx = (op.promotedIndex - 1).coerceIn(0, others.size)
+                others.add(pIdx, promoted)
+                val restored = listOf(op.board) + others
+                if (curPic != null) collectionThumbs[promoted.id] = curPic
+                collectionBoards = restored
+                activeBoardId = "main"
+                viewMatrix = lockedMatrix
+                pendingBoardView = PendingBoardView(
+                    zoom = curAff.zoom,
+                    rotationRad = curAff.rotationRad,
+                    originScreen = mainOrigin,
+                    fitAfter = false,
+                )
+                start(newS, root, brushesLoaded = true, isBoardSwitch = true)
+                attachSwitchedSession(newS)
+                withContext(Dispatchers.IO) {
+                    CanvasCollectionStore.save(root, restored, "main", collectionFlows)
+                }
+                showNotice(tr("Undo {0}", op.label))
+            } catch (e: Throwable) {
+                AppLog.e("collection", "undoDeleteMainBoard failed", e)
+                collectionSurfaceActive = true
+                showNotice(tr("Couldn't undo delete"))
+            } finally {
+                sessionDetachLatch = null
+                collectionSwitching = false
+                syncCollectionUndoFlags()
+            }
+        }
+    }
+
+    private fun loadSiblingThumbnails(rootDir: File, boards: List<CollectionBoard>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (b in boards) {
+                if (b.id == activeBoardId) continue
+                val thumbFile = File(b.resolveDir(rootDir), "thumbnail.png")
+                if (thumbFile.isFile) {
+                    val img = runCatching { android.graphics.BitmapFactory.decodeFile(thumbFile.path)?.asImageBitmap() }.getOrNull()
+                    if (img != null && collectionRootDir == rootDir) {
+                        withContext(Dispatchers.Main) {
+                            collectionThumbs[b.id] = img
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun captureSessionThumb(s: CanvasSession, side: Int = 768): ImageBitmap? = runCatching {
+        s.canvasThumbnail(side.coerceAtLeast(64).toUInt())?.let { t ->
+            val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(
+                Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888),
+            )
+            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+            bitmap.asImageBitmap()
+        }
+    }.getOrNull()
+
+    fun onSessionDetached(old: CanvasSession) {
+        sessionDetachLatch?.complete(Unit)
+    }
+
+    fun onSessionAttached(s: CanvasSession) {
+        val pending = pendingBoardView
+        pendingBoardView = null
+        if (pending != null) {
+            val cur = CollectionAffine.from(s.viewMatrix())
+            val scale = (pending.zoom / cur.zoom).coerceIn(0.01f, 100f)
+            var dRot = pending.rotationRad - cur.rotationRad
+            while (dRot > Math.PI) dRot -= (2.0 * Math.PI).toFloat()
+            while (dRot < -Math.PI) dRot += (2.0 * Math.PI).toFloat()
+            s.viewGesture(
+                cur.e,
+                cur.f,
+                pending.originScreen.x - cur.e,
+                pending.originScreen.y - cur.f,
+                scale,
+                dRot,
+            )
+            if (pending.fitAfter) {
+                s.settleToFit()
+                followView()
+            }
+            handoffTargetFrame = runCatching { s.info().frames }.getOrDefault(0uL) + 1uL
+        }
+        if (pendingFitAllOnAttach) {
+            pendingFitAllOnAttach = false
+            fitAllCollectionBoards()
+        }
+        backdrops.resend()
+        refreshView()
+        syncCollectionUndoFlags()
+    }
+
+    /** Returns the inactive artboard under screen point `(sx, sy)`, or null if inside active canvas / empty space. */
+    fun hitInactiveCollectionBoard(sx: Float, sy: Float): CollectionBoard? {
+        val boards = collectionBoards
+        if (boards.size <= 1) return null
+        val active = boards.firstOrNull { it.id == activeBoardId } ?: return null
+        val affine = CollectionAffine.from(viewMatrix)
+        val local = affine.toCanvas(sx, sy)
+        if (local.x in 0f..active.width.toFloat() && local.y in 0f..active.height.toFloat()) {
+            return null
+        }
+        val wx = active.x + local.x
+        val wy = active.y + local.y
+        for (b in boards.asReversed()) {
+            if (b.id == active.id) continue
+            if (wx in b.x..(b.x + b.width) && wy in b.y..(b.y + b.height)) {
+                return b
+            }
+        }
+        return null
+    }
+
+    fun beginMoveActiveBoard() {
+        val cur = collectionBoards.firstOrNull { it.id == activeBoardId } ?: return
+        moveStartBoardPos = cur.x to cur.y
+        moveRawBoardPos = cur.x to cur.y
+        lastSnapLock = null to null
+        collectionSnapGuide = null
+    }
+
+    fun moveActiveBoardByScreenDelta(dx: Float, dy: Float) {
+        val s = session ?: return
+        val boards = collectionBoards
+        val idx = boards.indexOfFirst { it.id == activeBoardId }
+        if (idx < 0) return
+        val affine = CollectionAffine.from(viewMatrix)
+        val deltaCanvas = affine.screenDeltaToCanvas(dx, dy)
+        val cur = boards[idx]
+        if (moveStartBoardPos == null) moveStartBoardPos = cur.x to cur.y
+        val prevRaw = moveRawBoardPos ?: (cur.x to cur.y)
+        val rawX = prevRaw.first + deltaCanvas.x
+        val rawY = prevRaw.second + deltaCanvas.y
+        moveRawBoardPos = rawX to rawY
+
+        // Magnetic snapping against sibling artboards (edges & centers, ~10dp screen threshold)
+        val threshWorld = (10f * screenDensity.coerceAtLeast(1f)) / affine.zoom.coerceAtLeast(1e-4f)
+        val w = cur.width.toFloat()
+        val h = cur.height.toFloat()
+
+        var bestSnapX = rawX
+        var bestDistX = threshWorld
+        var snapLineX: Float? = null
+        var vMinY = rawY
+        var vMaxY = rawY + h
+
+        var bestSnapY = rawY
+        var bestDistY = threshWorld
+        var snapLineY: Float? = null
+        var hMinX = rawX
+        var hMaxX = rawX + w
+
+        val xSelf = floatArrayOf(0f, w * 0.5f, w)
+        val ySelf = floatArrayOf(0f, h * 0.5f, h)
+
+        for (b in boards) {
+            if (b.id == cur.id) continue
+            val bx = floatArrayOf(b.x, b.x + b.width * 0.5f, b.x + b.width)
+            for (sxOff in xSelf) {
+                val cand = rawX + sxOff
+                for (tx in bx) {
+                    val d = kotlin.math.abs(cand - tx)
+                    if (d < bestDistX) {
+                        bestDistX = d
+                        bestSnapX = tx - sxOff
+                        snapLineX = tx
+                    }
+                }
+            }
+            val by = floatArrayOf(b.y, b.y + b.height * 0.5f, b.y + b.height)
+            for (syOff in ySelf) {
+                val cand = rawY + syOff
+                for (ty in by) {
+                    val d = kotlin.math.abs(cand - ty)
+                    if (d < bestDistY) {
+                        bestDistY = d
+                        bestSnapY = ty - syOff
+                        snapLineY = ty
+                    }
+                }
+            }
+        }
+
+        if (snapLineX != null) {
+            vMinY = bestSnapY
+            vMaxY = bestSnapY + h
+            for (b in boards) {
+                if (b.id == cur.id) continue
+                val touches = kotlin.math.abs(b.x - snapLineX) < 1.5f ||
+                    kotlin.math.abs(b.x + b.width * 0.5f - snapLineX) < 1.5f ||
+                    kotlin.math.abs(b.x + b.width - snapLineX) < 1.5f
+                if (touches) {
+                    vMinY = minOf(vMinY, b.y)
+                    vMaxY = maxOf(vMaxY, b.y + b.height)
+                }
+            }
+            val pad = maxOf(h * 0.12f, 90f)
+            vMinY -= pad
+            vMaxY += pad
+        }
+        if (snapLineY != null) {
+            hMinX = bestSnapX
+            hMaxX = bestSnapX + w
+            for (b in boards) {
+                if (b.id == cur.id) continue
+                val touches = kotlin.math.abs(b.y - snapLineY) < 1.5f ||
+                    kotlin.math.abs(b.y + b.height * 0.5f - snapLineY) < 1.5f ||
+                    kotlin.math.abs(b.y + b.height - snapLineY) < 1.5f
+                if (touches) {
+                    hMinX = minOf(hMinX, b.x)
+                    hMaxX = maxOf(hMaxX, b.x + b.width)
+                }
+            }
+            val pad = maxOf(w * 0.12f, 90f)
+            hMinX -= pad
+            hMaxX += pad
+        }
+
+        val newLock = snapLineX to snapLineY
+        if ((newLock.first != null && newLock.first != lastSnapLock.first) ||
+            (newLock.second != null && newLock.second != lastSnapLock.second)
+        ) {
+            feedback()
+        }
+        lastSnapLock = newLock
+        collectionSnapGuide = if (snapLineX != null || snapLineY != null) {
+            ArtboardSnapGuide(snapLineX, vMinY, vMaxY, snapLineY, hMinX, hMaxX)
+        } else {
+            null
+        }
+
+        val actualDcx = bestSnapX - cur.x
+        val actualDcy = bestSnapY - cur.y
+        if (kotlin.math.abs(actualDcx) < 1e-4f && kotlin.math.abs(actualDcy) < 1e-4f) return
+
+        val next = boards.toMutableList()
+        next[idx] = cur.copy(x = bestSnapX, y = bestSnapY)
+        collectionBoards = next
+        val actualDsx = affine.m00 * actualDcx + affine.m01 * actualDcy
+        val actualDsy = affine.m10 * actualDcx + affine.m11 * actualDcy
+        s.viewGesture(0f, 0f, actualDsx, actualDsy, 1f, 0f)
+        refreshView()
+    }
+
+    fun commitBoardLayout() {
+        collectionSnapGuide = null
+        lastSnapLock = null to null
+        val start = moveStartBoardPos
+        moveStartBoardPos = null
+        moveRawBoardPos = null
+        val cur = collectionBoards.firstOrNull { it.id == activeBoardId }
+        if (start != null && cur != null && kotlin.math.hypot(cur.x - start.first, cur.y - start.second) > 1f) {
+            pushCollectionUndo(ArtboardOp.Move(cur.id, start.first, start.second, cur.x, cur.y))
+        }
+        val root = collectionRootDir ?: return
+        val snapshot = collectionBoards
+        val actId = activeBoardId
+        viewModelScope.launch(Dispatchers.IO) {
+            CanvasCollectionStore.save(root, snapshot, actId, collectionFlows)
+        }
+    }
+
+    fun fitAllCollectionBoards() {
+        val s = session ?: return
+        val boards = collectionBoards
+        if (boards.size <= 1) {
+            settleToFit()
+            return
+        }
+        val active = boards.firstOrNull { it.id == activeBoardId } ?: return
+        val winW = windowSize.x.coerceAtLeast(1f)
+        val winH = windowSize.y.coerceAtLeast(1f)
+        val minX = boards.minOf { it.x } - active.x
+        val minY = boards.minOf { it.y } - active.y
+        val maxX = boards.maxOf { it.x + it.width } - active.x
+        val maxY = boards.maxOf { it.y + it.height } - active.y
+        val bw = (maxX - minX).coerceAtLeast(1f)
+        val bh = (maxY - minY).coerceAtLeast(1f)
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+
+        val startAff = CollectionAffine.from(s.viewMatrix())
+        val startPt = startAff.toScreen(cx, cy)
+        val startZoom = startAff.zoom.coerceAtLeast(1e-4f)
+        val targetZoom = minOf((winW * 0.76f) / bw, (winH * 0.68f) / bh).coerceIn(0.025f, 2.0f)
+        val startRot = startAff.rotationRad
+        var totalDRot = -startRot
+        while (totalDRot > Math.PI) totalDRot -= (2.0 * Math.PI).toFloat()
+        while (totalDRot < -Math.PI) totalDRot += (2.0 * Math.PI).toFloat()
+
+        settling?.cancel()
+        cancelCollectionViewAnim()
+        collectionViewAnimJob = viewModelScope.launch {
+            val durationNs = 240_000_000L
+            val t0 = System.nanoTime()
+            while (session === s) {
+                val raw = ((System.nanoTime() - t0).toFloat() / durationNs).coerceIn(0f, 1f)
+                val inv = 1f - raw
+                val ease = 1f - inv * inv * inv
+                val cur = CollectionAffine.from(s.viewMatrix())
+                val curPt = cur.toScreen(cx, cy)
+                val wantX = startPt.x + (winW * 0.5f - startPt.x) * ease
+                val wantY = startPt.y + (winH * 0.5f - startPt.y) * ease
+                val wantZoom = (startZoom * Math.pow((targetZoom / startZoom).toDouble(), ease.toDouble())).toFloat()
+                val wantRot = startRot + totalDRot * ease
+                val scaleStep = (wantZoom / cur.zoom).coerceIn(0.01f, 100f)
+                var rotStep = wantRot - cur.rotationRad
+                while (rotStep > Math.PI) rotStep -= (2.0 * Math.PI).toFloat()
+                while (rotStep < -Math.PI) rotStep += (2.0 * Math.PI).toFloat()
+                s.viewGesture(curPt.x, curPt.y, wantX - curPt.x, wantY - curPt.y, scaleStep, rotStep)
+                refreshView()
+                if (raw >= 1f) break
+                kotlinx.coroutines.delay(FRAME_MS)
+            }
+        }
+    }
+
+    fun addCollectionArtboard() {
+        val root = collectionRootDir ?: artworkDir ?: return
+        val s = session ?: return
+        if (collectionSwitching) return
+        val info = s.info()
+        val w = info.width.toInt().coerceAtLeast(1)
+        val h = info.height.toInt().coerceAtLeast(1)
+        if (collectionBoards.isEmpty()) {
+            collectionRootDir = root
+            collectionBoards = listOf(CollectionBoard("main", "Canvas 1", "", 0f, 0f, w, h))
+            activeBoardId = "main"
+        }
+        val active = collectionBoards.firstOrNull { it.id == activeBoardId } ?: collectionBoards.first()
+        val (nx, ny) = CanvasCollectionStore.placeNextTo(active, collectionBoards, w, h)
+        val newId = "board_${System.currentTimeMillis()}"
+        val newRel = "boards/$newId"
+        val newBoard = CollectionBoard(
+            id = newId,
+            name = "Canvas ${collectionBoards.size + 1}",
+            relDir = newRel,
+            x = nx,
+            y = ny,
+            width = w,
+            height = h,
+        )
+        collectionSwitching = true
+        closePanels()
+        val activeDir = active.resolveDir(root)
+        viewModelScope.launch {
+            try {
+                val (activePic, newPic) = withContext(Dispatchers.IO) {
+                    val curPic = captureSessionThumb(s)
+                    runCatching { s.save(activeDir.path) }
+                    val newDir = newBoard.resolveDir(root)
+                    newDir.mkdirs()
+                    val made = CanvasSession(w.toUInt(), h.toUInt()).also {
+                        it.madeWithScreenTurned(screenTurns().toUInt())
+                        it.setNewProfile(io.github.artcraftandroid.procraft.gallery.CanvasPreset.P3)
+                        loadBrushes(it)
+                    }
+                    runCatching { made.save(newDir.path) }
+                    val np = captureSessionThumb(made)
+                    runCatching { made.releaseCanvas() }
+                    curPic to np
+                }
+                if (session !== s) return@launch
+                if (activePic != null) collectionThumbs[active.id] = activePic
+                if (newPic != null) collectionThumbs[newBoard.id] = newPic
+                val updated = collectionBoards + newBoard
+                collectionBoards = updated
+                pushCollectionUndo(ArtboardOp.Add(newBoard, trashDirName = "add_${newBoard.id}", label = tr("Add Artboard")))
+                withContext(Dispatchers.IO) { CanvasCollectionStore.save(root, updated, active.id, collectionFlows) }
+                fitAllCollectionBoards()
+                showNotice(tr("Added {0}", newBoard.name))
+            } finally {
+                collectionSwitching = false
+                syncCollectionUndoFlags()
+            }
+        }
+    }
+
+    fun duplicateActiveArtboard() {
+        val root = collectionRootDir ?: artworkDir ?: return
+        val s = session ?: return
+        if (collectionSwitching) return
+        val active = collectionBoards.firstOrNull { it.id == activeBoardId } ?: return
+        val (nx, ny) = CanvasCollectionStore.placeNextTo(active, collectionBoards, active.width, active.height)
+        val newId = "board_${System.currentTimeMillis()}"
+        val newRel = "boards/$newId"
+        val newBoard = CollectionBoard(
+            id = newId,
+            name = "${active.name} Copy",
+            relDir = newRel,
+            x = nx,
+            y = ny,
+            width = active.width,
+            height = active.height,
+        )
+        collectionSwitching = true
+        closePanels()
+        val srcDir = active.resolveDir(root)
+        viewModelScope.launch {
+            try {
+                val pic = withContext(Dispatchers.IO) {
+                    val p = captureSessionThumb(s)
+                    runCatching { s.save(srcDir.path) }
+                    CanvasCollectionStore.copyBoardDirectory(srcDir, newBoard.resolveDir(root))
+                    p
+                }
+                if (session !== s) return@launch
+                if (pic != null) {
+                    collectionThumbs[active.id] = pic
+                    collectionThumbs[newBoard.id] = pic
+                }
+                val updated = collectionBoards + newBoard
+                collectionBoards = updated
+                pushCollectionUndo(ArtboardOp.Add(newBoard, trashDirName = "dup_${newBoard.id}", label = tr("Duplicate Artboard")))
+                withContext(Dispatchers.IO) { CanvasCollectionStore.save(root, updated, active.id, collectionFlows) }
+                fitAllCollectionBoards()
+                showNotice(tr("Duplicated {0}", active.name))
+            } finally {
+                collectionSwitching = false
+                syncCollectionUndoFlags()
+            }
+        }
+    }
+
+    fun renameCollectionBoard(id: String, newName: String) {
+        val root = collectionRootDir ?: return
+        val idx = collectionBoards.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val oldName = collectionBoards[idx].name
+        if (oldName == newName) return
+        val next = collectionBoards.toMutableList()
+        next[idx] = next[idx].copy(name = newName)
+        collectionBoards = next
+        pushCollectionUndo(ArtboardOp.Rename(id, oldName, newName, label = tr("Rename Artboard")))
+        viewModelScope.launch(Dispatchers.IO) {
+            CanvasCollectionStore.save(root, next, activeBoardId, collectionFlows)
+        }
+    }
+
+    private suspend fun attachSwitchedSession(newS: CanvasSession) {
+        backdrops.resend()
+        val rebound = canvasRebind?.invoke(newS) == true
+        if (!rebound) {
+            val latch = kotlinx.coroutines.CompletableDeferred<Unit>()
+            sessionDetachLatch = latch
+            collectionSurfaceActive = false
+            kotlinx.coroutines.withTimeoutOrNull(400L) { latch.await() }
+            kotlinx.coroutines.delay(24L)
+            sessionEpoch++
+            collectionSurfaceActive = true
+        }
+        // Unlock canvas navigation IMMEDIATELY once new session is bound (even while focus frame glides!)
+        collectionTouchBlocked = false
+        syncCollectionUndoFlags()
+        val wantFrame = handoffTargetFrame.coerceAtLeast(1uL)
+        val deadline = android.os.SystemClock.elapsedRealtime() + 140L
+        while (session === newS && android.os.SystemClock.elapsedRealtime() < deadline) {
+            val f = runCatching { newS.info().frames }.getOrDefault(0uL)
+            if (f >= wantFrame) break
+            kotlinx.coroutines.delay(8L)
+        }
+        // Let SurfaceFlinger latch the post-viewGesture tilted frame before dropping the handoff snapshot
+        kotlinx.coroutines.delay(16L)
+        collectionHandoffCover = false
+        collectionHandoffMoved = false
+        refreshView()
+        backdrops.resend()
+    }
+
+    /**
+     * Applies live 2-finger pan/zoom/rotate seamlessly even during an artboard switch handoff
+     * so canvas navigation NEVER freezes while the focus frame glides/morphs.
+     */
+    fun applyHandoffViewGesture(
+        cx: Float,
+        cy: Float,
+        dx: Float,
+        dy: Float,
+        scale: Float,
+        dRot: Float,
+    ) {
+        cancelCollectionViewAnim()
+        val s = session
+        if (!collectionTouchBlocked && s != null && pendingBoardView == null) {
+            s.viewGesture(cx, cy, dx, dy, scale, dRot)
+            refreshView()
+            return
+        }
+        val m = viewMatrix
+        if (m.size < 6) return
+        val cosR = kotlin.math.cos(dRot.toDouble()).toFloat() * scale
+        val sinR = kotlin.math.sin(dRot.toDouble()).toFloat() * scale
+        val na = cosR * m[0] - sinR * m[1]
+        val nb = sinR * m[0] + cosR * m[1]
+        val nc = cosR * m[2] - sinR * m[3]
+        val nd = sinR * m[2] + cosR * m[3]
+        val ne = cx + dx + cosR * (m[4] - cx) - sinR * (m[5] - cy)
+        val nf = cy + dy + sinR * (m[4] - cx) + cosR * (m[5] - cy)
+        val updated = listOf(na, nb, nc, nd, ne, nf)
+        viewMatrix = updated
+        if (collectionHandoffCover) collectionHandoffMoved = true
+        val aff = CollectionAffine.from(updated)
+        pendingBoardView?.let { prev ->
+            pendingBoardView = prev.copy(
+                zoom = aff.zoom,
+                rotationRad = aff.rotationRad,
+                originScreen = Offset(ne, nf),
+            )
+        }
+    }
+
+    fun deleteCollectionBoard(id: String) {
+        deleteCollectionBoardInternal(id, recordUndo = true, reuseTrashName = null)
+    }
+
+    private fun deleteCollectionBoardInternal(id: String, recordUndo: Boolean, reuseTrashName: String?) {
+        val root = collectionRootDir ?: return
+        val boards = collectionBoards
+        if (boards.size <= 1 || collectionSwitching) return
+        val doomedIdx = boards.indexOfFirst { it.id == id }
+        if (doomedIdx < 0) return
+        val doomed = boards[doomedIdx]
+        val trashName = reuseTrashName ?: "del_${doomed.id}_${System.currentTimeMillis()}"
+
+        if (id == "main") {
+            val nextIdx = boards.indexOfFirst { it.id != "main" }
+            if (nextIdx < 0) return
+            val nextBoard = boards[nextIdx]
+            val s = session ?: return
+            val curAff = CollectionAffine.from(s.viewMatrix())
+            val curBoard = boards.firstOrNull { it.id == activeBoardId } ?: boards.first()
+            val nextOrigin = curAff.toScreen(nextBoard.x - curBoard.x, nextBoard.y - curBoard.y)
+            val lockedMatrix = listOf(curAff.a, curAff.b, curAff.c, curAff.d, nextOrigin.x, nextOrigin.y)
+            collectionMenuOpen = false
+            collectionSwitching = true
+            closePanels()
+            viewModelScope.launch {
+                try {
+                    val snapPic = withContext(Dispatchers.IO) {
+                        val p = captureSessionThumb(s)
+                        runCatching { s.stopAutosave() }
+                        runCatching { s.save(curBoard.resolveDir(root).path) }
+                        p
+                    }
+                    if (snapPic != null) collectionThumbs[curBoard.id] = snapPic
+
+                    val promoted = nextBoard.copy(id = "main", relDir = "")
+                    val remaining = boards.filter { it.id != "main" && it.id != nextBoard.id }.toMutableList().apply { add(0, promoted) }
+                    collectionThumbs.remove(nextBoard.id)
+                    collectionBoards = remaining
+                    activeBoardId = "main"
+                    viewMatrix = lockedMatrix
+
+                    val detachedPrev = canvasDetach?.invoke() ?: s
+                    val newS = withContext(Dispatchers.IO) {
+                        runCatching { detachedPrev.detachWindow() }
+                        runCatching { detachedPrev.releaseCanvas() }
+                        // Preserve old main files in trash so Undo can restore them losslessly
+                        CanvasCollectionStore.copyRootToTrash(root, trashName)
+                        val nextDir = nextBoard.resolveDir(root)
+                        root.listFiles()?.forEach { child ->
+                            val n = child.name
+                            if (n != "boards" && n != CanvasCollectionStore.TRASH_DIR && n != "collection.json" && n != "collection.json.tmp") {
+                                runCatching { child.deleteRecursively() }
+                            }
+                        }
+                        CanvasCollectionStore.copyBoardDirectory(nextDir, root)
+                        runCatching { nextDir.deleteRecursively() }
+                        CanvasSession.open(root.path).also {
+                            loadBrushes(it)
+                            runCatching { it.preloadCanvas() }
+                        }
+                    }
+                    if (recordUndo) {
+                        pushCollectionUndo(
+                            ArtboardOp.Delete(
+                                board = doomed,
+                                index = doomedIdx,
+                                wasActive = (curBoard.id == "main"),
+                                trashDirName = trashName,
+                                promotedFrom = nextBoard,
+                                promotedIndex = nextIdx,
+                                label = tr("Delete Artboard"),
+                            ),
+                        )
+                    }
+                    pendingBoardView = PendingBoardView(
+                        zoom = curAff.zoom,
+                        rotationRad = curAff.rotationRad,
+                        originScreen = nextOrigin,
+                        fitAfter = remaining.size <= 1,
+                    )
+                    start(newS, root, brushesLoaded = true, isBoardSwitch = true)
+                    attachSwitchedSession(newS)
+                    withContext(Dispatchers.IO) {
+                        CanvasCollectionStore.save(root, remaining, "main", collectionFlows)
+                    }
+                } catch (e: Throwable) {
+                    AppLog.e("collection", "delete main board failed", e)
+                    collectionSurfaceActive = true
+                    showNotice(tr("Couldn't delete artboard"))
+                } finally {
+                    sessionDetachLatch = null
+                    collectionTouchBlocked = false
+                    collectionHandoffCover = false
+                    collectionSwitching = false
+                    syncCollectionUndoFlags()
+                }
+            }
+            return
+        }
+
+        val wasActive = id == activeBoardId
+        if (recordUndo) {
+            pushCollectionUndo(
+                ArtboardOp.Delete(
+                    board = doomed,
+                    index = doomedIdx,
+                    wasActive = wasActive,
+                    trashDirName = trashName,
+                    label = tr("Delete Artboard"),
+                ),
+            )
+        }
+        val targetAfter = if (wasActive) boards.first { it.id != id } else null
+        if (targetAfter != null) {
+            switchCollectionBoard(targetAfter.id, fitAfter = false, deleteBoardAfter = doomed, stashBoardToTrash = trashName)
+        } else {
+            val remaining = boards.filter { it.id != id }
+            collectionBoards = remaining
+            collectionFlows = renumberFlows(collectionFlows.filter { it.boardId != id })
+            collectionThumbs.remove(id)
+            val actId = activeBoardId
+            viewModelScope.launch(Dispatchers.IO) {
+                CanvasCollectionStore.moveToTrash(root, doomed.resolveDir(root), trashName)
+                CanvasCollectionStore.save(root, remaining, actId, collectionFlows)
+            }
+        }
+    }
+
+    fun switchCollectionBoard(
+        targetId: String,
+        fitAfter: Boolean = false,
+        deleteBoardAfter: CollectionBoard? = null,
+        stashBoardToTrash: String? = null,
+    ) {
+        val root = collectionRootDir ?: return
+        val oldS = session ?: return
+        if (collectionSwitching || targetId == activeBoardId) {
+            if (fitAfter) settleToFit()
+            return
+        }
+        syncActiveBoardSizeFromSession(oldS, persist = false)
+        val oldBoard = collectionBoards.firstOrNull { it.id == activeBoardId } ?: return
+        val newBoard = collectionBoards.firstOrNull { it.id == targetId } ?: return
+
+        endFilling()
+        endLayerOpacity()
+        endTransform(true)
+        closeSelecting()
+        endAdjustment(true)
+        closePanels()
+        cancelCollectionViewAnim()
+        collectionMenuOpen = false
+        collectionSnapGuide = null
+        collectionSwitching = true
+        visualFocusBoardId = newBoard.id
+        offCanvasPreviewJob?.cancel()
+
+        val oldDir = oldBoard.resolveDir(root)
+        val newDir = newBoard.resolveDir(root)
+
+        viewModelScope.launch {
+            var preOpened: CanvasSession? = null
+            try {
+                // Phase 1: oldS stays 100% live & navigable while focus frame glides immediately AND new board opens/loads brushes on IO!
+                val (oldPic, openedNew, nextOffPreview) = withContext(Dispatchers.IO) {
+                    val pic = if (deleteBoardAfter == null || stashBoardToTrash != null) captureSessionThumb(oldS, side = 512) else null
+                    runCatching { oldS.stopAutosave() }
+                    if (deleteBoardAfter == null || stashBoardToTrash != null) {
+                        runCatching { oldS.save(oldDir.path) }
+                    }
+                    val nextSess = CanvasSession.open(newDir.path).also {
+                        loadBrushes(it)
+                    }
+                    val nextOff = buildOffCanvasPreview(newBoard.id, nextSess)
+                    Triple(pic, nextSess, nextOff)
+                }
+                preOpened = openedNew
+                if (session !== oldS) {
+                    withContext(Dispatchers.IO) { runCatching { openedNew.releaseCanvas() } }
+                    preOpened = null
+                    return@launch
+                }
+                if (oldPic != null && deleteBoardAfter == null) collectionThumbs[oldBoard.id] = oldPic
+
+                // Phase 2: ultra-short surface handoff; live 2-finger pan/zoom/rotate continues uninterrupted via applyHandoffViewGesture!
+                val curAff = CollectionAffine.from(oldS.viewMatrix())
+                val targetOriginOnScreen = curAff.toScreen(newBoard.x - oldBoard.x, newBoard.y - oldBoard.y)
+                val lockedMatrix = listOf(curAff.a, curAff.b, curAff.c, curAff.d, targetOriginOnScreen.x, targetOriginOnScreen.y)
+                val nextView = PendingBoardView(
+                    zoom = curAff.zoom,
+                    rotationRad = curAff.rotationRad,
+                    originScreen = targetOriginOnScreen,
+                    fitAfter = fitAfter,
+                )
+
+                if (deleteBoardAfter != null) {
+                    collectionBoards = collectionBoards.filter { it.id != deleteBoardAfter.id }
+                    collectionFlows = renumberFlows(collectionFlows.filter { it.boardId != deleteBoardAfter.id })
+                    collectionThumbs.remove(deleteBoardAfter.id)
+                }
+                offCanvasPreviewJob?.cancel()
+                offCanvasPreview = nextOffPreview
+                activeBoardId = newBoard.id
+                viewMatrix = lockedMatrix
+                pendingBoardView = nextView
+                collectionTouchBlocked = true
+                collectionHandoffCover = true
+                collectionHandoffMoved = false
+
+                val detachedPrev = canvasDetach?.invoke() ?: oldS
+                withContext(Dispatchers.IO) {
+                    runCatching { detachedPrev.detachWindow() }
+                    runCatching { detachedPrev.releaseCanvas() }
+                    if (deleteBoardAfter != null) {
+                        if (stashBoardToTrash != null) {
+                            CanvasCollectionStore.moveToTrash(root, deleteBoardAfter.resolveDir(root), stashBoardToTrash)
+                        } else {
+                            runCatching { deleteBoardAfter.resolveDir(root).deleteRecursively() }
+                        }
+                    }
+                    runCatching { openedNew.preloadCanvas() }
+                }
+
+                val newS = openedNew
+                preOpened = null
+                start(newS, newDir, brushesLoaded = true, isBoardSwitch = true)
+                syncActiveBoardSizeFromSession(newS, persist = false)
+                val updatedBoards = collectionBoards
+                attachSwitchedSession(newS)
+                offCanvasPreview = nextOffPreview
+                offCanvasCheckedSession = newS
+                offCanvasCheckedBoardId = newBoard.id
+                offCanvasCheckedRev = offCanvasRevision
+
+                // Persist collection manifest asynchronously without holding up input or UI
+                viewModelScope.launch(Dispatchers.IO) {
+                    CanvasCollectionStore.save(root, updatedBoards, newBoard.id, collectionFlows)
+                }
+            } catch (e: Throwable) {
+                AppLog.e("collection", "switchCollectionBoard failed", e)
+                collectionSurfaceActive = true
+                showNotice(tr("Couldn't switch artboard"))
+            } finally {
+                preOpened?.let { leftover ->
+                    viewModelScope.launch(Dispatchers.IO) { runCatching { leftover.releaseCanvas() } }
+                }
+                visualFocusBoardId = null
+                sessionDetachLatch = null
+                collectionTouchBlocked = false
+                collectionHandoffCover = false
+                collectionHandoffMoved = false
+                collectionSwitching = false
+                syncCollectionUndoFlags()
+            }
+        }
+    }
+    /** Refreshes the thumbnail of the currently active artboard so ArtboardsPanel stays live. */
+    fun refreshActiveBoardThumb() {
+        val s = session ?: return
+        syncActiveBoardSizeFromSession(s, persist = true)
+        val id = activeBoardId
+        viewModelScope.launch(Dispatchers.IO) {
+            val pic = captureSessionThumb(s, side = 384)
+            if (pic != null && session === s) {
+                withContext(Dispatchers.Main) {
+                    collectionThumbs[id] = pic
+                }
+            }
+        }
+    }
+
+    /**
+     * Exports every artboard in the current Canvas Collection into SEPARATE files
+     * (`Canvas 1.png`, `Canvas 2.png`, ...) and returns `(files, mime)` ready for share sheet.
+     */
+    private fun renumberFlows(list: List<CollectionFlow>): List<CollectionFlow> =
+        list.mapIndexed { idx, fl -> fl.copy(name = "Flow ${idx + 1}") }
+
+    private fun saveCollectionFlowsAsync(boards: List<CollectionBoard> = collectionBoards, flows: List<CollectionFlow> = collectionFlows) {
+        val root = collectionRootDir ?: return
+        val actId = activeBoardId
+        viewModelScope.launch(Dispatchers.IO) {
+            CanvasCollectionStore.save(root, boards, actId, flows)
+        }
+    }
+
+    /** Artboards ordered by Flows (Flow 1 = Home/Page 1, Flow 2 = Page 2...) then Figma top-left reading order. */
+    fun orderedCollectionBoards(): List<CollectionBoard> =
+        CanvasCollectionStore.orderBoardsForExport(collectionBoards, collectionFlows)
+
+    fun flowForBoard(boardId: String): CollectionFlow? =
+        collectionFlows.firstOrNull { it.boardId == boardId }
+
+    fun flowIndexOfBoard(boardId: String): Int =
+        collectionFlows.indexOfFirst { it.boardId == boardId }
+
+    /** Adds a new Flow (like Figma Flows '+') targeting `targetBoardId` (default: active board, or first unassigned board). */
+    fun addCollectionFlow(targetBoardId: String? = null) {
+        val boards = collectionBoards
+        if (boards.isEmpty()) return
+        val assigned = collectionFlows.map { it.boardId }.toSet()
+        val chosen = when {
+            targetBoardId != null && targetBoardId !in assigned && boards.any { it.id == targetBoardId } -> targetBoardId
+            activeBoardId !in assigned && boards.any { it.id == activeBoardId } -> activeBoardId
+            else -> boards.firstOrNull { it.id !in assigned }?.id
+        }
+        if (chosen == null) {
+            showNotice(tr("Every artboard already has a Flow"))
+            return
+        }
+        val next = renumberFlows(
+            collectionFlows + CollectionFlow(
+                id = "flow_${System.currentTimeMillis()}_${collectionFlows.size + 1}",
+                name = "Flow ${collectionFlows.size + 1}",
+                boardId = chosen,
+            ),
+        )
+        collectionFlows = next
+        saveCollectionFlowsAsync(flows = next)
+        val bName = boards.firstOrNull { it.id == chosen }?.name ?: chosen
+        showNotice(tr("{0} set to {1}", next.last().name, bName))
+    }
+
+    /** Promotes or assigns `boardId` as Flow 1 (always Home / first page on Share All). */
+    fun setBoardAsHomeFlow(boardId: String) {
+        val boards = collectionBoards
+        if (boards.none { it.id == boardId }) return
+        val existing = collectionFlows.firstOrNull { it.boardId == boardId }
+        val others = collectionFlows.filter { it.boardId != boardId }
+        val home = existing ?: CollectionFlow("flow_${System.currentTimeMillis()}", "Flow 1", boardId)
+        val next = renumberFlows(listOf(home) + others)
+        collectionFlows = next
+        saveCollectionFlowsAsync(flows = next)
+        val bName = boards.firstOrNull { it.id == boardId }?.name ?: boardId
+        showNotice(tr("Flow 1 (Home): {0}", bName))
+    }
+
+    fun moveCollectionFlowUp(flowId: String) {
+        val idx = collectionFlows.indexOfFirst { it.id == flowId }
+        if (idx <= 0) return
+        val m = collectionFlows.toMutableList()
+        val item = m.removeAt(idx)
+        m.add(idx - 1, item)
+        val next = renumberFlows(m)
+        collectionFlows = next
+        saveCollectionFlowsAsync(flows = next)
+    }
+
+    fun removeCollectionFlow(flowId: String) {
+        if (collectionFlows.none { it.id == flowId }) return
+        val next = renumberFlows(collectionFlows.filter { it.id != flowId })
+        collectionFlows = next
+        saveCollectionFlowsAsync(flows = next)
+    }
+
+    /**
+     * Share All: combines every artboard (in Flow 1..N + Figma top-left reading order) into ONE
+     * multi-page / multi-layer file (`PDF`, `PSD`, `ProCraft`, or `Procreate`).
+     */
+    suspend fun exportAllArtboardsCombined(
+        format: String,
+        pdfQuality: Int = 100,
+    ): Pair<File, String>? {
+        val s = session ?: return null
+        val root = collectionRootDir ?: artworkDir ?: return null
+        syncActiveBoardSizeFromSession(s, persist = false)
+        val rawBoards = collectionBoards.ifEmpty {
+            val info = s.info()
+            listOf(
+                CollectionBoard(
+                    id = "main",
+                    name = s.name().ifBlank { "Canvas 1" },
+                    relDir = "",
+                    x = 0f,
+                    y = 0f,
+                    width = info.width.toInt().coerceAtLeast(1),
+                    height = info.height.toInt().coerceAtLeast(1),
+                ),
+            )
+        }
+        val ordered = CanvasCollectionStore.orderBoardsForExport(rawBoards, collectionFlows)
+        val (extension, mime) = when (format) {
+            "PDF" -> "pdf" to "application/pdf"
+            "PSD" -> "psd" to "image/vnd.adobe.photoshop"
+            PACKAGE_LABEL -> PACKAGE_EXTENSION to "application/octet-stream"
+            else -> OWN_EXTENSION to "application/octet-stream"
+        }
+        galleryShared = 0
+        val totalSteps = ordered.size + 1
+        return withCard(
+            tr("The combined file couldn't be exported."),
+            { galleryProgress(totalSteps) },
+            what = tr("Share All ({0} pages · {1})", ordered.size, format),
+            stage = ::galleryStage,
+            discard = { (f, _) -> f.delete() },
+        ) {
+            withContext(Dispatchers.IO) {
+                val outDir = exportFolder()
+                val baseTitle = io.github.artcraftandroid.procraft.core.exportFileName(
+                    ordered.first().name.ifBlank { s.name().ifBlank { "Artwork" } },
+                    false,
+                ).ifBlank { "Artwork" }
+                val outFile = File(outDir, "$baseTitle.$extension")
+                val workDir = File(outDir, ".share_all_${System.nanoTime()}").apply { mkdirs() }
+                try {
+                    val activeIdNow = activeBoardId
+                    val activeBoardNow = rawBoards.firstOrNull { it.id == activeIdNow }
+                    if (activeBoardNow != null) {
+                        runCatching { s.save(activeBoardNow.resolveDir(root).path) }
+                    }
+                    val pages = ArrayList<ArtboardMultiExporter.PageSource>(ordered.size)
+                    for ((i, b) in ordered.withIndex()) {
+                        if (exportCancelled) break
+                        exportStage = "page ${i + 1} of ${ordered.size}"
+                        val pngFile = File(workDir, "page_${i + 1}.png")
+                        val ok = if (b.id == activeIdNow) {
+                            runCatching {
+                                s.exportPng(pngFile.path)
+                                true
+                            }.getOrDefault(false)
+                        } else {
+                            galleryVideos = VideosMade()
+                            io.github.artcraftandroid.procraft.gallery.exportArtwork(
+                                b.resolveDir(root),
+                                "PNG",
+                                pngFile,
+                                100,
+                                opened = ::openedToExport,
+                                going = { !exportCancelled },
+                                videos = galleryVideos,
+                            ) == null
+                        }
+                        if (ok && pngFile.isFile && pngFile.length() > 0L) {
+                            val flowTag = flowForBoard(b.id)?.let { "${it.name} · " } ?: ""
+                            pages.add(
+                                ArtboardMultiExporter.PageSource(
+                                    name = "$flowTag${b.name}",
+                                    pngFile = pngFile,
+                                    width = b.width,
+                                    height = b.height,
+                                ),
+                            )
+                        }
+                        galleryShared = i + 1
+                    }
+                    if (exportCancelled || pages.isEmpty()) return@withContext null
+
+                    exportStage = "assembling $format"
+                    val built = when (format) {
+                        "PDF" -> ArtboardMultiExporter.writeMultiPagePdf(pages, outFile, pdfQuality)
+                        "PSD" -> ArtboardMultiExporter.writeMultiPagePsd(pages, outFile)
+                        OWN_LABEL, PACKAGE_LABEL -> {
+                            val tmpPsd = File(workDir, "combined.psd")
+                            val tmpArtworkDir = File(workDir, "pkg_artwork").apply { mkdirs() }
+                            if (!ArtboardMultiExporter.writeMultiPagePsd(pages, tmpPsd)) {
+                                false
+                            } else {
+                                runCatching {
+                                    io.github.artcraftandroid.procraft.core.importPsdToArtworkDir(
+                                        tmpPsd.path,
+                                        tmpArtworkDir.path,
+                                        baseTitle,
+                                    )
+                                    CanvasSession.open(tmpArtworkDir.path).use { pkgSess ->
+                                        pkgSess.resetExportProgress()
+                                        openedToExport(pkgSess)
+                                        try {
+                                            if (exportCancelled) return@use false
+                                            if (!pkgSess.prepareOffscreen()) return@use false
+                                            pkgSess.exportPackage(outFile.path, System.nanoTime().toULong(), null)
+                                            outFile.isFile && outFile.length() > 0L
+                                        } finally {
+                                            openedToExport(null)
+                                        }
+                                    }
+                                }.onFailure {
+                                    AppLog.e(TAG, "Share All $format packaging failed", it)
+                                }.getOrDefault(false)
+                            }
+                        }
+                        else -> false
+                    }
+                    galleryShared = totalSteps
+                    if (built && outFile.isFile && outFile.length() > 0L) (outFile to mime) else null
+                } finally {
+                    workDir.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    suspend fun exportAllArtboardsSeparate(
+        format: String,
+        pdfQuality: Int = 100,
+    ): Pair<List<File>, String>? {
+        val s = session ?: return null
+        val root = collectionRootDir ?: artworkDir ?: return null
+        val boards = CanvasCollectionStore.orderBoardsForExport(collectionBoards, collectionFlows).ifEmpty {
+            val info = s.info()
+            listOf(
+                CollectionBoard(
+                    id = "main",
+                    name = s.name().ifBlank { "Canvas 1" },
+                    relDir = "",
+                    x = 0f,
+                    y = 0f,
+                    width = info.width.toInt().coerceAtLeast(1),
+                    height = info.height.toInt().coerceAtLeast(1),
+                ),
+            )
+        }
+        val (extension, mime) = when (format) {
+            "PSD" -> "psd" to "image/vnd.adobe.photoshop"
+            "PDF" -> "pdf" to "application/pdf"
+            "JPEG" -> "jpg" to "image/jpeg"
+            "PNG" -> "png" to "image/png"
+            "TIFF" -> "tif" to "image/tiff"
+            PACKAGE_LABEL -> PACKAGE_EXTENSION to "application/octet-stream"
+            else -> OWN_EXTENSION to "application/octet-stream"
+        }
+        galleryShared = 0
+        val missed = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val made = withCard(
+            tr("The artboards couldn't be exported."),
+            { galleryProgress(boards.size) },
+            what = tr("{0} of {1} artboards", format, boards.size),
+            stage = ::galleryStage,
+            discard = { (files, _) -> files.forEach { it.delete() } },
+        ) {
+            withContext(Dispatchers.IO) {
+                val outDir = exportFolder()
+                val used = mutableSetOf<String>()
+                val files = mutableListOf<File>()
+                val activeIdNow = activeBoardId
+                val activeBoardNow = boards.firstOrNull { it.id == activeIdNow }
+                if (activeBoardNow != null) {
+                    runCatching { s.save(activeBoardNow.resolveDir(root).path) }
+                }
+                for ((i, b) in boards.withIndex()) {
+                    if (exportCancelled) break
+                    exportStage = "artboard ${i + 1} of ${boards.size}"
+                    val base = io.github.artcraftandroid.procraft.core.exportFileName(b.name, false).ifBlank { "Canvas ${i + 1}" }
+                    var name = base
+                    var n = 2
+                    while (!used.add(name)) name = "$base ${n++}"
+                    val file = File(outDir, "$name.$extension")
+                    val ok = if (b.id == activeIdNow) {
+                        runCatching {
+                            when (format) {
+                                "PNG" -> s.exportPng(file.path)
+                                "JPEG" -> s.exportJpeg(file.path)
+                                "PSD" -> s.exportPsd(file.path)
+                                "PDF" -> s.exportPdf(file.path, false, pdfQuality.toUByte())
+                                "TIFF" -> s.exportTiff(file.path)
+                                PACKAGE_LABEL, OWN_LABEL -> s.exportPackage(file.path, System.nanoTime().toULong(), null)
+                                else -> s.exportPng(file.path)
+                            }
+                            true
+                        }.onFailure {
+                            if (!exportCancelled) AppLog.w(TAG, "active artboard ${b.name} export $format failed", it)
+                        }.getOrDefault(false)
+                    } else {
+                        galleryVideos = VideosMade()
+                        val why = io.github.artcraftandroid.procraft.gallery.exportArtwork(
+                            b.resolveDir(root),
+                            format,
+                            file,
+                            pdfQuality,
+                            opened = ::openedToExport,
+                            going = { !exportCancelled },
+                            videos = galleryVideos,
+                        )
+                        if (why != null && !exportCancelled) {
+                            AppLog.w(TAG, "artboard ${b.name} wasn't exported as $format: $why")
+                        }
+                        why == null
+                    }
+                    if (ok && file.isFile && file.length() > 0L) {
+                        files.add(file)
+                    } else if (!exportCancelled) {
+                        missed.add(b.name)
+                    }
+                    galleryShared = i + 1
+                }
+                (files to mime).takeIf { it.first.isNotEmpty() }
+            }
+        }
+        if (made != null && missed.isNotEmpty()) {
+            showNotice(tr("{0} of {1} artboards couldn't be exported.", missed.size, boards.size), warning = true)
+        }
+        return made
+    }
+
     fun refreshView() {
         session?.let {
-            viewMatrix = it.viewMatrix()
+            if (pendingBoardView == null) {
+                viewMatrix = it.viewMatrix()
+            }
             // the guide's lines follow the canvas
             guide = it.guide()
         }
@@ -12853,8 +14714,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 thumbnails[res.newId] = EMPTY_LAYER_THUMB
                 followMaskColour()
                 if (res.nextGuide != null) guide = res.nextGuide
-                canUndo = res.canUndo
-                canRedo = res.canRedo
+                sessionCanUndo = res.canUndo
+                canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                sessionCanRedo = res.canRedo
+                canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
                 hasSelection = res.hasSelection
                 if (animation != null) refreshAnimation()
 
@@ -12947,8 +14810,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (session !== s) return@launch
             failureWatch.poke()
             updateLayersState(res.second)
-            canUndo = res.third.canUndo
-            canRedo = res.third.canRedo
+            sessionCanUndo = res.third.canUndo
+            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            sessionCanRedo = res.third.canRedo
+            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
             if (res.first) {
                 refreshReference()
                 recordFrame()
@@ -12984,8 +14849,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (session !== s) return@launch
             failureWatch.poke()
             updateLayersState(res.second)
-            canUndo = res.third.canUndo
-            canRedo = res.third.canRedo
+            sessionCanUndo = res.third.canUndo
+            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            sessionCanRedo = res.third.canRedo
+            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
             if (res.first) {
                 refreshReference()
                 recordFrame()
@@ -13025,8 +14892,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (session !== s) return@launch
             failureWatch.poke()
             updateLayersState(res.second)
-            canUndo = res.third.canUndo
-            canRedo = res.third.canRedo
+            sessionCanUndo = res.third.canUndo
+            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            sessionCanRedo = res.third.canRedo
+            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
             if (res.first) {
                 refreshReference()
                 recordFrame()
@@ -13060,8 +14929,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             updateLayersState(res.first)
             followMaskColour()
             if (res.second != null) guide = res.second
-            canUndo = res.third.canUndo
-            canRedo = res.third.canRedo
+            sessionCanUndo = res.third.canUndo
+            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            sessionCanRedo = res.third.canRedo
+            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
         }
     }
 
@@ -13114,8 +14985,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (session !== s) return@launch
             failureWatch.poke()
             updateLayersState(res.second)
-            canUndo = res.third.canUndo
-            canRedo = res.third.canRedo
+            sessionCanUndo = res.third.canUndo
+            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            sessionCanRedo = res.third.canRedo
+            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
             res.first?.let { showDone(it) }
             visSideEffectJob?.cancel()
             visSideEffectJob = viewModelScope.launch {
@@ -13146,8 +15019,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                         s.setLayerOpacity(id, opacityVal, true)
                         val info = s.info()
                         withContext(Dispatchers.Main) {
-                            canUndo = info.canUndo
-                            canRedo = info.canRedo
+                            sessionCanUndo = info.canUndo
+                            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                            sessionCanRedo = info.canRedo
+                            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
                             refreshReference()
                             recordFrame()
                         }
@@ -13174,8 +15049,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 }
             }
             if (session !== s) return@launch
-            canUndo = info.canUndo
-            canRedo = info.canRedo
+            sessionCanUndo = info.canUndo
+            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            sessionCanRedo = info.canRedo
+            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
             visSideEffectJob?.cancel()
             visSideEffectJob = viewModelScope.launch {
                 kotlinx.coroutines.delay(350)
@@ -13215,8 +15092,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 }
             }
             if (res != null && session === owner) {
-                canUndo = res.canUndo
-                canRedo = res.canRedo
+                sessionCanUndo = res.canUndo
+                canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                sessionCanRedo = res.canRedo
+                canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
                 visSideEffectJob?.cancel()
                 visSideEffectJob = viewModelScope.launch {
                     kotlinx.coroutines.delay(350)
@@ -13627,6 +15506,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             quickShapeEditing = false
         }
         updateLayersState(s.layers())
+        trackCanvasEditForCollectionUndo(visualChanged)
         followMaskColour()
         // drawing assist is the current layer's
         if (guide != null) guide = s.guide()
@@ -13639,8 +15519,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     private fun refreshFlags() {
         val info = session?.info() ?: return
-        canUndo = info.canUndo
-        canRedo = info.canRedo
+        sessionCanUndo = info.canUndo
+        canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+        sessionCanRedo = info.canRedo
+        canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
         hasSelection = session?.hasSelection() ?: false
         refreshTakenBox()
     }

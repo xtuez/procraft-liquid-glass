@@ -115,6 +115,8 @@ pub struct Dab {
     pub texture: f32,
     /// How far the texture is moved where it reads it, canvas pixels.
     pub texture_shift: [f32; 2],
+    /// Strength of lightness tinting for `TipKind::Lightness` (0..1).
+    pub lightness: f32,
     /// A threshold that makes its tip hard (0 none): each pixel it covers past it paints fully,
     /// the rest not at all, as a brush with anti-aliasing off draws.
     pub threshold: f32,
@@ -147,7 +149,7 @@ impl Dab {
             f(self.texture),
             f(self.texture_shift[0]),
             f(self.texture_shift[1]),
-            0,
+            f(self.lightness),
             f(self.threshold),
             // none under the threshold paints
             0,
@@ -705,6 +707,13 @@ impl Stroke {
         };
         let tip =
             if brush.pictures[0].is_some() { PATTERN_TIP } else { (blur * (SOFT_TIPS - 1) as f32).round() as u32 };
+        let lightness = if tip == PATTERN_TIP
+            && brush.pictures[0].as_ref().is_some_and(|p| p.rgba.is_some() && p.tip_kind == 2)
+        {
+            1.0
+        } else {
+            0.0
+        };
         let dab = Dab {
             x,
             y,
@@ -716,6 +725,7 @@ impl Stroke {
             tip,
             texture: if brush.pictures[1].is_some() { i.get("texture_opacity").clamp(0.0, 1.0) } else { 0.0 },
             texture_shift,
+            lightness,
             // only the hard round (or the attached pattern) is made hard: a blurred dab stays soft
             threshold: if hard && (tip == 0 || tip == PATTERN_TIP) { HARD_THRESHOLD } else { 0.0 },
             ..Dab::default()
