@@ -86,6 +86,8 @@ enum Control {
     Pencil,
     /// Perspective blur's puck or arrow: its steps are its own (`perspective_before`).
     Perspective,
+    Fx(usize),
+    FxColor(usize),
 }
 
 impl Control {
@@ -102,6 +104,8 @@ impl Control {
                 | Control::Chroma(_)
                 | Control::ChromaDrag
                 | Control::Glitch(_)
+                | Control::Fx(_)
+                | Control::FxColor(_)
         )
     }
 }
@@ -126,6 +130,8 @@ struct Values {
     glitch_kind: GlitchKind,
     glitch: [Vec<f32>; 4],
     motion: (f32, f32),
+    fx_params: [f32; 8],
+    fx_colors: [[f32; 3]; 4],
 }
 
 /// The adjustments that show as they open (their values drawn before anything changes).
@@ -138,7 +144,7 @@ fn shows_as_it_opens(adjustment: Adjustment) -> bool {
             | Adjustment::LongShadow
             | Adjustment::Repeater
             | Adjustment::Threshold
-    )
+    ) || adjustment.fx_id().is_some()
 }
 
 /// What an open adjustment shows: its values as its bar and panels show them.
@@ -200,6 +206,8 @@ pub struct AdjustShown {
     pub long_shadow: Vec<f32>,
     pub threshold: Vec<f32>,
     pub repeater: Vec<f32>,
+    pub fx_params: Vec<f32>,
+    pub fx_colors: Vec<f32>,
     /// Cloning: where the source is in the window (x, y; none when not cloning or off the view).
     pub clone_puck: Option<Vec<f32>>,
     /// Cloning: the source is locked (held on): each stroke copies from where it was locked.
@@ -261,6 +269,8 @@ pub(crate) struct Adjusting {
     long_shadow: [f32; 7],
     threshold: [f32; 8],
     repeater: [f32; 6],
+    fx_params: [f32; 8],
+    fx_colors: [[f32; 3]; 4],
     /// Changed since it opened (a slider, a choice, a liquify stroke): undo takes that back.
     touched: bool,
     /// Its own steps since it opened (or was last kept): the values before each, and after each
@@ -345,6 +355,8 @@ impl Default for Adjusting {
             long_shadow: [0.375, 0.18, 0.85, 0.0, 0.0, 0.0, 0.0],
             threshold: [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             repeater: [3.0, 40.0, 0.0, 0.0, 0.0, 0.0],
+            fx_params: [0.5; 8],
+            fx_colors: [[1.0; 3]; 4],
             touched: false,
             steps: Vec::new(),
             undone: Vec::new(),
@@ -551,6 +563,8 @@ impl Adjusting {
             glitch_kind: self.glitch_kind,
             glitch: self.glitch.clone(),
             motion: self.motion,
+            fx_params: self.fx_params,
+            fx_colors: self.fx_colors,
         }
     }
 
@@ -572,6 +586,8 @@ impl Adjusting {
         self.glitch_kind = v.glitch_kind;
         self.glitch = v.glitch;
         self.motion = v.motion;
+        self.fx_params = v.fx_params;
+        self.fx_colors = v.fx_colors;
     }
 
     /// A change made with `control`, the values `before` it: a step of its own, or the step under
@@ -614,6 +630,7 @@ impl Adjusting {
                 | Adjustment::Threshold,
             ) => true,
             Some(Adjustment::PerspectiveBlur) => self.amount > 0.0 || !self.perspective_before.is_empty(),
+            Some(a) if a.fx_id().is_some() => true,
             _ => self.amount > 0.0,
         }
     }
@@ -658,6 +675,8 @@ impl Adjusting {
             long_shadow: self.long_shadow.to_vec(),
             threshold: self.threshold.to_vec(),
             repeater: self.repeater.to_vec(),
+            fx_params: self.fx_params.to_vec(),
+            fx_colors: self.fx_colors.iter().flatten().copied().collect(),
             clone_puck: self.puck.zip(view).map(|(p, v)| {
                 let at = v.to_screen().apply(p);
                 vec![at.x, at.y]
@@ -709,6 +728,7 @@ enum Redraw {
     LongShadow([f32; 7]),
     Repeater([f32; 6]),
     Threshold([f32; 8]),
+    Fx(u32, [f32; 8], f32, [[f32; 3]; 4]),
     /// A motion blur's drag (window pixels).
     Motion(f32, f32),
 }
@@ -769,6 +789,10 @@ impl Adjusting {
             Some(Adjustment::LongShadow) => Redraw::LongShadow(self.long_shadow),
             Some(Adjustment::Repeater) => Redraw::Repeater(self.repeater),
             Some(Adjustment::Threshold) => Redraw::Threshold(self.threshold),
+            Some(adj) if adj.fx_id().is_some() => {
+                let id = adj.fx_id().unwrap();
+                Redraw::Fx(id, self.fx_params, crate::adjust_menu::fx_blur_sigma(id, &self.fx_params), self.fx_colors)
+            }
             _ => Redraw::None,
         }
     }
@@ -926,6 +950,7 @@ impl CanvasSession {
             Redraw::LongShadow(v) => self.adjust_long_shadow(v[0], v[1], v[2], v[3], v[4], v[5], v[6] > 0.5),
             Redraw::Repeater(v) => self.adjust_repeater(v[0].round().clamp(1.0, 64.0) as u32, v[1], v[2], v[3], v[4], v[5]),
             Redraw::Threshold(v) => self.adjust_threshold(v[0], v[1], vec![v[2], v[3], v[4]], vec![v[5], v[6], v[7]]),
+            Redraw::Fx(id, params, blur, colors) => self.adjust_fx(id, params.to_vec(), blur, colors.iter().flatten().copied().collect()),
             Redraw::Motion(dx, dy) => {
                 self.adjust_motion(dx, dy);
             }
@@ -972,7 +997,7 @@ impl CanvasSession {
             let st = self.shared.lock();
             let lid = procraft_engine::document::LayerId(layer_id);
             let Some(layer) = st.doc.layer(lid) else { return false };
-            if layer.kind != procraft_engine::document::LayerKind::Adjustment || st.doc.is_locked(lid) {
+            if layer.kind == procraft_engine::document::LayerKind::Mask || layer.filter.is_some() || st.doc.is_locked(lid) {
                 return false;
             }
             let stack = layer.live_adjustment_stack();
@@ -993,7 +1018,26 @@ impl CanvasSession {
         self.frames_laid_first();
         // Liquify leaves an alpha locked layer alone; the others take one layer
         use crate::layers::Blocked;
-        if matches!(self.why_not_adjusted(adjustment), Some(Blocked::AlphaLocked | Blocked::Group | Blocked::Several)) {
+        let is_adj_layer = {
+            let st = self.shared.lock();
+            st.doc.layer(st.doc.current()).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Adjustment)
+        };
+        let is_live_capable = {
+            let st = self.shared.lock();
+            st.doc.picked().is_empty()
+                && st.doc.layer(st.doc.current()).is_some_and(|l| {
+                    matches!(
+                        l.kind,
+                        procraft_engine::document::LayerKind::Adjustment
+                            | procraft_engine::document::LayerKind::Paint
+                            | procraft_engine::document::LayerKind::Group
+                    ) && l.filter.is_none()
+                })
+                && !matches!(adjustment, Adjustment::Liquify | Adjustment::Clone | Adjustment::Plugin)
+        };
+        if !is_live_capable
+            && matches!(self.why_not_adjusted(adjustment), Some(Blocked::AlphaLocked | Blocked::Group | Blocked::Several))
+        {
             return false;
         }
         self.adjustment_end(true);
@@ -1004,14 +1048,10 @@ impl CanvasSession {
         {
             return true;
         }
-        let is_live_adj = {
-            let st = self.shared.lock();
-            st.doc.layer(st.doc.current()).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Adjustment)
-        };
-        if is_live_adj && matches!(adjustment, Adjustment::Liquify | Adjustment::Clone | Adjustment::Plugin) {
+        if is_adj_layer && matches!(adjustment, Adjustment::Liquify | Adjustment::Clone | Adjustment::Plugin) {
             return false;
         }
-        let saved_ui = if is_live_adj && let Some(target_id) = item_id {
+        let saved_ui = if is_live_capable && let Some(target_id) = item_id {
             let st = self.shared.lock();
             st.doc
                 .layer(st.doc.current())
@@ -1072,6 +1112,8 @@ impl CanvasSession {
             a.perspective_after.clear();
             a.threshold = [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
             a.repeater = [3.0, 40.0, 0.0, 0.0, 0.0, 0.0];
+            a.fx_params = adjustment.fx_id().map(crate::adjust_menu::fx_defaults).unwrap_or([0.5; 8]);
+            a.fx_colors = adjustment.fx_id().map(crate::adjust_menu::fx_default_colors).unwrap_or([[1.0; 3]; 4]);
             if let Some(ref ui) = saved_ui {
                 let _ = a.restore_live_ui_json(ui);
                 a.touched = true;
@@ -1295,6 +1337,22 @@ impl CanvasSession {
 
     pub fn adjustment_brightness_contrast(&self, brightness: f32, contrast: f32) {
         self.change_adjustment(|a, _| { a.brightness_contrast = [brightness, contrast].map(|v| v.clamp(0.0, 1.0)); Control::Amount });
+    }
+
+    pub fn adjustment_fx_param(&self, index: u32, value: f32) {
+        let idx = (index as usize).min(7);
+        self.change_adjustment(|a, _| {
+            a.fx_params[idx] = value.clamp(0.0, 1.0);
+            Control::Fx(idx)
+        });
+    }
+
+    pub fn adjustment_fx_color(&self, slot: u32, r: f32, g: f32, b: f32) {
+        let s = (slot as usize).min(3);
+        self.change_adjustment(|a, _| {
+            a.fx_colors[s] = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+            Control::FxColor(s)
+        });
     }
 
     /// Colour balance's tone shown: 0 shadows, 1 midtones, 2 highlights.
@@ -1900,6 +1958,10 @@ struct LiveAdjUiState {
     long_shadow: Vec<f32>,
     threshold: Vec<f32>,
     repeater: Vec<f32>,
+    #[serde(default)]
+    fx_params: Vec<f32>,
+    #[serde(default)]
+    fx_colors: Vec<f32>,
 }
 
 pub(crate) fn adjustment_from_name(name: &str) -> Option<Adjustment> {
@@ -1931,6 +1993,98 @@ pub(crate) fn adjustment_from_name(name: &str) -> Option<Adjustment> {
         "LongShadow" => Adjustment::LongShadow,
         "Repeater" => Adjustment::Repeater,
         "Threshold" => Adjustment::Threshold,
+        "Levels" => Adjustment::Levels,
+        "ColorTune" => Adjustment::ColorTune,
+        "SelectiveHsl" => Adjustment::SelectiveHsl,
+        "HighlightShadow" => Adjustment::HighlightShadow,
+        "ColorTemperature" => Adjustment::ColorTemperature,
+        "ChannelMixer" => Adjustment::ChannelMixer,
+        "SplitTone" => Adjustment::SplitTone,
+        "Duotone" => Adjustment::Duotone,
+        "ColorTint" => Adjustment::ColorTint,
+        "Colorize" => Adjustment::Colorize,
+        "Sepia" => Adjustment::Sepia,
+        "InvertColor" => Adjustment::InvertColor,
+        "Posterize" => Adjustment::Posterize,
+        "SpotColor" => Adjustment::SpotColor,
+        "ReplaceColor" => Adjustment::ReplaceColor,
+        "SpectralMap" => Adjustment::SpectralMap,
+        "RetroDither" => Adjustment::RetroDither,
+        "PaletteMap" => Adjustment::PaletteMap,
+        "SoftGlow" => Adjustment::SoftGlow,
+        "LightGlow" => Adjustment::LightGlow,
+        "DarkGlow" => Adjustment::DarkGlow,
+        "WarmGlow" => Adjustment::WarmGlow,
+        "LightRays" => Adjustment::LightRays,
+        "RadialShadow" => Adjustment::RadialShadow,
+        "BumpMap" => Adjustment::BumpMap,
+        "FourColorGradient" => Adjustment::FourColorGradient,
+        "GradientOverlay" => Adjustment::GradientOverlay,
+        "SolidColorFx" => Adjustment::SolidColorFx,
+        "BoxBlur" => Adjustment::BoxBlur,
+        "DirectionalBlur" => Adjustment::DirectionalBlur,
+        "SpinBlur" => Adjustment::SpinBlur,
+        "ChromaticZoomBlur" => Adjustment::ChromaticZoomBlur,
+        "VortexBlur" => Adjustment::VortexBlur,
+        "InnerBlur" => Adjustment::InnerBlur,
+        "Denoise" => Adjustment::Denoise,
+        "Mosaic" => Adjustment::Mosaic,
+        "Smear" => Adjustment::Smear,
+        "LinearStreaks" => Adjustment::LinearStreaks,
+        "ZoomStreaks" => Adjustment::ZoomStreaks,
+        "SpinStreaks" => Adjustment::SpinStreaks,
+        "Outline" => Adjustment::Outline,
+        "OuterGlow" => Adjustment::OuterGlow,
+        "InnerGlow" => Adjustment::InnerGlow,
+        "EdgeGlow" => Adjustment::EdgeGlow,
+        "FindEdges" => Adjustment::FindEdges,
+        "Emboss" => Adjustment::Emboss,
+        "SmoothBevel" => Adjustment::SmoothBevel,
+        "SmoothEdges" => Adjustment::SmoothEdges,
+        "RoughenEdges" => Adjustment::RoughenEdges,
+        "Cartoon" => Adjustment::Cartoon,
+        "ContourLines" => Adjustment::ContourLines,
+        "ContourGradient" => Adjustment::ContourGradient,
+        "HalftoneLines" => Adjustment::HalftoneLines,
+        "CmykHalftone" => Adjustment::CmykHalftone,
+        "ElectricEdges" => Adjustment::ElectricEdges,
+        "PixelTiles" => Adjustment::PixelTiles,
+        "Vignette" => Adjustment::Vignette,
+        "MatteChoker" => Adjustment::MatteChoker,
+        "MatteFringe" => Adjustment::MatteFringe,
+        "ChromaKey" => Adjustment::ChromaKey,
+        "AdvancedChromaKey" => Adjustment::AdvancedChromaKey,
+        "KeySpillCleaner" => Adjustment::KeySpillCleaner,
+        "LumaKey" => Adjustment::LumaKey,
+        "DifferenceMatte" => Adjustment::DifferenceMatte,
+        "LumaStamper" => Adjustment::LumaStamper,
+        "SolidMatte" => Adjustment::SolidMatte,
+        "CropMatte" => Adjustment::CropMatte,
+        "WipeMatte" => Adjustment::WipeMatte,
+        "RadialWipe" => Adjustment::RadialWipe,
+        "GlassFx" => Adjustment::GlassFx,
+        "LiquidGlassFx" => Adjustment::LiquidGlassFx,
+        "BrokenGlass" => Adjustment::BrokenGlass,
+        "SwirlWarp" => Adjustment::SwirlWarp,
+        "PinchBulge" => Adjustment::PinchBulge,
+        "InnerPinchBulge" => Adjustment::InnerPinchBulge,
+        "FisheyeWarp" => Adjustment::FisheyeWarp,
+        "SqueezeWarp" => Adjustment::SqueezeWarp,
+        "PolarCoordinates" => Adjustment::PolarCoordinates,
+        "WaveWarp" => Adjustment::WaveWarp,
+        "RippleWarp" => Adjustment::RippleWarp,
+        "CircularRipple" => Adjustment::CircularRipple,
+        "TurbulentDisplace" => Adjustment::TurbulentDisplace,
+        "NoiseDisplace" => Adjustment::NoiseDisplace,
+        "Kaleidoscope" => Adjustment::Kaleidoscope,
+        "MirrorWarp" => Adjustment::MirrorWarp,
+        "PageCurl" => Adjustment::PageCurl,
+        "CurlWarp" => Adjustment::CurlWarp,
+        "Vaporize" => Adjustment::Vaporize,
+        "BlockDissolve" => Adjustment::BlockDissolve,
+        "BendWarp" => Adjustment::BendWarp,
+        "StretchSegment" => Adjustment::StretchSegment,
+        "VhsFx" => Adjustment::VhsFx,
         _ => return None,
     })
 }
@@ -1974,6 +2128,8 @@ impl Adjusting {
             long_shadow: self.long_shadow.to_vec(),
             threshold: self.threshold.to_vec(),
             repeater: self.repeater.to_vec(),
+            fx_params: self.fx_params.to_vec(),
+            fx_colors: self.fx_colors.iter().flatten().copied().collect(),
         };
         serde_json::to_string(&state).ok()
     }
@@ -2038,6 +2194,14 @@ impl Adjusting {
         }
         if s.repeater.len() == self.repeater.len() {
             self.repeater.copy_from_slice(&s.repeater);
+        }
+        if s.fx_params.len() == self.fx_params.len() {
+            self.fx_params.copy_from_slice(&s.fx_params);
+        }
+        if s.fx_colors.len() == 12 {
+            for slot in 0..4 {
+                self.fx_colors[slot] = [s.fx_colors[slot * 3], s.fx_colors[slot * 3 + 1], s.fx_colors[slot * 3 + 2]];
+            }
         }
         Some(adj)
     }

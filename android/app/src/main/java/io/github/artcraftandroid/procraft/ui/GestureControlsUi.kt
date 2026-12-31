@@ -137,8 +137,8 @@ fun GestureControls(vm: CanvasViewModel) {
     val sepColor = if (isLight) Color(0x18000000) else Color(0x22FFFFFF)
     val glassInk = if (isLight) Color(0xFF141518) else Color(0xFFF2F3F5)
     val subInk = if (isLight) Color(0xFF565A64) else Color(0xFFB0B4BE)
-    val dialogShape = RoundedCornerShape(26.dp)
-    val paneShape = RoundedCornerShape(18.dp)
+    val dialogShape = SmoothRoundedCornerShape(26.dp)
+    val paneShape = SmoothRoundedCornerShape(18.dp)
 
     val atOrigin = remember {
         object : PopupPositionProvider {
@@ -169,7 +169,7 @@ fun GestureControls(vm: CanvasViewModel) {
                 Modifier
                     .fillMaxWidth(0.86f)
                     .fillMaxHeight(0.86f)
-                    .shadow(24.dp, dialogShape, ambientColor = Color(0x38000000), spotColor = Color(0x4A000000))
+                    .clip(dialogShape)
                     .liquidGlassMenu(corner = 26.dp, overPanel = true)
                     .pointerInput(Unit) { detectTapGestures { } }
                     .padding(horizontal = 20.dp, vertical = 16.dp),
@@ -252,7 +252,7 @@ fun GestureControls(vm: CanvasViewModel) {
                                     Modifier
                                         .fillMaxWidth()
                                         .height(44.dp)
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .clip(SmoothRoundedCornerShape(13.dp))
                                         .background(if (chosen) Pc.Accent else Color.Transparent)
                                         .clickable { page = p }
                                         .padding(end = 10.dp),
@@ -296,7 +296,7 @@ fun GestureControls(vm: CanvasViewModel) {
                                 Box(
                                     Modifier
                                         .size(52.dp, 44.dp)
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .clip(SmoothRoundedCornerShape(13.dp))
                                         .background(if (chosen) Pc.Accent else Color.Transparent)
                                         .clickable { page = p },
                                     contentAlignment = Alignment.Center,
@@ -354,9 +354,9 @@ fun GestureControls(vm: CanvasViewModel) {
                                 Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
-                                    .clip(RoundedCornerShape(16.dp))
+                                    .clip(SmoothRoundedCornerShape(16.dp))
                                     .background(cardBg)
-                                    .border(0.85.dp, cardEdge, RoundedCornerShape(16.dp))
+                                    .border(0.85.dp, cardEdge, SmoothRoundedCornerShape(16.dp))
                                     .clickable { resetting = true },
                                 contentAlignment = Alignment.Center,
                             ) {

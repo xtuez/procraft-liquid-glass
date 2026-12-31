@@ -109,7 +109,7 @@ object Pc {
     val PopoverFrost: Color get() = if (disableLiquidGlass) pick(0xFF212121, 0xFFE6E6E6) else pick(0x03212121, 0x03E6E6E6)
     val GalleryPopover: Color get() = pick(0xFF212121, 0xFFE6E6E6)
     // Pertahankan drop shadow di sekitar panel solid
-    val PopoverShadow: Color get() = if (disableLiquidGlass) pick(0x52000000, 0x2C000000) else pick(0x38000000, 0x24000000)
+    val PopoverShadow: Color get() = Color.Transparent
     val PopoverShadowRadius = 51.dp
     val PopoverCorner = 35.dp
     val PopoverGap = 12.dp

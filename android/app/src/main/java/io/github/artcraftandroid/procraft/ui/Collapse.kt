@@ -138,7 +138,7 @@ private fun CollapsedTab(collapse: EdgeCollapse, px: Float, onTap: () -> Unit, o
     val pull by rememberUpdatedState(onPull)
     val r = collapse.tab
     Box(
-        Modifier.at(r, px).graphicsLayer { alpha = shown.value }.clip(RoundedCornerShape(50))
+        Modifier.at(r, px).graphicsLayer { alpha = shown.value }.clip(SmoothRoundedCornerShape(50))
             .background(Pc.Bar)
             .semantics { contentDescription = tr("Collapsed") }
             .pointerInput(Unit) { detectTapGestures { tap() } }

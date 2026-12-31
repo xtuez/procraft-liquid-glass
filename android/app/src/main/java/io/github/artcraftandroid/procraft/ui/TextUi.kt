@@ -257,35 +257,67 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
             var moving = false
             var selecting = false
             var anchorIdx = vm.textOffsetAt(down.position) ?: s0
-            while (true) {
-                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                if (!c.pressed) {
-                    if (!moving && !selecting) tapped(c.uptimeMillis)
-                    break
-                }
-                val dist = (c.position - down.position).getDistance()
-                val heldMs = c.uptimeMillis - down.uptimeMillis
-                if (!moving && !selecting && heldMs >= 300L && dist <= viewConfiguration.touchSlop * 1.5f) {
-                    selecting = true
-                    anchorIdx = vm.textOffsetAt(down.position) ?: anchorIdx
-                    vm.selectTextRange(anchorIdx, anchorIdx)
-                }
-                if (selecting) {
-                    vm.textOffsetAt(c.position)?.let { idx ->
-                        vm.selectTextRange(anchorIdx, idx)
+            try {
+                while (true) {
+                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (!c.pressed) {
+                        if (!moving && !selecting) tapped(c.uptimeMillis)
+                        break
+                    }
+                    val dist = (c.position - down.position).getDistance()
+                    val heldMs = c.uptimeMillis - down.uptimeMillis
+                    if (!moving && !selecting && heldMs >= 300L && dist <= viewConfiguration.touchSlop * 1.5f) {
+                        selecting = true
+                        anchorIdx = vm.textOffsetAt(down.position) ?: anchorIdx
+                        vm.selectTextRange(anchorIdx, anchorIdx)
+                    }
+                    if (selecting) {
+                        vm.textOffsetAt(c.position)?.let { idx ->
+                            vm.selectTextRange(anchorIdx, idx)
+                        }
+                        c.consume()
+                        continue
+                    }
+                    if (!moving && dist > viewConfiguration.touchSlop) {
+                        moving = true
+                        vm.beginTextDrag()
+                    }
+                    if (moving) {
+                        vm.moveText(last, c.position)
+                        last = c.position
                     }
                     c.consume()
-                    continue
                 }
-                moving = moving || dist > viewConfiguration.touchSlop
-                if (moving) {
-                    vm.moveText(last, c.position)
-                    last = c.position
-                }
-                c.consume()
+            } finally {
+                if (moving) vm.endTextDrag()
             }
         }
     })
+    if (vm.textDragging) {
+        val preview = TextRenderer.previewBitmapFor(info)
+        if (preview != null) {
+            val (bmp, rect) = preview
+            val (cw, ch) = vm.textCanvasSize
+            val dragPaint = remember { android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG) }
+            val dragMatrix = remember { android.graphics.Matrix() }
+            Canvas(Modifier.fillMaxSize()) {
+                val m = vm.viewMatrix
+                if (m.size >= 6 && !bmp.isRecycled) {
+                    drawIntoCanvas { canvas ->
+                        val nc = canvas.nativeCanvas
+                        dragMatrix.setValues(floatArrayOf(m[0], m[2], m[4], m[1], m[3], m[5], 0f, 0f, 1f))
+                        nc.save()
+                        nc.concat(dragMatrix)
+                        if (cw > 0 && ch > 0) {
+                            nc.clipRect(0f, 0f, cw.toFloat(), ch.toFloat())
+                        }
+                        nc.drawBitmap(bmp, null, rect, dragPaint)
+                        nc.restore()
+                    }
+                }
+            }
+        }
+    }
     TextBox(vm, info)
     // undo and redo are the app's, not the field's (a width change goes back a step at a time);
     // Ctrl+Y redoes too, as on the canvas
@@ -510,10 +542,8 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
     val importFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) vm.importFonts(uris)
     }
-    val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-    if (fontBrowserOpen) {
-        FontBrowserDialog(vm) { fontBrowserOpen = false }
-    }
+    val sheetShape = SmoothRoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    FontBrowserDialog(vm, open = fontBrowserOpen) { fontBrowserOpen = false }
     if (clipboardOpen) {
         ClipboardPopup(vm) { clipboardOpen = false }
     }
@@ -532,7 +562,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
         Row(Modifier.fillMaxWidth().height(62.dp).background(SheetBar).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             SheetIcon(PcIcons.Keyboard, tr("Keyboard"), Modifier.size(44.dp).clip(CircleShape).background(KeyboardDisc), 40.dp) { vm.textStyleOpen = false }
             Spacer(Modifier.width(13.dp))
-            Row(Modifier.height(40.dp).clip(RoundedCornerShape(12.dp)).background(SheetCapsule)) {
+            Row(Modifier.height(40.dp).clip(SmoothRoundedCornerShape(12.dp)).background(SheetCapsule)) {
                 SheetIcon(PcIcons.TextCut, tr("Cut"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = true) }
                 Spacer(Modifier.width(7.dp))
                 SheetIcon(PcIcons.TextCopy, tr("Copy"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = false) }
@@ -543,7 +573,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
             Box(
                 Modifier
                     .height(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SmoothRoundedCornerShape(12.dp))
                     .background(SheetCapsule)
                     .clickable { vm.selectAllText() }
                     .padding(horizontal = 12.dp),
@@ -555,7 +585,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
             Row(
                 Modifier
                     .height(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SmoothRoundedCornerShape(12.dp))
                     .background(SheetCapsule)
                     .padding(3.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -564,7 +594,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
                 Box(
                     Modifier
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(SmoothRoundedCornerShape(9.dp))
                         .background(if (vm.textStyleApplyAll) Pc.Accent else Color.Transparent)
                         .clickable { vm.textStyleApplyAll = true }
                         .padding(horizontal = 10.dp),
@@ -575,7 +605,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
                 Box(
                     Modifier
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(SmoothRoundedCornerShape(9.dp))
                         .background(if (!vm.textStyleApplyAll) Pc.Accent else Color.Transparent)
                         .clickable { vm.textStyleApplyAll = false }
                         .padding(horizontal = 10.dp),
@@ -658,13 +688,13 @@ private fun shownLook(vm: CanvasViewModel, info: TextInfo): TextRunInfo = vm.tex
 private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier, onBrowseFonts: () -> Unit) {
     val look = shownLook(vm, info)
     // Font and Style are one card split by a line: square where they meet
-    Card(tr("Font"), modifier, RoundedCornerShape(topStart = CardCorner, bottomStart = CardCorner)) {
+    Card(tr("Font"), modifier, SmoothRoundedCornerShape(topStart = CardCorner, bottomStart = CardCorner)) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .padding(start = 10.dp, end = 17.dp, bottom = 6.dp)
                 .height(35.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(SmoothRoundedCornerShape(10.dp))
                 .background(Pc.Accent.copy(alpha = 0.14f))
                 .clickable(onClick = onBrowseFonts)
                 .padding(horizontal = 12.dp),
@@ -689,7 +719,7 @@ private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier, on
 @Composable
 private fun StyleCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) {
     val look = shownLook(vm, info)
-    Card(tr("Style"), modifier, RoundedCornerShape(topEnd = CardCorner, bottomEnd = CardCorner)) {
+    Card(tr("Style"), modifier, SmoothRoundedCornerShape(topEnd = CardCorner, bottomEnd = CardCorner)) {
         LazyColumn(
             Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(9.dp),
             flingBehavior = rememberScrollFling(),
@@ -796,7 +826,7 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                 Column(
                     Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(SmoothRoundedCornerShape(10.dp))
                         .background(ButtonFill)
                         .padding(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -810,7 +840,7 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                             Modifier
                                 .weight(1f)
                                 .height(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(SmoothRoundedCornerShape(6.dp))
                                 .background(if (info.fillEnabled) Pc.Accent else SheetCapsule)
                                 .clickable {
                                     vm.changeText { it.copy(fillEnabled = !it.fillEnabled) }
@@ -826,7 +856,7 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                                     val pos = coords.positionInWindow()
                                     fillAnchor.value = androidx.compose.ui.geometry.Rect(pos.x, pos.y, pos.x + coords.size.width, pos.y + coords.size.height)
                                 }
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(SmoothRoundedCornerShape(6.dp))
                                 .background(if (info.fillEnabled) fillCol else fillCol.copy(alpha = 0.35f))
                                 .drawBehind {
                                     drawRoundRect(
@@ -856,7 +886,7 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                 Column(
                     Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(SmoothRoundedCornerShape(10.dp))
                         .background(ButtonFill)
                         .padding(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -870,7 +900,7 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                             Modifier
                                 .weight(1f)
                                 .height(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(SmoothRoundedCornerShape(6.dp))
                                 .background(if (info.strokeEnabled) Pc.Accent else SheetCapsule)
                                 .clickable {
                                     vm.changeText {
@@ -889,7 +919,7 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
                                     val pos = coords.positionInWindow()
                                     strokeAnchor.value = androidx.compose.ui.geometry.Rect(pos.x, pos.y, pos.x + coords.size.width, pos.y + coords.size.height)
                                 }
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(SmoothRoundedCornerShape(6.dp))
                                 .background(SheetCapsule)
                                 .drawBehind {
                                     drawRoundRect(
@@ -927,14 +957,14 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
 
 @Composable
 private fun SheetIcon(icon: ImageVector, label: String, modifier: Modifier, iconSize: Dp, onClick: () -> Unit) {
-    Box(modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(modifier.clip(SmoothRoundedCornerShape(10.dp)).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
         // drawn in a padded frame, shown [iconSize] across
         Icon(icon, contentDescription = label, tint = CapsuleInk, modifier = Modifier.requiredSize(iconSize))
     }
 }
 
 @Composable
-private fun Card(title: String, modifier: Modifier, shape: RoundedCornerShape = RoundedCornerShape(CardCorner), content: @Composable ColumnScope.() -> Unit) {
+private fun Card(title: String, modifier: Modifier, shape: SmoothRoundedCornerShape = SmoothRoundedCornerShape(CardCorner), content: @Composable ColumnScope.() -> Unit) {
     Column(modifier.fillMaxHeight().clip(shape).background(CardFill)) {
         Text(title, color = SheetInk, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 16.5.dp, bottom = 9.dp))
         content()
@@ -957,7 +987,7 @@ private fun Cell(name: String, selected: Boolean, face: android.graphics.Typefac
 @Composable
 private fun Attribute(icon: ImageVector, label: String, on: Boolean, modifier: Modifier, iconSize: Dp, tall: Dp, onClick: () -> Unit) {
     Box(
-        modifier.height(tall).clip(RoundedCornerShape(8.dp)).background(if (on) Pc.Accent else ButtonFill).clickable(onClick = onClick),
+        modifier.height(tall).clip(SmoothRoundedCornerShape(8.dp)).background(if (on) Pc.Accent else ButtonFill).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription = label, tint = if (on) Color.White else SheetInk, modifier = Modifier.requiredSize(iconSize))
@@ -1039,7 +1069,7 @@ private fun PtMiniStepper(valuePt: Float, onMinus: () -> Unit, onPlus: () -> Uni
         Modifier
             .fillMaxWidth()
             .height(26.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(SmoothRoundedCornerShape(6.dp))
             .background(SheetCapsule)
             .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1096,9 +1126,9 @@ private fun ClipboardPopup(vm: CanvasViewModel, onClose: () -> Unit) {
                 Modifier
                     .width(420.dp)
                     .height(340.dp)
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(SmoothRoundedCornerShape(22.dp))
                     .background(bg)
-                    .border(1.dp, if (isLight) Color(0x66FFFFFF) else Color(0x2AFFFFFF), RoundedCornerShape(22.dp))
+                    .border(1.dp, if (isLight) Color(0x66FFFFFF) else Color(0x2AFFFFFF), SmoothRoundedCornerShape(22.dp))
                     .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } }
                     .padding(16.dp),
             ) {
@@ -1120,7 +1150,7 @@ private fun ClipboardPopup(vm: CanvasViewModel, onClose: () -> Unit) {
                             Box(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(SmoothRoundedCornerShape(12.dp))
                                     .background(itemBg)
                                     .clickable {
                                         vm.pasteTextString(clipText)
@@ -1140,7 +1170,7 @@ private fun ClipboardPopup(vm: CanvasViewModel, onClose: () -> Unit) {
 
 
 @Composable
-private fun TextColorOverlayPopup(
+internal fun TextColorOverlayPopup(
     title: String,
     initialColor: Color,
     anchorRect: androidx.compose.ui.geometry.Rect,
@@ -1153,6 +1183,13 @@ private fun TextColorOverlayPopup(
     var hue by remember { androidx.compose.runtime.mutableFloatStateOf(initHsv[0]) }
     var sat by remember { androidx.compose.runtime.mutableFloatStateOf(initHsv[1]) }
     var bri by remember { androidx.compose.runtime.mutableFloatStateOf(initHsv[2]) }
+    androidx.compose.runtime.LaunchedEffect(initialColor) {
+        val arr = FloatArray(3)
+        android.graphics.Color.colorToHSV(initialColor.toArgb(), arr)
+        if (arr[1] > 0.001f) hue = arr[0]
+        sat = arr[1]
+        bri = arr[2]
+    }
 
     fun emitColor(h: Float, s: Float, v: Float) {
         val argb = android.graphics.Color.HSVToColor(floatArrayOf(h.coerceIn(0f, 360f), s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))
@@ -1203,9 +1240,9 @@ private fun TextColorOverlayPopup(
         Column(
             Modifier
                 .width(248.dp)
-                .clip(RoundedCornerShape(20.dp))
+                .clip(SmoothRoundedCornerShape(20.dp))
                 .background(bg)
-                .border(1.dp, borderCol, RoundedCornerShape(20.dp))
+                .border(1.dp, borderCol, SmoothRoundedCornerShape(20.dp))
                 .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } }
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1240,7 +1277,7 @@ private fun TextColorOverlayPopup(
                 Modifier
                     .fillMaxWidth()
                     .height(132.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SmoothRoundedCornerShape(12.dp))
                     .pointerInput(Unit) {
                         awaitEachGesture {
                             val down = awaitFirstDown()

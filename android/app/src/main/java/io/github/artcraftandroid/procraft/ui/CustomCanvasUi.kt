@@ -240,7 +240,7 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
         // the sections (in a narrow window their icons alone, in a rail)
         Column(
             Modifier.padding(start = fit.railInset, top = fit.railInset, bottom = fit.railInset).width(fit.railWidth).fillMaxHeight()
-                .clip(RoundedCornerShape(fit.railCorner)).background(PanelFill),
+                .clip(SmoothRoundedCornerShape(fit.railCorner)).background(PanelFill),
         ) {
             if (fit.narrow) {
                 Spacer(Modifier.height(8.dp))
@@ -417,7 +417,7 @@ private fun KindSwitch(cmyk: Boolean, onChange: (Boolean) -> Unit) {
 
 @Composable
 private fun Group(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(PanelFill), content = content)
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(16.dp)).background(PanelFill), content = content)
 }
 
 @Composable
@@ -502,7 +502,7 @@ private fun Keypad(modifier: Modifier, fit: KeypadFit, unit: SizeUnit, onUnit: (
 @Composable
 private fun Key(label: String, fill: Color, ink: Color, size: androidx.compose.ui.unit.TextUnit, width: Dp, height: Dp, description: String? = null, onClick: () -> Unit) {
     val named = if (description != null) Modifier.semantics { contentDescription = description } else Modifier
-    Box(Modifier.size(width, height).clip(RoundedCornerShape(8.dp)).background(fill).clickable(onClick = onClick).then(named), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(width, height).clip(SmoothRoundedCornerShape(8.dp)).background(fill).clickable(onClick = onClick).then(named), contentAlignment = Alignment.Center) {
         Text(label, color = ink, fontSize = size)
     }
 }

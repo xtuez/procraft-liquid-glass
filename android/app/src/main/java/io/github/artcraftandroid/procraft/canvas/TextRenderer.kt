@@ -74,12 +74,23 @@ object TextRenderer {
     fun importFont(bytes: ByteArray, name: String): String? {
         fonts()
         val typeface = io.github.artcraftandroid.procraft.core.importTextFont(bytes, name) ?: return null
+        typefaceCache.clear()
         refreshFamilies()
         return typeface.family
     }
 
-    /** [font] in [style] as Android draws it, for the text tool's lists (the canvas's is the core's). */
+    private val typefaceCache = java.util.concurrent.ConcurrentHashMap<String, Typeface>()
+
+    /** [font] in [style] as Android draws it, cached in memory so dragging text never hits disk/assets. */
     fun typeface(font: String, style: String): Typeface {
+        val key = "$font\u0000$style"
+        typefaceCache[key]?.let { return it }
+        val built = buildTypeface(font, style)
+        typefaceCache.putIfAbsent(key, built)
+        return built
+    }
+
+    private fun buildTypeface(font: String, style: String): Typeface {
         val s = styleNamed(styles, style)
         val base = if (font == INTER) {
             val file = when {
@@ -103,26 +114,60 @@ object TextRenderer {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) return Typeface.create(base, s.weight, s.italic)
         // before Android 9 a typeface is only bold or not (Inter's file has its weight already)
         val bold = font != INTER && s.weight >= 600
-        val style = when {
+        val faceStyle = when {
             bold && s.italic -> Typeface.BOLD_ITALIC
             bold -> Typeface.BOLD
             s.italic -> Typeface.ITALIC
             else -> Typeface.NORMAL
         }
-        return Typeface.create(base, style)
+        return Typeface.create(base, faceStyle)
     }
 
+    private val cacheLock = Any()
+    @Volatile
+    private var cachedLayoutEntry: Pair<Any, Triple<android.text.StaticLayout, android.text.TextPaint, Int>>? = null
     private var cachedKey: Any? = null
     private var cachedBitmap: android.graphics.Bitmap? = null
+    private var cachedRgba: ByteArray? = null
+    private var cachedBmpW: Int = 0
+    private var cachedBmpH: Int = 0
+    @Volatile
+    private var cachedPreviewBitmap: android.graphics.Bitmap? = null
     private var lastDirtyRect: android.graphics.Rect? = null
 
+    private fun styleCacheKey(info: TextInfo): List<Any> = listOf(
+        info.text, info.font, info.style, info.size, info.kerning, info.tracking, info.leading,
+        info.baseline, info.opacity, info.align, info.underline, info.outline, info.vertical,
+        info.allCaps, info.r, info.g, info.b, info.width, info.fillEnabled, info.fillWeightPt,
+        info.strokeEnabled, info.strokeWidthPt, info.strokeR, info.strokeG, info.strokeB, info.runs,
+    )
+
     fun resetCache() {
-        cachedKey = null
-        cachedBitmap = null
-        lastDirtyRect = null
+        synchronized(cacheLock) {
+            cachedLayoutEntry = null
+            cachedKey = null
+            cachedBitmap = null
+            cachedRgba = null
+            cachedBmpW = 0
+            cachedBmpH = 0
+            cachedPreviewBitmap = null
+            lastDirtyRect = null
+        }
     }
 
     private fun buildStaticLayout(info: TextInfo): Triple<android.text.StaticLayout, android.text.TextPaint, Int> {
+        val lKey = listOf(
+            info.text, info.font, info.style, info.size, info.kerning, info.tracking, info.leading,
+            info.align, info.underline, info.outline, info.vertical, info.allCaps,
+            info.r, info.g, info.b, info.width, info.runs,
+        )
+        cachedLayoutEntry?.let { (k, v) -> if (k == lKey) return v }
+        val built = buildStaticLayoutUncached(info)
+        cachedLayoutEntry = lKey to built
+        return built
+    }
+
+    private fun buildStaticLayoutUncached(info: TextInfo): Triple<android.text.StaticLayout, android.text.TextPaint, Int> {
         val paint = android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             typeface = typeface(info.font, info.style)
             textSize = info.size.coerceAtLeast(1f)
@@ -316,16 +361,102 @@ object TextRenderer {
     }
 
     /** The text [s] is editing drawn into its layer (only where it was and now reaches); here, slow. */
+    private fun ensureRasterizedLocked(info: TextInfo): Triple<ByteArray, Int, Int> {
+        val dpi = android.content.res.Resources.getSystem().displayMetrics.density * 160f
+        val pxPerPt = maxOf(dpi, 72f) / 72f
+        val extraPadPx = kotlin.math.ceil(
+            maxOf(info.fillWeightPt, 0f) * pxPerPt +
+                (if (info.strokeEnabled) info.strokeWidthPt * pxPerPt else 0f) + 6f,
+        ).toInt()
+        val key = styleCacheKey(info)
+        val existing = cachedRgba
+        if (key == cachedKey && existing != null && cachedBmpW > 0 && cachedBmpH > 0) {
+            return Triple(existing, cachedBmpW, cachedBmpH)
+        }
+        val b = bounds(info)
+        val boxW = b.width().toInt().coerceAtLeast(1)
+        val boxH = b.height().toInt().coerceAtLeast(1)
+        val maskBitmap = android.graphics.Bitmap.createBitmap(boxW, boxH, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(maskBitmap)
+        val (layout, _, _) = buildStaticLayout(info)
+        canvas.translate(extraPadPx.toFloat(), extraPadPx.toFloat())
+        layout.draw(canvas)
+
+        val outBmp = applyFillAndStrokeEffect(maskBitmap, info, dpi)
+        maskBitmap.recycle()
+
+        val bmpW = outBmp.width
+        val bmpH = outBmp.height
+        val bmpPixels = IntArray(bmpW * bmpH)
+        outBmp.getPixels(bmpPixels, 0, bmpW, 0, 0, bmpW, bmpH)
+        val rgba = ByteArray(bmpW * bmpH * 4)
+        var j = 0
+        for (i in bmpPixels.indices) {
+            val px = bmpPixels[i]
+            rgba[j++] = ((px ushr 16) and 0xFF).toByte()
+            rgba[j++] = ((px ushr 8) and 0xFF).toByte()
+            rgba[j++] = (px and 0xFF).toByte()
+            rgba[j++] = ((px ushr 24) and 0xFF).toByte()
+        }
+        val preview = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
+        preview.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(rgba))
+
+        cachedBitmap = outBmp
+        cachedRgba = rgba
+        cachedBmpW = bmpW
+        cachedBmpH = bmpH
+        cachedPreviewBitmap = preview
+        cachedKey = key
+        return Triple(rgba, bmpW, bmpH)
+    }
+
+    /** Returns the GPU-ready premultiplied preview bitmap & exact canvas bounds for 120Hz live drag. */
+    fun previewBitmapFor(info: TextInfo): Pair<android.graphics.Bitmap, RectF>? {
+        fonts()
+        val key = styleCacheKey(info)
+        val fast = cachedPreviewBitmap
+        if (fast != null && !fast.isRecycled && key == cachedKey) {
+            return fast to bounds(info)
+        }
+        return synchronized(cacheLock) {
+            ensureRasterizedLocked(info)
+            val bmp = cachedPreviewBitmap ?: return@synchronized null
+            bmp to bounds(info)
+        }
+    }
+
+    /** Clears only the previously drawn dirty rect on the Rust layer once when a live drag begins. */
+    fun clearInSession(
+        s: io.github.artcraftandroid.procraft.core.CanvasSession,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        fallbackInfo: TextInfo?,
+    ) {
+        val clearRect = synchronized(cacheLock) {
+            val prev = lastDirtyRect ?: fallbackInfo?.let { info ->
+                val b = bounds(info)
+                android.graphics.Rect(
+                    b.left.toInt(),
+                    b.top.toInt(),
+                    (b.left.toInt() + b.width().toInt().coerceAtLeast(1)),
+                    (b.top.toInt() + b.height().toInt().coerceAtLeast(1)),
+                )
+            }
+            lastDirtyRect = null
+            prev?.let { android.graphics.Rect(it) }
+        } ?: return
+        clearRect.intersect(0, 0, canvasWidth, canvasHeight)
+        if (clearRect.isEmpty) return
+        val cw = clearRect.width()
+        val ch = clearRect.height()
+        s.putTextRegion(clearRect.left, clearRect.top, cw.toUInt(), ch.toUInt(), ByteArray(cw * ch * 4))
+    }
+
+    /** The text [s] is editing drawn into its layer using cached RGBA rows + System.arraycopy. */
     fun drawInto(s: io.github.artcraftandroid.procraft.core.CanvasSession, canvasWidth: Int, canvasHeight: Int): Boolean {
         fonts()
         val id = s.editingText() ?: return false
         val info = s.layerText(id) ?: return false
-
-        val dpi = android.content.res.Resources.getSystem().displayMetrics.density * 160f
-        val pxPerPt = maxOf(dpi, 72f) / 72f
-        val extraPadPx = kotlin.math.ceil(maxOf(info.fillWeightPt, 0f) * pxPerPt + (if (info.strokeEnabled) info.strokeWidthPt * pxPerPt else 0f) + 6f).toInt()
-
-        val key = listOf(info.text, info.font, info.style, info.size, info.kerning, info.tracking, info.leading, info.baseline, info.opacity, info.align, info.underline, info.outline, info.vertical, info.allCaps, info.r, info.g, info.b, info.width, info.fillEnabled, info.fillWeightPt, info.strokeEnabled, info.strokeWidthPt, info.strokeR, info.strokeG, info.strokeB, info.runs)
 
         val b = bounds(info)
         val boxX = b.left.toInt()
@@ -333,70 +464,59 @@ object TextRenderer {
         val boxW = b.width().toInt().coerceAtLeast(1)
         val boxH = b.height().toInt().coerceAtLeast(1)
 
-        if (key != cachedKey || cachedBitmap == null) {
-            val maskBitmap = android.graphics.Bitmap.createBitmap(boxW, boxH, android.graphics.Bitmap.Config.ARGB_8888)
-            val canvas = android.graphics.Canvas(maskBitmap)
-
-            val (layout, _, _) = buildStaticLayout(info)
-            canvas.translate(extraPadPx.toFloat(), extraPadPx.toFloat())
-            layout.draw(canvas)
-
-            cachedBitmap = applyFillAndStrokeEffect(maskBitmap, info, dpi)
-            cachedKey = key
-        }
-
-        val bitmapToDraw = cachedBitmap!!
-
-        val newRect = android.graphics.Rect(boxX, boxY, boxX + boxW, boxY + boxH)
-        val dirtyRect = if (lastDirtyRect != null) {
-            android.graphics.Rect(lastDirtyRect).apply { union(newRect) }
-        } else {
-            newRect
+        val (rgba, bmpW, bmpH, dirtyRect, newRect) = synchronized(cacheLock) {
+            val (buf, w, h) = ensureRasterizedLocked(info)
+            val nr = android.graphics.Rect(boxX, boxY, boxX + boxW, boxY + boxH)
+            val dr = if (lastDirtyRect != null) {
+                android.graphics.Rect(lastDirtyRect).apply { union(nr) }
+            } else {
+                android.graphics.Rect(nr)
+            }
+            listOf(buf, w, h, dr, nr)
+        }.let {
+            @Suppress("UNCHECKED_CAST")
+            DrawPacket(it[0] as ByteArray, it[1] as Int, it[2] as Int, it[3] as android.graphics.Rect, it[4] as android.graphics.Rect)
         }
 
         dirtyRect.intersect(0, 0, canvasWidth, canvasHeight)
         if (dirtyRect.isEmpty) {
-            lastDirtyRect = newRect
+            synchronized(cacheLock) { lastDirtyRect = newRect }
             return true
         }
 
         val copyW = dirtyRect.width()
         val copyH = dirtyRect.height()
-        val bmpW = bitmapToDraw.width
-        val bmpH = bitmapToDraw.height
-        val bmpPixels = IntArray(bmpW * bmpH)
-        bitmapToDraw.getPixels(bmpPixels, 0, bmpW, 0, 0, bmpW, bmpH)
-
         val fullRgba = ByteArray(copyW * copyH * 4)
-        for (y in 0 until copyH) {
-            val dstY = dirtyRect.top + y
-            val srcY = dstY - boxY
-            for (x in 0 until copyW) {
-                val dstX = dirtyRect.left + x
-                val srcX = dstX - boxX
 
-                val px = if (srcX in 0 until bmpW && srcY in 0 until bmpH) {
-                    bmpPixels[srcY * bmpW + srcX]
-                } else {
-                    0
-                }
-                val a = (px ushr 24) and 0xFF
-                val r = (px ushr 16) and 0xFF
-                val g = (px ushr 8) and 0xFF
-                val bColor = px and 0xFF
-
-                val idx = (y * copyW + x) * 4
-                fullRgba[idx] = r.toByte()
-                fullRgba[idx + 1] = g.toByte()
-                fullRgba[idx + 2] = bColor.toByte()
-                fullRgba[idx + 3] = a.toByte()
+        val interL = maxOf(dirtyRect.left, boxX)
+        val interT = maxOf(dirtyRect.top, boxY)
+        val interR = minOf(dirtyRect.right, boxX + bmpW)
+        val interB = minOf(dirtyRect.bottom, boxY + bmpH)
+        if (interR > interL && interB > interT) {
+            val rowBytes = (interR - interL) * 4
+            val srcColOff = (interL - boxX) * 4
+            val dstColOff = (interL - dirtyRect.left) * 4
+            val srcStride = bmpW * 4
+            val dstStride = copyW * 4
+            for (cy in interT until interB) {
+                val srcOff = (cy - boxY) * srcStride + srcColOff
+                val dstOff = (cy - dirtyRect.top) * dstStride + dstColOff
+                System.arraycopy(rgba, srcOff, fullRgba, dstOff, rowBytes)
             }
         }
 
         val result = s.putTextRegion(dirtyRect.left, dirtyRect.top, copyW.toUInt(), copyH.toUInt(), fullRgba)
-        lastDirtyRect = newRect
+        synchronized(cacheLock) { lastDirtyRect = newRect }
         return result
     }
+
+    private data class DrawPacket(
+        val rgba: ByteArray,
+        val bmpW: Int,
+        val bmpH: Int,
+        val dirtyRect: android.graphics.Rect,
+        val newRect: android.graphics.Rect,
+    )
 
     private fun applyFillAndStrokeEffect(
         glyphMaskBitmap: android.graphics.Bitmap,

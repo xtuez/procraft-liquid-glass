@@ -130,7 +130,20 @@ fun SliderNumericUi(vm: CanvasViewModel) {
             top = (at - height / 2).coerceIn(8.dp, (maxHeight - height - 8.dp).coerceAtLeast(8.dp))
             origin = if (rightHanded) TransformOrigin(1f, 0.5f) else TransformOrigin(0f, 0.5f)
         }
-        val anchored = morph.withContext(anchorId = null, anchor = null, origin = origin, clampToTarget = false)
+        val morphHost = LocalLiquidMorphHost.current
+        val numAnchorId = if (isSize) "slider_num_size" else "slider_num_opacity"
+        androidx.compose.runtime.SideEffect {
+            morphHost?.setMorphActive(numAnchorId, morph.progress, morph.visible, morph.expanding)
+        }
+        androidx.compose.runtime.DisposableEffect(morphHost, numAnchorId) {
+            onDispose { morphHost?.setMorphActive(numAnchorId, 0f, false) }
+        }
+        val anchored = morph.withContext(
+            anchorId = numAnchorId,
+            anchor = morphHost?.anchorOf(numAnchorId),
+            origin = origin,
+            clampToTarget = false,
+        )
         val panelLook = PanelLook(
             alpha = anchored.glassAlpha,
             scale = 1f,
@@ -152,10 +165,10 @@ fun SliderNumericUi(vm: CanvasViewModel) {
                 ) {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                 Text(if (isSize) "Brush Size" else "Brush Opacity", color = numericTitleInk, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp))
-                Row(Modifier.fillMaxWidth().height(41.dp).clip(RoundedCornerShape(10.dp)).background(fieldIdle), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().height(41.dp).clip(SmoothRoundedCornerShape(10.dp)).background(fieldIdle), verticalAlignment = Alignment.CenterVertically) {
                     Text("Value", color = numericTitleInk, fontSize = 15.sp, modifier = Modifier.weight(1f).padding(start = 12.dp))
                     Box(
-                        Modifier.size(80.dp, 41.dp).clip(RoundedCornerShape(10.dp)).background(Pc.Accent).clickable { typed = "" },
+                        Modifier.size(80.dp, 41.dp).clip(SmoothRoundedCornerShape(10.dp)).background(Pc.Accent).clickable { typed = "" },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(shown(), color = Color.White, fontSize = 15.sp, maxLines = 1)
@@ -165,7 +178,7 @@ fun SliderNumericUi(vm: CanvasViewModel) {
                     for (row in listOf(listOf("AC", "±", "⌫"), listOf("7", "8", "9"), listOf("4", "5", "6"), listOf("1", "2", "3"))) {
                         Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             for (k in row) {
-                                Box(Modifier.size(71.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(if (row.first() == "AC") topKey else digitKey).clickable { key(k) }, contentAlignment = Alignment.Center) {
+                                Box(Modifier.size(71.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(if (row.first() == "AC") topKey else digitKey).clickable { key(k) }, contentAlignment = Alignment.Center) {
                                     if (k == "⌫") {
                                         Icon(PcIcons.Backspace, contentDescription = "Back space", tint = numericInk, modifier = Modifier.size(22.dp))
                                     } else {
@@ -176,10 +189,10 @@ fun SliderNumericUi(vm: CanvasViewModel) {
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Box(Modifier.size(150.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(digitKey).clickable { key("0") }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(150.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(digitKey).clickable { key("0") }, contentAlignment = Alignment.Center) {
                             Text("0", color = numericInk, fontSize = 22.sp)
                         }
-                        Box(Modifier.size(71.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(digitKey).clickable { key(".") }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(71.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(digitKey).clickable { key(".") }, contentAlignment = Alignment.Center) {
                             Text(".", color = numericInk, fontSize = 22.sp)
                         }
                     }

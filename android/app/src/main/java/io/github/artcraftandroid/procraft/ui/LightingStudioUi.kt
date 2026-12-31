@@ -234,7 +234,7 @@ private fun LightSettings(
         Text(tr("Light Settings"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 5.dp).height(40.dp))
         Column(Modifier.padding(horizontal = 10.dp)) {
             Spacer(Modifier.height(10.dp))
-            Column(Modifier.clip(RoundedCornerShape(14.dp)).background(SettingsGroup).padding(vertical = 5.dp)) {
+            Column(Modifier.clip(SmoothRoundedCornerShape(14.dp)).background(SettingsGroup).padding(vertical = 5.dp)) {
                 val hue = hueColor(light.hue)
                 val degrees = run {
                     val hsv = FloatArray(3)
@@ -264,7 +264,7 @@ private fun LightSettings(
                 ) { vm.changeLight(index, light.copy(intensity = it)) }
             }
             Spacer(Modifier.height(10.dp))
-            Column(Modifier.clip(RoundedCornerShape(14.dp)).background(SettingsGroup)) {
+            Column(Modifier.clip(SmoothRoundedCornerShape(14.dp)).background(SettingsGroup)) {
                 Box(Modifier.fillMaxWidth().height(44.dp).clickable { vm.deleteLight(index); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(tr("Delete"), color = LabelInk, fontSize = 17.sp, maxLines = 1)
                 }
@@ -358,7 +358,7 @@ private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
         Column(Modifier.padding(horizontal = 10.dp)) {
             Spacer(Modifier.height(13.dp))
             Row(
-                Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(14.dp)).background(GroupFill)
+                Modifier.fillMaxWidth().height(44.dp).clip(SmoothRoundedCornerShape(14.dp)).background(GroupFill)
                     .clickable { vm.changeEnvironmentShown(!vm.modelEnvironmentShown) }.padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -368,7 +368,7 @@ private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
             Spacer(Modifier.height(10.dp))
             ExposureSlider(vm.modelExposure) { vm.changeExposure(it) }
             Spacer(Modifier.height(12.dp))
-            Column(Modifier.clip(RoundedCornerShape(14.dp)).background(GroupFill).kineticVerticalScroll(rememberScrollState())) {
+            Column(Modifier.clip(SmoothRoundedCornerShape(14.dp)).background(GroupFill).kineticVerticalScroll(rememberScrollState())) {
                 Environments.forEachIndexed { i, env ->
                     if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
                     val chosen = env.asset == vm.modelEnvironment
@@ -403,7 +403,7 @@ private fun ExposureSlider(value: Float, onChange: (Float) -> Unit) {
         value >= MOST_EXPOSURE -> tr("Max")
         else -> "${(value * 100f).roundToInt()}%"
     }
-    Box(Modifier.fillMaxWidth().height(84.dp).clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
+    Box(Modifier.fillMaxWidth().height(84.dp).clip(SmoothRoundedCornerShape(14.dp)).background(GroupFill)) {
         Text(tr("Exposure"), color = DimInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 19.dp))
         Text(shown, color = Color.White, fontSize = 17.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 19.dp))
         Canvas(

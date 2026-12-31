@@ -131,7 +131,7 @@ fun SourceEditor(vm: CanvasViewModel) {
     Box(Modifier.fillMaxSize().pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
         Box(
             Modifier.fillMaxSize()
-                .then(if (landscape) Modifier.padding(start = 246.dp).clip(RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)) else Modifier)
+                .then(if (landscape) Modifier.padding(start = 246.dp).clip(SmoothRoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)) else Modifier)
                 .background(EditorPage),
         ) {
             // the grain repeating over the whole page
@@ -139,7 +139,7 @@ fun SourceEditor(vm: CanvasViewModel) {
                 Box(Modifier.fillMaxSize().background(ShaderBrush(ImageShader(shown, TileMode.Repeated, TileMode.Repeated))))
             } else {
                 Box(
-                    Modifier.align(Alignment.Center).offset(y = 32.dp).size(600.dp, 601.dp).clip(RoundedCornerShape(20.dp)).background(EditorView)
+                    Modifier.align(Alignment.Center).offset(y = 32.dp).size(600.dp, 601.dp).clip(SmoothRoundedCornerShape(20.dp)).background(EditorView)
                         .pointerInput(Unit) {
                             // a two-finger tap turns the image negative
                             awaitEachGesture {
@@ -251,7 +251,7 @@ private fun ImportMenu(open: Boolean, onDismiss: () -> Unit, onPick: (Int) -> Un
             Popover(320.dp, look, fill = Pc.LightPanel, corner = 24.dp) {
                 Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) {
                     Text(tr("Image source options"), color = Pc.LightText, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 12.dp))
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Pc.LightRow)) {
+                    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(14.dp)).background(Pc.LightRow)) {
                         MenuRow(PcIcons.SourcePhotoFill, tr("Import a photo"), iconSize = 30.dp) { onPick(0) }
                         Box(Modifier.padding(start = 52.dp).fillMaxWidth().height(1.dp).background(Pc.LightSeparator))
                         MenuRow(PcIcons.FolderFill, tr("Import a file"), iconSize = 30.dp) { onPick(1) }
@@ -259,7 +259,7 @@ private fun ImportMenu(open: Boolean, onDismiss: () -> Unit, onPick: (Int) -> Un
                         MenuRow(PcIcons.SourceBooksFill, tr("Source Library"), iconSize = 30.dp) { onPick(2) }
                     }
                     Spacer(Modifier.height(20.dp))
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Pc.LightRow)) {
+                    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(14.dp)).background(Pc.LightRow)) {
                         MenuRow(PcIcons.TextPaste, tr("Paste"), iconSize = 40.dp) { onPick(3) }
                     }
                 }
@@ -288,7 +288,7 @@ private fun RepeatPanel(
     onMirror: (Boolean) -> Unit, onPyramid: (Boolean) -> Unit,
 ) {
     Column(
-        modifier.size(650.dp, 228.dp).clip(RoundedCornerShape(16.dp)).background(EditorPage).padding(16.dp),
+        modifier.size(650.dp, 228.dp).clip(SmoothRoundedCornerShape(16.dp)).background(EditorPage).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -395,7 +395,7 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
     PcPopup(atOrigin, onDismissRequest = onCancel, properties = PopupProperties(focusable = true, clippingEnabled = false)) {
     Box(Modifier.fillMaxSize().background(LibraryVeil).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
         Column(
-            Modifier.align(Alignment.TopCenter).offset(y = 74.dp).size(580.dp, 575.dp).clip(RoundedCornerShape(26.dp)).background(LibrarySheet)
+            Modifier.align(Alignment.TopCenter).offset(y = 74.dp).size(580.dp, 575.dp).clip(SmoothRoundedCornerShape(26.dp)).background(LibrarySheet)
                 .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } },
         ) {
             Row(Modifier.fillMaxWidth().padding(start = 19.dp, end = 19.dp, top = 69.dp).height(39.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -431,7 +431,7 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
                             if (tab == grain) onPick(i)
                         },
                     ) {
-                        Box(Modifier.size(147.dp, 146.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black).border(1.dp, LibraryEdge, RoundedCornerShape(8.dp))) {
+                        Box(Modifier.size(147.dp, 146.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Color.Black).border(1.dp, LibraryEdge, SmoothRoundedCornerShape(8.dp))) {
                             image?.let { Image(it, contentDescription = name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
                         }
                         Text(name, color = LibraryTitle, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 3.dp, top = 5.dp).height(21.dp))
@@ -447,7 +447,7 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
 @Composable
 private fun LibrarySearch(query: String, onQuery: (String) -> Unit) {
     Row(
-        Modifier.size(225.dp, 45.dp).clip(RoundedCornerShape(22.5.dp)).background(LibrarySearchFill).border(1.dp, LibrarySearchEdge, RoundedCornerShape(22.5.dp)),
+        Modifier.size(225.dp, 45.dp).clip(SmoothRoundedCornerShape(22.5.dp)).background(LibrarySearchFill).border(1.dp, LibrarySearchEdge, SmoothRoundedCornerShape(22.5.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         androidx.compose.foundation.Canvas(Modifier.padding(start = 11.dp).size(23.dp, 22.dp)) {

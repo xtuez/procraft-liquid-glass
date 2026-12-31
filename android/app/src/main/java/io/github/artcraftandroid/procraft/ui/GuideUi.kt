@@ -231,8 +231,7 @@ private fun GuideNodeMenu(vm: CanvasViewModel) {
     PcPopup(offset = offset, onDismissRequest = { vm.guideNodeMenu = null }, properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false)) {
         Box(
             Modifier.padding(NodeMenuHalo).size(NodeMenuWidth, NodeMenuRow)
-                .shadow(14.dp, RoundedCornerShape(12.dp), ambientColor = Color.Black, spotColor = Color.Black)
-                .clip(RoundedCornerShape(12.dp)).background(NodeMenuFill).tap { vm.guideNodeAction(menu) },
+                .clip(SmoothRoundedCornerShape(12.dp)).background(NodeMenuFill).tap { vm.guideNodeAction(menu) },
             contentAlignment = Alignment.Center,
         ) {
             Text(if (menu.point != null) tr("Delete") else tr("Reset"), color = Color.White, fontSize = 17.sp, maxLines = 1)
@@ -254,7 +253,7 @@ private fun GridSizeKeypad(k: SizeKeypad, screenWidth: Dp, modifier: Modifier, o
             // the canvas under it blurred, as under the bars; its glass goes past the window's foot,
             // so that only its top corners are rounded
             .then(if (Pc.light) Modifier else rememberFrost(SheetCorner, BarGlass(pastBottom = SheetCorner)))
-            .clip(RoundedCornerShape(topStart = SheetCorner, topEnd = SheetCorner)).background(SheetFill)
+            .clip(SmoothRoundedCornerShape(topStart = SheetCorner, topEnd = SheetCorner)).background(SheetFill)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp).size(250.dp, 32.dp)) {
@@ -289,7 +288,7 @@ private fun GridSizeKeypad(k: SizeKeypad, screenWidth: Dp, modifier: Modifier, o
 
 @Composable
 private fun PadKey(label: String, fill: Color, ink: Color, size: TextUnit, width: Dp, height: Dp, onClick: () -> Unit) {
-    Box(Modifier.size(width, height).clip(RoundedCornerShape(8.dp)).background(fill).tap(onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(width, height).clip(SmoothRoundedCornerShape(8.dp)).background(fill).tap(onClick), contentAlignment = Alignment.Center) {
         Text(label, color = ink, fontSize = size, maxLines = 1)
     }
 }
@@ -358,7 +357,7 @@ private fun GuideToolbar(vm: CanvasViewModel, modifier: Modifier, onChip: () -> 
                     GuideType.GRID, GuideType.ISOMETRIC ->
                         OptionSlider(tr("Grid size"), g.sizeSlider, g.sizeLabel, slider, chip = true, onChip = onChip) { vm.setGuideSizeSlider(it) }
                     GuideType.SYMMETRY -> Box(
-                        Modifier.size(slider, 40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFF303030)).tap { vm.symmetryOptionsOpen = !vm.symmetryOptionsOpen },
+                        Modifier.size(slider, 40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(Color(0xFF303030)).tap { vm.symmetryOptionsOpen = !vm.symmetryOptionsOpen },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(tr("Options"), color = GuideLabel, fontSize = 15.sp, maxLines = 1)
@@ -390,7 +389,7 @@ private fun GuideToolbar(vm: CanvasViewModel, modifier: Modifier, onChip: () -> 
                 }
                 GuideType.PERSPECTIVE -> AssistedSwitch(vm, g.assisted)
                 GuideType.SYMMETRY -> Box(
-                    Modifier.size(300.dp, 40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFF303030)).tap { vm.symmetryOptionsOpen = !vm.symmetryOptionsOpen },
+                    Modifier.size(300.dp, 40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(Color(0xFF303030)).tap { vm.symmetryOptionsOpen = !vm.symmetryOptionsOpen },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(tr("Options"), color = GuideLabel, fontSize = 15.sp, maxLines = 1)
@@ -424,7 +423,7 @@ private fun SymmetryOptions(vm: CanvasViewModel, screenWidth: androidx.compose.u
     MenuPopover(buttonMiddle - left, left, if (wide) screenHeight - 89.dp else screenHeight - 98.dp) {
         MenuTitle(tr("Guide Options"))
         Spacer(Modifier.height(10.dp))
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup)) {
+        Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(MenuGroup)) {
             listOf(SymmetryType.VERTICAL to "Vertical", SymmetryType.HORIZONTAL to "Horizontal", SymmetryType.QUADRANT to "Quadrant", SymmetryType.RADIAL to "Radial")
                 .forEachIndexed { i, (kind, label) ->
                     if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
@@ -592,7 +591,7 @@ private fun CompactGuideEditor(vm: CanvasViewModel) {
                                     Box(
                                         Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
+                                            .clip(SmoothRoundedCornerShape(10.dp))
                                             .background(Pc.ActionsGroup)
                                             .padding(vertical = 6.dp),
                                         contentAlignment = Alignment.Center,
@@ -612,7 +611,7 @@ private fun CompactGuideEditor(vm: CanvasViewModel) {
                                                     Modifier
                                                         .weight(1f)
                                                         .height(38.dp)
-                                                        .clip(RoundedCornerShape(11.dp))
+                                                        .clip(SmoothRoundedCornerShape(11.dp))
                                                         .background(if (chosen) Pc.Accent else Pc.ActionsGroup)
                                                         .tap { vm.chooseGuideKind(kind) }
                                                         .padding(horizontal = 10.dp),
@@ -643,7 +642,7 @@ private fun CompactGuideEditor(vm: CanvasViewModel) {
                                 Column(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .clip(SmoothRoundedCornerShape(13.dp))
                                         .background(Pc.ActionsGroup)
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -673,7 +672,7 @@ private fun CompactGuideEditor(vm: CanvasViewModel) {
                                     Column(
                                         Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(13.dp))
+                                            .clip(SmoothRoundedCornerShape(13.dp))
                                             .background(Pc.ActionsGroup)
                                             .padding(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -687,7 +686,7 @@ private fun CompactGuideEditor(vm: CanvasViewModel) {
                                                         Modifier
                                                             .weight(1f)
                                                             .height(34.dp)
-                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .clip(SmoothRoundedCornerShape(9.dp))
                                                             .background(if (chosen) Pc.Accent else if (Pc.light) Color(0x12000000) else Color(0x18FFFFFF))
                                                             .tap { vm.setGuideSymmetry(sym, g.rotational) },
                                                         contentAlignment = Alignment.Center,
@@ -719,7 +718,7 @@ private fun CompactGuideEditor(vm: CanvasViewModel) {
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .clip(SmoothRoundedCornerShape(13.dp))
                                         .background(Pc.ActionsGroup)
                                         .padding(horizontal = 14.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,

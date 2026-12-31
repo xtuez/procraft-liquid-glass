@@ -67,7 +67,7 @@ fun BoxScope.TouchCompanion(vm: CanvasViewModel) {
         var at by remember { mutableStateOf(Offset((sw - w) / 2f, sh * COMPANION_START_Y - h / 2f)) }
         Column(
             Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) }.size(CompanionWidth, CompanionHeight)
-                .shadow(16.dp, RoundedCornerShape(30.dp)).clip(RoundedCornerShape(30.dp)).background(CompanionFill),
+                .clip(SmoothRoundedCornerShape(30.dp)).background(CompanionFill),
         ) {
             // the grab line, and the strip it sits in, drags the bar about, kept on the screen
             Box(
@@ -104,7 +104,7 @@ fun BoxScope.TouchCompanion(vm: CanvasViewModel) {
 @Composable
 private fun CompanionButton(icon: ImageVector, label: String, on: Boolean, iconSize: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
     Column(
-        Modifier.size(CompanionButtonWidth, 50.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick),
+        Modifier.size(CompanionButtonWidth, 50.dp).clip(SmoothRoundedCornerShape(10.dp)).clickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(Modifier.height(30.dp), contentAlignment = Alignment.Center) {

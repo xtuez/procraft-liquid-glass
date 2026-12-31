@@ -93,11 +93,11 @@ internal fun HoldingLayers(vm: CanvasViewModel, content: @Composable BoxScope.()
 private fun HeldRow(held: CanvasViewModel.HeldLayers, lands: Boolean, corner: Offset) {
     Box(Modifier.offset { IntOffset(corner.x.roundToInt(), corner.y.roundToInt()) }.size(HeldWidth, HeldHeight)) {
         Row(
-            Modifier.fillMaxSize().shadow(12.dp, RoundedCornerShape(HeldCorner)).clip(RoundedCornerShape(HeldCorner))
+            Modifier.fillMaxSize().clip(SmoothRoundedCornerShape(HeldCorner))
                 .background(Pc.RowSelected).graphicsLayer { alpha = 0.95f },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.padding(start = 4.dp).size(93.dp, 61.dp).clip(RoundedCornerShape(4.dp)).background(Pc.ThumbBackground)) {
+            Box(Modifier.padding(start = 4.dp).size(93.dp, 61.dp).clip(SmoothRoundedCornerShape(4.dp)).background(Pc.ThumbBackground)) {
                 held.thumbnail?.let {
                     Image(it, contentDescription = null, contentScale = ContentScale.Fit, filterQuality = FilterQuality.None, modifier = Modifier.fillMaxSize())
                 }

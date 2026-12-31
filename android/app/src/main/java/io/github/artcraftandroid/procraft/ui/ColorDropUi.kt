@@ -205,15 +205,14 @@ fun DropBandUi(vm: CanvasViewModel) {
     val dy = -(1f - shown.value) * slidePx
     val pillMod = if (Pc.disableLiquidGlass) {
         Modifier
-            .shadow(6.dp, RoundedCornerShape(pillCorner))
-            .clip(RoundedCornerShape(pillCorner))
+            .clip(SmoothRoundedCornerShape(pillCorner))
             .background(if (Pc.light) BandLight else BandDark)
     } else {
         Modifier
             .then(rememberFrost(pillCorner, BarGlass(shown = shown.value, moved = Offset(0f, dy))))
-            .clip(RoundedCornerShape(pillCorner))
+            .clip(SmoothRoundedCornerShape(pillCorner))
             .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
-            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), RoundedCornerShape(pillCorner))
+            .border(0.75.dp, if (Pc.light) Color(0x88FFFFFF) else Color(0x36FFFFFF), SmoothRoundedCornerShape(pillCorner))
     }
     Box(
         Modifier.offset(y = Pc.barShown + 8.dp).fillMaxWidth(),

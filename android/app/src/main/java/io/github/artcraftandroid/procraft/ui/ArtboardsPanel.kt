@@ -182,7 +182,7 @@ fun ArtboardsPanel(
                     Modifier
                         .fillMaxWidth()
                         .height(64.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(SmoothRoundedCornerShape(14.dp))
                         .background(rowFill)
                         .clickable {
                             if (isActive) {
@@ -199,12 +199,12 @@ fun ArtboardsPanel(
                     Box(
                         Modifier
                             .size(52.dp, 42.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(SmoothRoundedCornerShape(8.dp))
                             .background(Color(0xFFF3F4F6))
                             .border(
                                 0.8.dp,
                                 if (isActive) Color.White.copy(alpha = 0.45f) else Color(0x28000000),
-                                RoundedCornerShape(8.dp),
+                                SmoothRoundedCornerShape(8.dp),
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -241,7 +241,7 @@ fun ArtboardsPanel(
                             if (boardFlow != null) {
                                 Box(
                                     Modifier
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(SmoothRoundedCornerShape(6.dp))
                                         .background(if (isActive) Color(0x38FFFFFF) else Pc.Accent.copy(alpha = 0.18f))
                                         .padding(horizontal = 6.dp, vertical = 1.5.dp),
                                 ) {
@@ -363,13 +363,13 @@ fun ArtboardsPanel(
                     .pointerInput(Unit) { detectTapGestures { renamingBoard = null } },
                 contentAlignment = Alignment.Center,
             ) {
-                val dialogShape = RoundedCornerShape(24.dp)
+                val dialogShape = SmoothRoundedCornerShape(24.dp)
                 val ink = if (isLight) Color(0xFF16181D) else Color(0xFFF2F3F6)
                 val fieldBg = if (isLight) Color(0x99FFFFFF) else Color(0x38FFFFFF)
                 Column(
                     Modifier
                         .width(310.dp)
-                        .shadow(20.dp, dialogShape)
+                        .clip(dialogShape)
                         .liquidGlassMenu(24.dp, overPanel = true)
                         .pointerInput(Unit) { detectTapGestures { } }
                         .padding(18.dp),
@@ -380,7 +380,7 @@ fun ArtboardsPanel(
                         Modifier
                             .fillMaxWidth()
                             .height(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(SmoothRoundedCornerShape(12.dp))
                             .background(fieldBg)
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.CenterStart,

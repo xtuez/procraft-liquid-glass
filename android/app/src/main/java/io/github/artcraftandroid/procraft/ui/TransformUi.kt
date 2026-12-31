@@ -366,7 +366,7 @@ internal fun FloatingToolbar(
 ) {
     Column(
         modifier.offset(y = -ToolbarBottom).size(layout.width, ToolbarHeight)
-            .clip(RoundedCornerShape(ToolbarCorner))
+            .clip(SmoothRoundedCornerShape(ToolbarCorner))
             .background(Brush.verticalGradient(0f to ToolbarTop, 0.12f to ToolbarFill))
             .tap(onBackground)
             .padding(ToolbarPadding),
@@ -531,7 +531,7 @@ internal fun MenuLabel(text: String, color: Color = MenuText, modifier: Modifier
 private fun InterpolationMenu(vm: CanvasViewModel) {
     MenuTitle(tr("Interpolation"))
     Spacer(Modifier.height(10.dp))
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
         val all = listOf(Interpolation.NEAREST, Interpolation.BILINEAR, Interpolation.BICUBIC)
         all.forEachIndexed { i, kind ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
@@ -557,13 +557,13 @@ private fun SnappingMenu(vm: CanvasViewModel) {
     val g = vm.guides
     MenuTitle(tr("Settings"))
     Spacer(Modifier.height(4.dp))
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
         SwitchRow(tr("Magnetics"), g.magnetics) { vm.changeGuides(g.copy(magnetics = !g.magnetics)) }
         Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
         SwitchRow(tr("Snapping"), g.snapping) { vm.changeGuides(g.copy(snapping = !g.snapping)) }
     }
     Spacer(Modifier.height(10.dp))
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
         // distance runs 1..50 points; at its default and below it reads as none
         val distance = (g.distance - SNAP_DISTANCE_MIN) / (SNAP_DISTANCE_MAX - SNAP_DISTANCE_MIN)
         SliderRow(tr("Distance"), distance, if (g.distance <= SNAP_DISTANCE_DEFAULT) tr("None") else "${g.distance.roundToInt()}") {

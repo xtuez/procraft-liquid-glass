@@ -1,4 +1,25 @@
 package io.github.artcraftandroid.procraft.ui
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.layout.layout
+import io.github.artcraftandroid.procraft.core.RustSidebarSpring
+import kotlin.math.abs
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.zIndex
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.animation.core.CubicBezierEasing
+import android.graphics.RenderEffect
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -178,6 +199,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
     var recovery by remember { mutableStateOf<Float?>(null) }
     var recovered by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Artwork?>(null) }
+    var deletingTag by remember { mutableStateOf<GalleryTag?>(null) }
     // the artwork (by folder) whose actions a swipe left is showing
     var swiped by remember { mutableStateOf<String?>(null) }
     // a drag in the gallery: the artwork dragged, and the cell it would be stacked onto (by folder);
@@ -242,39 +264,112 @@ fun GalleryScreen(vm: CanvasViewModel) {
     if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY) ClearBandShows(Pc.GalleryBackground)
     ProvideHoldDragMenu {
     ProvideLiquidMorphHost {
+    val galleryLayer = rememberGraphicsLayer()
+    val galleryGlassBackdrop = remember(galleryLayer) { GalleryGlassBackdrop(galleryLayer) }
+    CompositionLocalProvider(LocalGalleryGlassBackdrop provides galleryGlassBackdrop) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Pc.GalleryBackground).onGloballyPositioned { GalleryCoordSpace.rootRef = java.lang.ref.WeakReference(it) }) {
         val fullWidth = maxWidth
         val fullHeight = maxHeight
         val isTabletLayout = fullWidth >= 680.dp
-        var sidebarOpen by remember { mutableStateOf(fullWidth >= 760.dp) }
+        val sidebarCtx = androidx.compose.ui.platform.LocalContext.current
+        val sidebarPrefs = remember(sidebarCtx) {
+            sidebarCtx.getSharedPreferences("gallery_pro6_ui", android.content.Context.MODE_PRIVATE)
+        }
+        var sidebarOpen by remember(sidebarPrefs) {
+            mutableStateOf(
+                if (sidebarPrefs.contains("sidebar_open")) {
+                    sidebarPrefs.getBoolean("sidebar_open", fullWidth >= 760.dp)
+                } else {
+                    fullWidth >= 760.dp
+                },
+            )
+        }
+        val sidebarAnim = remember { SidebarAnimState(if (sidebarOpen) 1f else 0f) }
+        val sidebarSpring = remember { RustSidebarSpring(if (sidebarOpen) 1f else 0f) }
+        val sidebarStartPRef = remember { floatArrayOf(if (sidebarOpen) 1f else 0f) }
+        val lastGalleryOriginRef = remember { arrayOf(Offset.Zero) }
+        fun setSidebarOpen(open: Boolean) {
+            if (sidebarOpen == open && sidebarPrefs.contains("sidebar_open")) return
+            sidebarStartPRef[0] = sidebarAnim.progress.coerceIn(0f, 1f)
+            sidebarAnim.animating = true
+            sidebarOpen = open
+            sidebarPrefs.edit().putBoolean("sidebar_open", open).commit()
+        }
+        val sidebarSettled = !sidebarAnim.animating &&
+            kotlin.math.abs(sidebarAnim.progress - (if (sidebarOpen) 1f else 0f)) < 0.002f
+        LaunchedEffect(sidebarOpen, isTabletLayout) {
+            val target = if (sidebarOpen) 1f else 0f
+            if (kotlin.math.abs(sidebarSpring.value() - target) < 0.0005f) {
+                sidebarAnim.progress = sidebarSpring.snap(target)
+                sidebarStartPRef[0] = target
+                sidebarAnim.animating = false
+                return@LaunchedEffect
+            }
+            val pace = coroutineContext[androidx.compose.ui.MotionDurationScale]?.scaleFactor ?: 1f
+            if (pace <= 0.01f) {
+                sidebarAnim.progress = sidebarSpring.snap(target)
+                sidebarStartPRef[0] = target
+                sidebarAnim.animating = false
+                return@LaunchedEffect
+            }
+            val paceDiv = pace.coerceIn(0.25f, 4f)
+            sidebarAnim.animating = true
+            var completed = false
+            try {
+                var lastNs = androidx.compose.runtime.withFrameNanos { it }
+                val startNs = lastNs
+                var frames = 0
+                var maxGapNs = 0L
+                while (true) {
+                    val nowNs = androidx.compose.runtime.withFrameNanos { it }
+                    val gapNs = (nowNs - lastNs).coerceAtLeast(0L)
+                    if (gapNs > maxGapNs) maxGapNs = gapNs
+                    frames++
+                    val rawDt = gapNs / 1_000_000_000f
+                    lastNs = nowNs
+                    val dt = (rawDt / paceDiv).coerceIn(0.001f, 0.033f)
+                    val step = sidebarSpring.step(target, dt)
+                    sidebarAnim.progress = step.pos
+                    if (step.settled) break
+                }
+                completed = true
+                val totalMs = (lastNs - startNs) / 1_000_000L
+                val avgMs = totalMs / frames.coerceAtLeast(1)
+                io.github.artcraftandroid.procraft.AppLog.w(
+                    "sidebar_perf",
+                    "open=$sidebarOpen frames=$frames maxGap=${maxGapNs / 1_000_000L}ms avg=${avgMs}ms total=${totalMs}ms",
+                )
+            } finally {
+                if (completed) {
+                    sidebarStartPRef[0] = target
+                    sidebarAnim.animating = false
+                }
+            }
+        }
         val deviceLabel = remember(isTabletLayout) { detectDeviceLocationLabel(isTabletLayout) }
-        val rawSidebarWidth by androidx.compose.animation.core.animateDpAsState(
-            targetValue = if (sidebarOpen && isTabletLayout) PRO6_SIDEBAR_WIDTH else 0.dp,
-            animationSpec = tween(durationMillis = 240, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-            label = "pro6Sidebar",
-        )
-        val pushSidebarWidth = rawSidebarWidth.coerceAtLeast(0.dp)
+        val pushSidebarWidth = if (sidebarOpen && isTabletLayout) PRO6_SIDEBAR_WIDTH else 0.dp
         val screenWidth = (fullWidth - pushSidebarWidth).coerceAtLeast(320.dp)
+        val gridLayoutWidth = if (isTabletLayout) fullWidth else screenWidth
         val screenHeight = fullHeight
 
         val storageItems by produceState<List<ProjectStorageItem>>(
             initialValue = emptyList(),
-            vm.galleryEntries,
             vm.galleryVersion,
             vm.diskCacheUsedBytes,
             storageRefreshTick,
         ) {
-            val snapshot = vm.store.list()
-            value = withContext(Dispatchers.IO) { scanProjectStorage(snapshot, vm.diskCacheDir) }
+            value = withContext(Dispatchers.IO) {
+                val snapshot = vm.store.list()
+                scanProjectStorage(snapshot, vm.diskCacheDir)
+            }
         }
         val sizeByFolder = remember(storageItems) { storageItems.associate { it.artwork.dir.name to it.totalBytes } }
         val allArtworkFolders = remember(storageItems) { storageItems.map { it.artwork.dir.name }.toSet() }
         val totalProjectBytes = remember(storageItems) { storageItems.sumOf { it.totalBytes } }
         val allStackNodes by produceState<List<StackTreeNode>>(
             initialValue = emptyList(),
-            vm.galleryEntries,
             vm.galleryVersion,
-            vm.stackPath,
+            moveMenuOpen,
         ) {
             value = withContext(Dispatchers.IO) { scanAllStacksTree(vm.store) }
         }
@@ -312,8 +407,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
             label = "blur",
         )
         // the shared core's columns: by the way the screen is turned, or in a narrow window by its width
-        val columns = io.github.artcraftandroid.procraft.core.galleryColumns(screenWidth.value, screenWidth > screenHeight).toInt()
-        val dropCell = cellSize(screenWidth, columns)
+        val columns = io.github.artcraftandroid.procraft.core.galleryColumns(gridLayoutWidth.value, gridLayoutWidth > screenHeight).toInt()
+        val dropCell = cellSize(gridLayoutWidth, columns)
         // the title row laid out for the window (the shared core's rules): the buttons that fit,
         // the rest under More, and the title on one line, shrunk to fit beside them
         val titleText = vm.openStack?.name ?: tr("ProCraft")
@@ -322,15 +417,29 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val titleSize = remember(titleText, titleStyle) { titleMeasurer.measure(titleText, titleStyle, softWrap = false, maxLines = 1).size }
         val headerDensity = LocalDensity.current
         val headerConfig = androidx.compose.ui.platform.LocalConfiguration.current
-        val fit = io.github.artcraftandroid.procraft.core.galleryHeaderFit(
-            screenWidth.value,
-            // in a stack the name follows the way back; selecting, it stands alone
-            if (vm.openStack != null && !selecting) 60f else 32f,
-            with(headerDensity) { titleSize.width.toDp().value },
-            selecting,
-            headerConfig.screenWidthDp > headerConfig.screenHeightDp,
-            vm.openStack != null,
-        )
+        val inStackNow = vm.openStack != null
+        val isLandNow = headerConfig.screenWidthDp > headerConfig.screenHeightDp
+        val normalFit = remember(screenWidth.value, titleSize.width, headerDensity.density, isLandNow, inStackNow) {
+            io.github.artcraftandroid.procraft.core.galleryHeaderFit(
+                screenWidth.value,
+                if (inStackNow) 60f else 32f,
+                with(headerDensity) { titleSize.width.toDp().value },
+                false,
+                isLandNow,
+                inStackNow,
+            )
+        }
+        val selectFit = remember(screenWidth.value, titleSize.width, headerDensity.density, isLandNow, inStackNow) {
+            io.github.artcraftandroid.procraft.core.galleryHeaderFit(
+                screenWidth.value,
+                32f,
+                with(headerDensity) { titleSize.width.toDp().value },
+                true,
+                isLandNow,
+                inStackNow,
+            )
+        }
+        val fit = if (selecting) selectFit else normalFit
         val titleHeight = with(headerDensity) { titleSize.height.toDp() }
         // a cutout over the title or the buttons (a camera's, on an upright phone): the title row and all
         // under it go down below it, the menus hanging from the row with it
@@ -348,20 +457,36 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val headerTop = statusTop + headerDrop
         val gridTopPad = headerTop + 55.dp
-        val galleryLayer = rememberGraphicsLayer()
+        val galleryCoordsRef = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
         var galleryOrigin by remember { mutableStateOf(Offset.Zero) }
+        val liveGalleryOrigin: () -> Offset = {
+            galleryCoordsRef[0]?.takeIf { it.isAttached }?.positionInWindow() ?: galleryOrigin
+        }
         var activeGrid by remember { mutableStateOf(vm.galleryGrid) }
         val scrollTick: () -> Int = {
             val g = activeGrid
-            (g.firstVisibleItemIndex * 100_000) + g.firstVisibleItemScrollOffset + (vm.galleryVersion * 7)
+            val sp = (sidebarAnim.progress * 1000f).roundToInt()
+            (g.firstVisibleItemIndex * 100_000) + g.firstVisibleItemScrollOffset + (vm.galleryVersion * 7) + sp * 31 + (if (sidebarSettled) 1 else 0)
+        }
+        androidx.compose.runtime.SideEffect {
+            galleryGlassBackdrop.originProvider = liveGalleryOrigin
+            galleryGlassBackdrop.scrollTickProvider = scrollTick
         }
         val snapUiKey = "$sidebarSection|$sortMode|$searchQuery|${vm.openStack?.dir?.path}|${vm.galleryVersion}|$tagVer|${sidebarOpen && isTabletLayout}"
+        androidx.compose.runtime.LaunchedEffect(sidebarSettled, sidebarOpen, isTabletLayout) {
+            if (sidebarSettled) {
+                GalleryCoordSpace.settledTick++
+            }
+        }
         androidx.compose.runtime.SideEffect {
-            if (vm.gallerySnapUiKey != snapUiKey) vm.gallerySnapUiKey = snapUiKey
+            if (sidebarSettled) {
+                if (vm.gallerySnapUiKey != snapUiKey) vm.gallerySnapUiKey = snapUiKey
+                val liveP = galleryCoordsRef[0]?.takeIf { it.isAttached }?.positionInWindow() ?: lastGalleryOriginRef[0]
+                if (galleryOrigin != liveP) galleryOrigin = liveP
+            }
         }
         Box(
             Modifier.fillMaxSize()
-                .padding(start = pushSidebarWidth)
                 .then(if (blur > 0.dp) Modifier.blur(blur) else Modifier)
                 .then(
                     Modifier.galleryDrop(
@@ -395,13 +520,53 @@ fun GalleryScreen(vm: CanvasViewModel) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .onGloballyPositioned { galleryOrigin = it.positionInWindow() }
+                    .graphicsLayer {
+                        val p = if (isTabletLayout) sidebarAnim.progress.coerceIn(0f, 1f) else 0f
+                        val sideW = PRO6_SIDEBAR_WIDTH.toPx()
+                        val fullW = size.width.coerceAtLeast(1f)
+                        val pushPx = sideW * p
+                        val s = ((fullW - pushPx) / fullW).coerceIn(0.5f, 1f)
+                        scaleX = s
+                        scaleY = s
+                        translationX = pushPx
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
+                        GalleryCoordSpace.contentScale = s
+                    }
+                    .then(
+                        if (isTabletLayout) {
+                            Modifier.layout { measurable, constraints ->
+                                val fullW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                                val sideW = PRO6_SIDEBAR_WIDTH.toPx()
+                                val minScale = ((fullW - sideW) / fullW).coerceIn(0.5f, 1f)
+                                val extH = kotlin.math.ceil(constraints.maxHeight / minScale).toInt().coerceAtLeast(constraints.maxHeight)
+                                val placeable = measurable.measure(
+                                    constraints.copy(minHeight = extH, maxHeight = extH),
+                                )
+                                layout(constraints.maxWidth, constraints.maxHeight) {
+                                    placeable.placeRelative(0, 0)
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .onGloballyPositioned { coords ->
+                        galleryCoordsRef[0] = coords
+                        val p = coords.positionInWindow()
+                        lastGalleryOriginRef[0] = p
+                        if (sidebarSettled && galleryOrigin != p) galleryOrigin = p
+                    }
                     .drawWithContent {
-                        galleryLayer.record {
-                            drawRect(galleryBg)
-                            this@drawWithContent.drawContent()
+                        if (!sidebarSettled) {
+                            drawContent()
+                        } else {
+                            galleryLayer.alpha = 1f
+                            galleryLayer.record {
+                                drawRect(galleryBg)
+                                this@drawWithContent.drawContent()
+                            }
+                            drawLayer(galleryLayer)
                         }
-                        drawLayer(galleryLayer)
                     },
             ) {
             // into a stack the gallery goes at once and the stack's artworks fly out of its cell to
@@ -426,19 +591,29 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 GalleryMediaBrowserView(
                     searchQuery = searchQuery,
                     topPadding = gridTopPad,
-                    screenWidth = screenWidth,
+                    screenWidth = gridLayoutWidth,
                     onPickPhoto = { uri -> vm.newFromPicture(uri) },
                     onOpenSystemPicker = {
                         photo.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                     onGridReady = { activeGrid = it },
                 )
-            } else androidx.compose.animation.AnimatedContent(
+            } else {
+                val prevStackDepthRef = remember { intArrayOf(vm.stackPath.size) }
+                val isPushNav = vm.stackPath.size > prevStackDepthRef[0]
+                androidx.compose.runtime.SideEffect { prevStackDepthRef[0] = vm.stackPath.size }
+                androidx.compose.animation.AnimatedContent(
                 targetState = Triple(vm.openStack, vm.stackPath.size, displayedEntries),
                 contentKey = { it.first?.dir?.path },
                 transitionSpec = {
                     if (targetState.second > initialState.second) {
-                        androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.fadeOut(snap())
+                        androidx.compose.animation.ContentTransform(
+                            androidx.compose.animation.EnterTransition.None,
+                            androidx.compose.animation.fadeOut(tween(140, easing = Motion.EaseOut)) +
+                                androidx.compose.animation.scaleOut(tween(180, easing = Motion.EaseOut), targetScale = 1.04f),
+                            targetContentZIndex = 1f,
+                            sizeTransform = null,
+                        )
                     } else {
                         androidx.compose.animation.ContentTransform(
                             androidx.compose.animation.fadeIn(Motion.stackPop()) +
@@ -450,11 +625,11 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 },
                 label = "stack",
-            ) { (stack, _, entries) ->
+            ) { (stack, depth, entries) ->
                 // where the stack's cell was, for its artworks to fly out of (and back into)
                 val stackKey = stack?.dir?.path
                 val stackFrom = remember(stackKey) {
-                    stack?.let { stackCellAt[it.dir.path] ?: stackCellAt[it.dir.name] }
+                    if (isPushNav) stack?.let { stackCellAt[it.dir.path] ?: stackCellAt[it.dir.name] } else null
                 }
                 var allowFlyIn by remember(stackKey) { mutableStateOf(stackFrom != null) }
                 LaunchedEffect(stackKey) {
@@ -465,6 +640,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 }
                 val leaving = transition.targetState == androidx.compose.animation.EnterExitState.PostExit
+                val poppingOut = leaving && vm.stackPath.size < depth
                 val leaveProgress by transition.animateFloat(
                     transitionSpec = { Motion.stackPop() },
                     label = "stackLeave",
@@ -489,7 +665,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         Text(emptyText, color = Pc.GallerySize, fontSize = 17.sp)
                     }
                 } else {
-                    val cell = cellSize(screenWidth, columns)
+                    val cell = cellSize(gridLayoutWidth, columns)
                     androidx.compose.runtime.CompositionLocalProvider(LocalCell provides cell) {
                     // the whole screen under the header, so artworks flying in from a stack lower down
                     // aren't clipped by a grid of one short row
@@ -528,7 +704,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                 val stackChosen = entry.dir.name in selected
                                 val stackLayer = rememberGraphicsLayer()
                                 var stackLayerOrigin by remember { mutableStateOf(Offset.Zero) }
-                                Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOutProgress(flyOutTarget, canMeasureCells) { leaveProgress }) {
+                                Box((if (!sidebarSettled) Modifier else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOutProgress(flyOutTarget, canMeasureCells) { if (poppingOut) leaveProgress else 0f }) {
                                     StackCell(
                                         entry, vm.galleryVersion, chosen = if (selecting) stackChosen else null, wash = dropOnto == entry.dir.name,
                                         modifier = Modifier
@@ -640,7 +816,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                             val cellAt = remember { arrayOf(Offset.Zero) }
                             val cellLayer = rememberGraphicsLayer()
                             var cellLayerOrigin by remember { mutableStateOf(Offset.Zero) }
-                            Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOutProgress(flyOutTarget, canMeasureCells) { leaveProgress }) {
+                            Box((if (!sidebarSettled) Modifier else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)).flyIn(stackFrom, Motion.stackPushMove(), enabled = allowFlyIn).flyOutProgress(flyOutTarget, canMeasureCells) { if (poppingOut) leaveProgress else 0f }) {
                                 // across the whole column, so the thumbnail sits in its middle as a stack's does
                                 Column(
                                     Modifier
@@ -845,6 +1021,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 }
             }
             }
+            }
             // Subtle top fade so status bar & title stay legible while artworks glide behind the glass pills
             Box(
                 Modifier
@@ -858,14 +1035,153 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         ),
                     ),
             )
-            Box(Modifier.fillMaxWidth().padding(top = headerTop)) {
-                if (selecting) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .layout { measurable, constraints ->
+                        val pushPx = if (isTabletLayout) {
+                            (PRO6_SIDEBAR_WIDTH.toPx() * sidebarAnim.progress).roundToInt().coerceIn(0, (constraints.maxWidth - 1).coerceAtLeast(0))
+                        } else {
+                            0
+                        }
+                        val availW = (constraints.maxWidth - pushPx).coerceAtLeast(1)
+                        val placeable = measurable.measure(
+                            constraints.copy(minWidth = availW, maxWidth = availW),
+                        )
+                        layout(constraints.maxWidth, placeable.height) {
+                            placeable.placeRelative(pushPx, 0)
+                        }
+                    }
+                    .padding(top = headerTop),
+            ) {
+                val gooeyState = remember { GallerySelectGooeyState() }
+                val selectMorphP by animateFloatAsState(
+                    targetValue = if (selecting) 1f else 0f,
+                    animationSpec = if (Pc.disableLiquidGlass) {
+                        tween(durationMillis = 200, easing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f))
+                    } else {
+                        spring(dampingRatio = 0.84f, stiffness = 270f, visibilityThreshold = 0.003f)
+                    },
+                    label = "gallerySelectMorphP",
+                )
+                val estNormalMainPx = with(headerDensity) {
+                    (8f + 14f + 58f + normalFit.buttons.sumOf { it.width.toDouble() }.toFloat()).dp.toPx()
+                }
+                val estSelectMainPx = with(headerDensity) {
+                    (8f + 12f + 58f + 48f + selectFit.buttons.sumOf { (it.width * 0.92f).coerceAtLeast(52f).toDouble() }.toFloat()).dp.toPx()
+                }
+                val estSelectAllPx = with(headerDensity) { 104.dp.toPx() }
+                gooeyState.progress = selectMorphP
+                gooeyState.targetSelecting = selecting
+                gooeyState.estNormalMainW = estNormalMainPx
+                gooeyState.estSelectMainW = estSelectMainPx
+                gooeyState.estSelectAllW = estSelectAllPx
+                gooeyState.densityPx = headerDensity.density
+                CompositionLocalProvider(LocalGallerySelectGooey provides gooeyState) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(55.dp)
+                            .onGloballyPositioned { c ->
+                                gooeyState.hostOrigin = c.positionInWindow()
+                                gooeyState.hostWidth = c.size.width.toFloat()
+                            },
+                    ) {
+                        // Unified AGSL metaball liquid glass morph & split surface (active from Frame 0!)
+                        if (gooeyState.active) {
+                            GallerySelectGooeyOverlay(
+                                state = gooeyState,
+                                modifier = Modifier.fillMaxWidth().padding(top = 10.dp, end = 20.dp).height(45.dp),
+                            )
+                        }
+                        if (!selecting || gooeyState.active) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (selecting) 0f else 1f)
+                                    .then(if (selecting) Modifier.takingNoTouches() else Modifier),
+                            ) {
+                    val sectionTitle = when (val s = sidebarSection) {
+                        GallerySection.OnDevice -> deviceLabel
+                        GallerySection.PhotosGallery -> "Photos & Gallery"
+                        GallerySection.AppStorage -> "App Storage"
+                        is GallerySection.Tag -> s.tag.label
+                    }
+                    val sectionDot = (sidebarSection as? GallerySection.Tag)?.tag?.color
+                    GalleryHeader(
+                        stack = vm.openStack?.name,
+                        stackDepth = vm.stackPath.size,
+                        stackTreeOpen = stackTreeOpen,
+                        fit = normalFit,
+                        titleHeight = titleHeight,
+                        sidebarOpen = sidebarOpen && isTabletLayout,
+                        sectionTitle = sectionTitle,
+                        sectionDot = sectionDot,
+                        sortMode = sortMode,
+                        sortOpen = sortOpen,
+                        showSortAndActions = sidebarSection != GallerySection.AppStorage && sidebarSection != GallerySection.PhotosGallery,
+                        onToggleSidebar = { setSidebarOpen(!sidebarOpen) },
+                        onSort = {
+                            stackTreeOpen = false
+                            sortOpen = !sortOpen
+                        },
+                        onSetSortOpen = { open ->
+                            if (open) stackTreeOpen = false
+                            sortOpen = open
+                        },
+                        onMore = { moreOpen = !moreOpen },
+                        backLit = backLit,
+                        onBackPlaced = { dropPlaces.back = it },
+                        onBack = {
+                            if (vm.stackPath.size >= 2) {
+                                sortOpen = false
+                                stackTreeOpen = !stackTreeOpen
+                            } else {
+                                stackTreeOpen = false
+                                vm.popStack()
+                            }
+                        },
+                        onAbout = { about = true },
+                        onSelect = {
+                            stackTreeOpen = false
+                            sortOpen = false
+                            selecting = true
+                        },
+                        onNew = {
+                            stackTreeOpen = false
+                            sortOpen = false
+                            newCanvas = !newCanvas
+                        },
+                        newCanvasOpen = newCanvas,
+                        onImport = { importFile.launch(arrayOf("*/*")) },
+                        onPhoto = {
+                            sidebarSection = GallerySection.PhotosGallery
+                            selecting = false
+                            selected.clear()
+                            stackTreeOpen = false
+                            vm.showStack(null)
+                        },
+                        canBackToDevice = sidebarSection != GallerySection.OnDevice,
+                        onBackToDevice = { sidebarSection = GallerySection.OnDevice },
+                        galleryLayer = galleryLayer,
+                        galleryOrigin = liveGalleryOrigin,
+                        scrollTick = scrollTick,
+                    )
+                }
+                        }
+                        if (selecting || gooeyState.active) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (selecting) 1f else 0f)
+                                    .then(if (!selecting) Modifier.takingNoTouches() else Modifier),
+                            ) {
                     val pick = picked()
                     val allShownNames = displayedEntries.map { it.dir.name }
                     val allSelected = allShownNames.isNotEmpty() && allShownNames.all { it in selected }
                     SelectHeader(
                         title = vm.openStack?.name ?: deviceLabel,
-                        fit = fit,
+                        fit = selectFit,
                         titleHeight = titleHeight,
                         count = pick.entries.size,
                         allSelected = allSelected,
@@ -912,134 +1228,46 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         },
                         onDone = ::endSelecting,
                         galleryLayer = galleryLayer,
-                        galleryOrigin = { galleryOrigin },
+                        galleryOrigin = liveGalleryOrigin,
                         scrollTick = scrollTick,
                     )
-                } else {
-                    val sectionTitle = when (val s = sidebarSection) {
-                        GallerySection.OnDevice -> deviceLabel
-                        GallerySection.PhotosGallery -> "Photos & Gallery"
-                        GallerySection.AppStorage -> "App Storage"
-                        is GallerySection.Tag -> s.tag.label
+                }
+                        }
                     }
-                    val sectionDot = (sidebarSection as? GallerySection.Tag)?.tag?.color
-                    GalleryHeader(
-                        stack = vm.openStack?.name,
-                        stackDepth = vm.stackPath.size,
-                        stackTreeOpen = stackTreeOpen,
-                        fit = fit,
-                        titleHeight = titleHeight,
-                        sidebarOpen = sidebarOpen && isTabletLayout,
-                        sectionTitle = sectionTitle,
-                        sectionDot = sectionDot,
-                        sortMode = sortMode,
-                        sortOpen = sortOpen,
-                        showSortAndActions = sidebarSection != GallerySection.AppStorage && sidebarSection != GallerySection.PhotosGallery,
-                        onToggleSidebar = { sidebarOpen = !sidebarOpen },
-                        onSort = {
-                            stackTreeOpen = false
-                            sortOpen = !sortOpen
-                        },
-                        onSetSortOpen = { open ->
-                            if (open) stackTreeOpen = false
-                            sortOpen = open
-                        },
-                        onMore = { moreOpen = !moreOpen },
-                        backLit = backLit,
-                        onBackPlaced = { dropPlaces.back = it },
-                        onBack = {
-                            if (vm.stackPath.size >= 2) {
-                                sortOpen = false
-                                stackTreeOpen = !stackTreeOpen
-                            } else {
-                                stackTreeOpen = false
-                                vm.popStack()
-                            }
-                        },
-                        onAbout = { about = true },
-                        onSelect = {
-                            stackTreeOpen = false
-                            sortOpen = false
-                            selecting = true
-                        },
-                        onNew = {
-                            stackTreeOpen = false
-                            sortOpen = false
-                            newCanvas = !newCanvas
-                        },
-                        newCanvasOpen = newCanvas,
-                        onImport = { importFile.launch(arrayOf("*/*")) },
-                        onPhoto = {
-                            sidebarSection = GallerySection.PhotosGallery
-                            selecting = false
-                            selected.clear()
-                            stackTreeOpen = false
-                            vm.showStack(null)
-                        },
-                        canBackToDevice = sidebarSection != GallerySection.OnDevice,
-                        onBackToDevice = { sidebarSection = GallerySection.OnDevice },
-                        galleryLayer = galleryLayer,
-                        galleryOrigin = { galleryOrigin },
-                        scrollTick = scrollTick,
-                    )
                 }
             }
         }
 
-        // Left Procreate-6 Sidebar (docked on tablets, drawer overlay on compact screens)
-        if (isTabletLayout) {
-            if (pushSidebarWidth > 1.dp) {
-                Box(
-                    Modifier
-                        .align(Alignment.CenterStart)
-                        .width(pushSidebarWidth)
-                        .fillMaxHeight()
-                        .then(if (blur > 0.dp) Modifier.blur(blur, androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded) else Modifier.clip(androidx.compose.ui.graphics.RectangleShape)),
-                ) {
-                    GalleryPro6Sidebar(
-                        deviceLabel = deviceLabel,
-                        section = sidebarSection,
-                        searchQuery = searchQuery,
-                        onSearchChange = { searchQuery = it },
-                        onSelectSection = { target ->
-                            sidebarSection = target
-                            if (target == GallerySection.AppStorage) {
-                                vm.syncDiskCache()
-                                storageRefreshTick++
-                                selecting = false
-                                selected.clear()
-                                vm.showStack(null)
-                            } else if (target == GallerySection.PhotosGallery || target is GallerySection.Tag) {
-                                selecting = false
-                                selected.clear()
-                                vm.showStack(null)
-                            }
-                        },
-                        onToggleSidebar = { sidebarOpen = false },
-                        onAbout = { about = true },
-                        onCreateTag = { createTagOpen = true },
-                        onDeleteTag = { doomed ->
-                            if ((sidebarSection as? GallerySection.Tag)?.tag?.id == doomed.id) {
-                                sidebarSection = GallerySection.OnDevice
-                            }
-                            tagStore.deleteCustomTag(doomed.id)
-                        },
-                        tagStore = tagStore,
-                        allArtworkFolders = allArtworkFolders,
-                        totalProjectBytes = totalProjectBytes,
-                        diskCacheBytes = vm.diskCacheUsedBytes,
-                        topPadding = statusTop,
-                        modifier = Modifier.requiredWidth(PRO6_SIDEBAR_WIDTH),
-                    )
-                }
-            }
-        } else if (sidebarOpen) {
+        // Left Procreate-6 Sidebar (warm GPU-translated pure-Rust spring on both tablet & compact)
+        if (!isTabletLayout && (sidebarOpen || sidebarAnim.animating)) {
             Box(
                 Modifier
                     .fillMaxSize()
+                    .graphicsLayer { alpha = sidebarAnim.progress.coerceIn(0f, 1f) }
                     .background(Color(0x55000000))
-                    .pointerInput(Unit) { detectTapGestures { sidebarOpen = false } },
+                    .then(
+                        if (sidebarOpen) {
+                            Modifier.pointerInput(Unit) { detectTapGestures { setSidebarOpen(false) } }
+                        } else {
+                            Modifier.takingNoTouches()
+                        },
+                    ),
             )
+        }
+        val sidebarDrawerWidth = if (isTabletLayout) PRO6_SIDEBAR_WIDTH else minOf(PRO6_SIDEBAR_WIDTH, fullWidth * 0.84f)
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .width(sidebarDrawerWidth)
+                .fillMaxHeight()
+                .graphicsLayer {
+                    val p = sidebarAnim.progress.coerceIn(0f, 1f)
+                    translationX = -size.width * (1f - p)
+                    alpha = if (p <= 0.002f) 0f else 1f
+                }
+                .then(if (!sidebarOpen) Modifier.takingNoTouches() else Modifier)
+                .then(if (blur > 0.dp && (sidebarOpen || sidebarAnim.animating)) Modifier.blur(blur, androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded) else Modifier),
+        ) {
             GalleryPro6Sidebar(
                 deviceLabel = deviceLabel,
                 section = sidebarSection,
@@ -1047,7 +1275,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 onSearchChange = { searchQuery = it },
                 onSelectSection = { target ->
                     sidebarSection = target
-                    sidebarOpen = false
+                    if (!isTabletLayout) setSidebarOpen(false)
                     if (target == GallerySection.AppStorage) {
                         vm.syncDiskCache()
                         storageRefreshTick++
@@ -1060,27 +1288,24 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         vm.showStack(null)
                     }
                 },
-                onToggleSidebar = { sidebarOpen = false },
+                onToggleSidebar = { setSidebarOpen(false) },
                 onAbout = {
-                    sidebarOpen = false
+                    if (!isTabletLayout) setSidebarOpen(false)
                     about = true
                 },
                 onCreateTag = {
-                    sidebarOpen = false
+                    if (!isTabletLayout) setSidebarOpen(false)
                     createTagOpen = true
                 },
                 onDeleteTag = { doomed ->
-                    if ((sidebarSection as? GallerySection.Tag)?.tag?.id == doomed.id) {
-                        sidebarSection = GallerySection.OnDevice
-                    }
-                    tagStore.deleteCustomTag(doomed.id)
+                    deletingTag = doomed
                 },
                 tagStore = tagStore,
                 allArtworkFolders = allArtworkFolders,
                 totalProjectBytes = totalProjectBytes,
                 diskCacheBytes = vm.diskCacheUsedBytes,
                 topPadding = statusTop,
-                modifier = Modifier.align(Alignment.CenterStart).width(minOf(PRO6_SIDEBAR_WIDTH, fullWidth * 0.84f)).then(if (blur > 0.dp) Modifier.blur(blur, androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded) else Modifier),
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -1104,7 +1329,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 stackPath = vm.stackPath,
                 homeLabel = "Home",
                 galleryLayer = galleryLayer,
-                galleryOrigin = { galleryOrigin },
+                galleryOrigin = liveGalleryOrigin,
                 scrollTick = scrollTick,
                 modifier = Modifier.offset(x = treeLeft, y = headerTop + 60.dp).then(look),
                 onSelectDepth = { depth ->
@@ -1133,7 +1358,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 tags = tagStore.allTags,
                 selectedCount = pickNow.artworks.size,
                 galleryLayer = galleryLayer,
-                galleryOrigin = { galleryOrigin },
+                galleryOrigin = liveGalleryOrigin,
                 scrollTick = scrollTick,
                 modifier = Modifier.offset(x = batchTagLeft, y = headerTop + 60.dp).then(look),
                 onPickTag = { chosenTag ->
@@ -1170,7 +1395,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 selectedDirs = selCanons,
                 stacks = allStackNodes,
                 galleryLayer = galleryLayer,
-                galleryOrigin = { galleryOrigin },
+                galleryOrigin = liveGalleryOrigin,
                 scrollTick = scrollTick,
                 modifier = Modifier.offset(x = moveLeft, y = headerTop + 60.dp).then(look),
                 onMoveTo = { targetDir ->
@@ -1184,7 +1409,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         if (createTagOpen) {
             CreateCustomTagDialog(
                 galleryLayer = galleryLayer,
-                galleryOrigin = { galleryOrigin },
+                galleryOrigin = liveGalleryOrigin,
                 scrollTick = scrollTick,
                 onCreate = { label, argb ->
                     val created = tagStore.addCustomTag(label, argb)
@@ -1215,7 +1440,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             GallerySortMenu(
                 current = sortMode,
                 galleryLayer = galleryLayer,
-                galleryOrigin = { galleryOrigin },
+                galleryOrigin = liveGalleryOrigin,
                 scrollTick = scrollTick,
                 modifier = Modifier.offset(x = sortLeft, y = headerTop + 60.dp).jellySkew("gallery_sort", strength = 1.0f, pivotY = 0f).then(look),
                 onPick = { pickedSort ->
@@ -1238,7 +1463,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             NewCanvasPanel(
                 Modifier.offset(x = newLeft, y = 56.5.dp + headerDrop).then(look), presets = vm.canvasPresets,
                 galleryLayer = galleryLayer,
-                galleryOrigin = { galleryOrigin },
+                galleryOrigin = liveGalleryOrigin,
                 scrollTick = scrollTick,
                 // Custom Canvas opens over the list, which is still there when it closes
                 onCustom = { vm.openCustomCanvas() },
@@ -1318,7 +1543,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 }
             }
-            MoreOptions(Modifier.offset(x = pushSidebarWidth + place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows, galleryLayer, { galleryOrigin }, scrollTick)
+            MoreOptions(Modifier.offset(x = pushSidebarWidth + place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows, galleryLayer, liveGalleryOrigin, scrollTick)
         }
         // Share's formats: beside a swiped artwork's Share, or under Select's
         var shown by remember { mutableStateOf<GalleryShare?>(null) }
@@ -1331,7 +1556,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             MenuPresence(sharing != null, place.origin) { look ->
                 // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
                 val down = if (from == null) headerDrop else 0.dp
-                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look), galleryLayer, { galleryOrigin }, scrollTick) { format ->
+                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look), galleryLayer, liveGalleryOrigin, scrollTick) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
@@ -1412,12 +1637,36 @@ fun GalleryScreen(vm: CanvasViewModel) {
             }
         }
         FadingValue(vm.message, Motion.message()) { text, shown ->
-            Text(
-                text,
-                color = Pc.Text,
-                modifier = Modifier.align(Alignment.BottomCenter).graphicsLayer { alpha = shown }.padding(32.dp).clip(RoundedCornerShape(10.dp))
-                    .background(Pc.Panel).padding(horizontal = 18.dp, vertical = 12.dp),
-            )
+            if (!Pc.disableLiquidGlass) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(32.dp)
+                        .graphicsLayer { alpha = shown },
+                ) {
+                    GalleryLiquidGlassPill(
+                        galleryLayer = galleryLayer,
+                        galleryOrigin = liveGalleryOrigin,
+                        scrollTick = { scrollTick() + (shown * 1000f).toInt() },
+                        glassAlpha = shown,
+                    ) {
+                        Text(
+                            text,
+                            color = Pc.GalleryTitle,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text,
+                    color = Pc.Text,
+                    modifier = Modifier.align(Alignment.BottomCenter).graphicsLayer { alpha = shown }.padding(32.dp).clip(SmoothRoundedCornerShape(10.dp))
+                        .background(Pc.Panel).padding(horizontal = 18.dp, vertical = 12.dp),
+                )
+            }
         }
 
         if (defaultSignatureOpen) {
@@ -1456,65 +1705,88 @@ fun GalleryScreen(vm: CanvasViewModel) {
             ) { about = false }
         }
         RecoveryProgress(recovery, recovered)
-    }
 
-    // deleting what Select picked (a stack with its artworks), or one swiped to
-    Alert(
-        deletingSelected,
-        title = { p -> p.deleteTitle },
-        message = { p -> p.deleteMessage },
-        action = tr("Delete"),
-        icon = PcIcons.Trash,
-        onCancel = { deletingSelected = null },
-        onAction = { p ->
-            vm.deleteEntries(p.entries)
-            deletingSelected = null
-            endSelecting()
-        },
-    )
-    Alert(
-        deletingStack,
-        title = { st -> tr("Delete “{0}”?", st.name) },
-        message = { st -> tr("Its {0} artworks go with it. This can't be undone.", st.artworks.size) },
-        action = tr("Delete"),
-        icon = PcIcons.Trash,
-        onCancel = { deletingStack = null },
-        onAction = { st ->
-            vm.deleteStack(st)
-            deletingStack = null
-        },
-    )
-    Alert(
-        deleting,
-        title = { a -> tr("Delete “{0}”?", a.name) },
-        message = { tr("This can't be undone.") },
-        action = tr("Delete"),
-        icon = PcIcons.Trash,
-        onCancel = { deleting = null },
-        onAction = { a ->
-            vm.deleteArtwork(a)
-            deleting = null
-        },
-    )
-    // an artwork whose opening closed the app last time: opened again only when asked to (it can
-    // be shared, duplicated or deleted from the gallery meanwhile); its log (that run's, kept for
-    // it) shared from here, with no canvas to open for Help's
-    Alert(
-        vm.openingEndedApp,
-        title = { io.github.artcraftandroid.procraft.core.openingEndedAppTitle() },
-        // how that run ended, where Android kept it: short of memory, a crash (the log asked for), or
-        // not known (the log asked for too)
-        message = { o -> io.github.artcraftandroid.procraft.core.openingEndedAppSaidAfter(o.end) },
-        action = tr("Open Anyway"),
-        destructive = false,
-        extra = tr("Share Log"),
-        onExtra = { shareLog(context, vm.viewModelScope) { vm.message = LOG_NOT_READY } },
-        onCancel = { vm.openingEndedApp = null },
-        onAction = { o ->
-            vm.openingEndedApp = null
-            vm.openArtwork(o.artwork, anyway = true, then = o.then)
-        },
-    )
+        // deleting what Select picked (a stack with its artworks), or one swiped to
+        Alert(
+            deletingSelected,
+            title = { p -> p.deleteTitle },
+            message = { p -> p.deleteMessage },
+            action = tr("Delete"),
+            icon = PcIcons.Trash,
+            onCancel = { deletingSelected = null },
+            onAction = { p ->
+                vm.deleteEntries(p.entries)
+                deletingSelected = null
+                endSelecting()
+            },
+        )
+        Alert(
+            deletingStack,
+            title = { st -> tr("Delete “{0}”?", st.name) },
+            message = { st -> tr("Its {0} artworks go with it. This can't be undone.", st.artworks.size) },
+            action = tr("Delete"),
+            icon = PcIcons.Trash,
+            onCancel = { deletingStack = null },
+            onAction = { st ->
+                vm.deleteStack(st)
+                deletingStack = null
+            },
+        )
+        Alert(
+            deleting,
+            title = { a -> tr("Delete “{0}”?", a.name) },
+            message = { tr("This can't be undone.") },
+            action = tr("Delete"),
+            icon = PcIcons.Trash,
+            onCancel = { deleting = null },
+            onAction = { a ->
+                vm.deleteArtwork(a)
+                deleting = null
+            },
+        )
+        Alert(
+            deletingTag,
+            title = { t -> tr("Delete “{0}”?", t.label) },
+            message = { t ->
+                val n = tagStore.countOf(t, allArtworkFolders)
+                if (n > 0) {
+                    tr("It will be removed from {0} artwork(s). Your artworks won't be deleted.", n)
+                } else {
+                    tr("This tag will be permanently removed.")
+                }
+            },
+            action = tr("Delete"),
+            icon = PcIcons.Trash,
+            onCancel = { deletingTag = null },
+            onAction = { doomed ->
+                if ((sidebarSection as? GallerySection.Tag)?.tag?.id == doomed.id) {
+                    sidebarSection = GallerySection.OnDevice
+                }
+                tagStore.deleteCustomTag(doomed.id)
+                deletingTag = null
+            },
+        )
+        // an artwork whose opening closed the app last time: opened again only when asked to (it can
+        // be shared, duplicated or deleted from the gallery meanwhile); its log (that run's, kept for
+        // it) shared from here, with no canvas to open for Help's
+        Alert(
+            vm.openingEndedApp,
+            title = { io.github.artcraftandroid.procraft.core.openingEndedAppTitle() },
+            // how that run ended, where Android kept it: short of memory, a crash (the log asked for), or
+            // not known (the log asked for too)
+            message = { o -> io.github.artcraftandroid.procraft.core.openingEndedAppSaidAfter(o.end) },
+            action = tr("Open Anyway"),
+            destructive = false,
+            extra = tr("Share Log"),
+            onExtra = { shareLog(context, vm.viewModelScope) { vm.message = LOG_NOT_READY } },
+            onCancel = { vm.openingEndedApp = null },
+            onAction = { o ->
+                vm.openingEndedApp = null
+                vm.openArtwork(o.artwork, anyway = true, then = o.then)
+            },
+        )
+    }
+    }
     }
     }
 }
@@ -1557,10 +1829,15 @@ private fun GalleryHeader(
     galleryOrigin: () -> Offset,
     scrollTick: () -> Int,
 ) {
+    val gooey = LocalGallerySelectGooey.current
+    androidx.compose.runtime.SideEffect {
+        gooey?.galleryLayer = galleryLayer
+        gooey?.galleryOriginProvider = galleryOrigin
+    }
     Box(Modifier.fillMaxWidth().height(55.dp)) {
-        // Top-left: Sidebar toggle + Section Title / ProCraft (NO stack back button here; moved left of Sort)
+        // Top-left: Sidebar toggle + Section Title / ProCraft (rock-solid position, alpha fade only during Select morph)
         Row(
-            Modifier.align(Alignment.CenterStart).padding(start = 18.dp),
+            Modifier.align(Alignment.CenterStart).padding(start = 18.dp).graphicsLayer { alpha = gooey?.normalLeftAlpha ?: 1f },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1655,6 +1932,7 @@ private fun GalleryHeader(
                 Box(
                     Modifier
                         .padding(end = 10.dp)
+                        .graphicsLayer { alpha = gooey?.normalContentAlpha ?: 1f }
                         .onGloballyPositioned {
                             val b = it.boundsInRoot()
                             val pad = with(density) { 10.dp.toPx() }
@@ -1711,13 +1989,26 @@ private fun GalleryHeader(
                     galleryLayer = galleryLayer,
                     galleryOrigin = galleryOrigin,
                     scrollTick = scrollTick,
-                    modifier = Modifier.height(45.dp),
-                    glassAlpha = sortGlassAlpha,
+                    modifier = Modifier.height(45.dp).onSizeChanged { if (it.width > 0) gooey?.normalMainW = it.width.toFloat() },
+                    glassAlpha = if (gooey?.active == true) 0f else sortGlassAlpha,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier
+                            .padding(start = 8.dp, end = 14.dp)
+                            .graphicsLayer {
+                                val a = gooey?.normalContentAlpha ?: 1f
+                                alpha = a
+                                if (gooey?.active == true) {
+                                    translationX = -10.dp.toPx() * (1f - a)
+                                    val sc = 0.94f + 0.06f * a
+                                    scaleX = sc
+                                    scaleY = sc
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Box(
                             Modifier
-                                .padding(start = 6.dp)
                                 .width(58.dp)
                                 .height(45.dp)
                                 .jellyButton("btn_gallery_sort")
@@ -1769,10 +2060,23 @@ private fun GalleryHeader(
                         galleryOrigin = galleryOrigin,
                         scrollTick = scrollTick,
                         modifier = Modifier.size(42.dp),
-                        glassAlpha = plusGlassAlpha,
+                        glassAlpha = if (gooey?.active == true) 0f else plusGlassAlpha,
                         onClick = onNew,
                     ) {
-                        Icon(PcIcons.Add, contentDescription = tr("New canvas"), tint = Pc.GalleryText, modifier = Modifier.requiredSize(40.dp))
+                        Icon(
+                            PcIcons.Add,
+                            contentDescription = tr("New canvas"),
+                            tint = Pc.GalleryText,
+                            modifier = Modifier.requiredSize(40.dp).graphicsLayer {
+                                val p = gooey?.progress ?: 0f
+                                val a = gooey?.normalPlusAlpha ?: 1f
+                                alpha = a
+                                rotationZ = p * 90f
+                                val sc = 0.78f + 0.22f * a
+                                scaleX = sc
+                                scaleY = sc
+                            },
+                        )
                     }
                 }
             }
@@ -1845,9 +2149,16 @@ private fun SelectHeader(
     val tagProg = morphHost?.progressOf("gallery_select_tag") ?: 0f
     val tagTaken = tagOpen || morphHost?.isTakenOver("gallery_select_tag") == true
 
+    val gooey = LocalGallerySelectGooey.current
+    androidx.compose.runtime.SideEffect {
+        if (gooey?.galleryLayer == null) {
+            gooey?.galleryLayer = galleryLayer
+            gooey?.galleryOriginProvider = galleryOrigin
+        }
+    }
     Box(Modifier.fillMaxWidth().height(55.dp)) {
         Row(
-            Modifier.align(Alignment.CenterStart).padding(start = 24.dp),
+            Modifier.align(Alignment.CenterStart).padding(start = 18.dp).graphicsLayer { alpha = gooey?.selectLeftAlpha ?: 1f },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1862,12 +2173,21 @@ private fun SelectHeader(
             )
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            // Select All / Deselect glass pill
+            // Select All / Deselect glass pill (label physically rides inside the splitting gooey droplet!)
             GalleryLiquidGlassPill(
                 galleryLayer = galleryLayer,
                 galleryOrigin = galleryOrigin,
                 scrollTick = scrollTick,
-                modifier = Modifier.padding(end = 10.dp).height(45.dp),
+                modifier = Modifier
+                    .padding(end = 10.dp)
+                    .graphicsLayer {
+                        if (gooey?.active == true) {
+                            translationX = gooey.selectAllSlidePx()
+                        }
+                    }
+                    .onSizeChanged { if (it.width > 0) gooey?.selectAllW = it.width.toFloat() }
+                    .height(45.dp),
+                glassAlpha = if (gooey?.active == true) 0f else 1f,
                 onClick = if (canSelectAll) onSelectAll else null,
             ) {
                 Text(
@@ -1876,7 +2196,13 @@ private fun SelectHeader(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 14.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp).graphicsLayer {
+                        val a = gooey?.selectAllLabelAlpha ?: 1f
+                        alpha = a
+                        val sc = 0.80f + 0.20f * a
+                        scaleX = sc
+                        scaleY = sc
+                    },
                 )
             }
 
@@ -1885,9 +2211,34 @@ private fun SelectHeader(
                 galleryLayer = galleryLayer,
                 galleryOrigin = galleryOrigin,
                 scrollTick = scrollTick,
-                modifier = Modifier.height(45.dp),
+                modifier = Modifier
+                    .height(45.dp)
+                    .onSizeChanged { if (it.width > 0) gooey?.selectMainW = it.width.toFloat() }
+                    .drawWithContent {
+                        if (gooey?.active == true) {
+                            val liveW = gooey.currentMainWidthPx().coerceIn(1f, size.width.coerceAtLeast(1f))
+                            val clipLeft = (size.width - liveW).coerceAtLeast(0f)
+                            clipRect(left = clipLeft, top = 0f, right = size.width, bottom = size.height) {
+                                this@drawWithContent.drawContent()
+                            }
+                        } else {
+                            drawContent()
+                        }
+                    },
+                glassAlpha = if (gooey?.active == true) 0f else 1f,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier
+                        .padding(start = 8.dp, end = 12.dp)
+                        .graphicsLayer {
+                            val a = gooey?.selectMainContentAlpha ?: 1f
+                            alpha = a
+                            if (gooey?.active == true) {
+                                translationX = 14.dp.toPx() * (1f - a)
+                            }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     LiquidMorphAnchor(
                         anchorId = "gallery_select_move",
                         corner = 22.5.dp,
@@ -1895,7 +2246,7 @@ private fun SelectHeader(
                         glassSurface = { Modifier },
                     ) {
                         Box(
-                            Modifier.padding(start = 6.dp).width(58.dp).height(45.dp).clickable(enabled = any, onClick = onMove),
+                            Modifier.width(58.dp).height(45.dp).clickable(enabled = any, onClick = onMove),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1938,8 +2289,28 @@ private fun SelectHeader(
                     }
                 }
             }
-            Box(Modifier.padding(start = 12.dp).size(44.dp, 45.dp).clip(CircleShape).background(Pc.tinted(Color(0xFF0190FF))).clickable(onClick = onDone), contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+            Box(
+                Modifier
+                    .padding(start = 12.dp)
+                    .size(44.dp, 45.dp)
+                    .clip(CircleShape)
+                    .background(if (gooey?.active == true) Color.Transparent else Pc.tinted(Color(0xFF0190FF)))
+                    .clickable(onClick = onDone),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    PcIcons.DoneTick,
+                    contentDescription = tr("Done"),
+                    tint = Color.White,
+                    modifier = Modifier.requiredSize(40.dp).graphicsLayer {
+                        val a = gooey?.selectDoneAlpha ?: 1f
+                        alpha = a
+                        rotationZ = -36f * (1f - a)
+                        val sc = 0.68f + 0.32f * a
+                        scaleX = sc
+                        scaleY = sc
+                    },
+                )
             }
         }
     }
@@ -2087,6 +2458,7 @@ internal fun GalleryLiquidGlassPill(
         return
     }
     var boxOrigin by remember { mutableStateOf(Offset.Zero) }
+    val boxCoordsRef = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     val runtimeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(GALLERY_HEADER_LIQUID_GLASS_AGSL) else null
     }
@@ -2096,7 +2468,7 @@ internal fun GalleryLiquidGlassPill(
     val specularEdge = (if (isLight) Color(0xB0FFFFFF) else Color(0x42FFFFFF)).let { it.copy(alpha = it.alpha * gAlpha) }
     Box(
         modifier
-            .shadow(elevation = 8.dp * gAlpha, shape = CircleShape, clip = false, ambientColor = shadowAmbient, spotColor = shadowSpot)
+            .then(if (gAlpha > 0.005f) Modifier else Modifier)
             .clip(CircleShape)
             .then(clickMod),
         contentAlignment = Alignment.Center,
@@ -2106,7 +2478,10 @@ internal fun GalleryLiquidGlassPill(
                 Box(
                     Modifier
                         .matchParentSize()
-                        .onGloballyPositioned { boxOrigin = it.positionInWindow() }
+                        .onGloballyPositioned {
+                            boxCoordsRef[0] = it
+                            boxOrigin = it.positionInWindow()
+                        }
                         .graphicsLayer {
                             alpha = gAlpha
                             val w = size.width
@@ -2131,21 +2506,26 @@ internal fun GalleryLiquidGlassPill(
                         .drawBehind {
                             drawRect(galleryBg)
                             val tick = scrollTick()
-                            if (tick >= Int.MIN_VALUE && galleryLayer.size.width > 0 && galleryLayer.size.height > 0) {
+                            val _settled = GalleryCoordSpace.settledTick
+                            if (tick >= Int.MIN_VALUE && _settled >= 0 && galleryLayer.size.width > 0 && galleryLayer.size.height > 0) {
                                 val gOrig = galleryOrigin()
-                                translate(left = -(boxOrigin.x - gOrig.x), top = -(boxOrigin.y - gOrig.y)) {
-                                    drawLayer(galleryLayer)
+                                val (bOrig, bSx, bSy) = GalleryCoordSpace.windowOriginAndScale(boxCoordsRef[0], boxOrigin)
+                                val layerScale = GalleryCoordSpace.contentScale.coerceIn(0.5f, 1.5f)
+                                val relSx = layerScale / bSx
+                                val relSy = layerScale / bSy
+                                translate(left = (gOrig.x - bOrig.x) / bSx, top = (gOrig.y - bOrig.y) / bSy) {
+                                    scale(scaleX = relSx, scaleY = relSy, pivot = Offset.Zero) {
+                                        drawLayer(galleryLayer)
+                                    }
                                 }
                             }
                         },
                 )
-                Box(Modifier.matchParentSize().border(0.75.dp, specularEdge, CircleShape))
             } else {
                 Box(
                     Modifier
                         .matchParentSize()
-                        .background(if (isLight) Color(0xCCFFFFFF) else Color(0x88242428))
-                        .border(0.75.dp, specularEdge, CircleShape),
+                        .background(if (isLight) Color(0xCCFFFFFF) else Color(0x88242428)),
                 )
             }
         }
@@ -2164,8 +2544,9 @@ internal fun GalleryLiquidGlassSurface(
     content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
 ) {
     val isLight = Pc.light
-    val shape = RoundedCornerShape(corner)
+    val shape = SmoothRoundedCornerShape(corner)
     var boxOrigin by remember { mutableStateOf(Offset.Zero) }
+    val boxCoordsRef = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     val runtimeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(GALLERY_HEADER_LIQUID_GLASS_AGSL) else null
     }
@@ -2175,14 +2556,16 @@ internal fun GalleryLiquidGlassSurface(
     val specularEdge = if (isLight) Color(0xA8FFFFFF) else Color(0x3EFFFFFF)
     Box(
         modifier
-            .shadow(elevation = 14.dp, shape = shape, clip = false, ambientColor = shadowAmbient, spotColor = shadowSpot)
             .clip(shape),
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
             Box(
                 Modifier
                     .matchParentSize()
-                    .onGloballyPositioned { boxOrigin = it.positionInWindow() }
+                    .onGloballyPositioned {
+                        boxCoordsRef[0] = it
+                        boxOrigin = it.positionInWindow()
+                    }
                     .graphicsLayer {
                         val w = size.width
                         val h = size.height
@@ -2206,21 +2589,26 @@ internal fun GalleryLiquidGlassSurface(
                     .drawBehind {
                         drawRect(galleryBg)
                         val tick = scrollTick()
-                        if (tick >= Int.MIN_VALUE && galleryLayer.size.width > 0 && galleryLayer.size.height > 0) {
+                        val _settled = GalleryCoordSpace.settledTick
+                        if (tick >= Int.MIN_VALUE && _settled >= 0 && galleryLayer.size.width > 0 && galleryLayer.size.height > 0) {
                             val gOrig = galleryOrigin()
-                            translate(left = -(boxOrigin.x - gOrig.x), top = -(boxOrigin.y - gOrig.y)) {
-                                drawLayer(galleryLayer)
+                            val (bOrig, bSx, bSy) = GalleryCoordSpace.windowOriginAndScale(boxCoordsRef[0], boxOrigin)
+                            val layerScale = GalleryCoordSpace.contentScale.coerceIn(0.5f, 1.5f)
+                            val relSx = layerScale / bSx
+                            val relSy = layerScale / bSy
+                            translate(left = (gOrig.x - bOrig.x) / bSx, top = (gOrig.y - bOrig.y) / bSy) {
+                                scale(scaleX = relSx, scaleY = relSy, pivot = Offset.Zero) {
+                                    drawLayer(galleryLayer)
+                                }
                             }
                         }
                     },
             )
-            Box(Modifier.matchParentSize().border(0.75.dp, specularEdge, shape))
         } else {
             Box(
                 Modifier
                     .matchParentSize()
-                    .background(if (isLight) Color(0xD2FFFFFF) else Color(0xA8202026))
-                    .border(0.75.dp, specularEdge, shape),
+                    .background(if (isLight) Color(0xD2FFFFFF) else Color(0xA8202026)),
             )
         }
         content()
@@ -2311,7 +2699,7 @@ private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.ge
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { finish() }),
             modifier = Modifier.align(Alignment.TopCenter).padding(top = RenameTop + RenameFrameHeight + RenameFieldGap)
                 .size(RenameFieldWidth, RenameFieldHeight).graphicsLayer { alpha = rise.value }
-                .clip(RoundedCornerShape(10.dp)).background(RenameFieldFill).focusRequester(focus)
+                .clip(SmoothRoundedCornerShape(10.dp)).background(RenameFieldFill).focusRequester(focus)
                 .onFocusChanged {
                     if (it.isFocused) focused = true else if (focused) finish()
                 },
@@ -2607,7 +2995,7 @@ private fun SwipeActions(
                 } else {
                     Box(
                         baseMod
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(SmoothRoundedCornerShape(14.dp))
                             .background(if (delete) SwipeDeleteFill else SwipePillFill)
                             .clickable(onClick = action),
                         contentAlignment = Alignment.Center,
@@ -2691,9 +3079,8 @@ private fun ImageFormats(
         Box(Modifier.height(FormatsTitleHeight).padding(start = 22.dp), contentAlignment = Alignment.CenterStart) {
             Text(tr("Image Format"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(RoundedCornerShape(18.dp)).background(groupBg)) {
+        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(SmoothRoundedCornerShape(18.dp)).background(groupBg)) {
             for ((i, format) in CanvasViewModel.SHARE_FORMATS.withIndex()) {
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(sep))
                 Box(Modifier.fillMaxWidth().height(FormatsRow).clickable { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(format, color = Pc.PanelTitle, fontSize = 17.sp)
                 }
@@ -2737,9 +3124,8 @@ private fun MoreOptions(
     val sep = if (glassOn) (if (Pc.light) Color(0x18000000) else Color(0x22FFFFFF)) else Pc.ActionsSeparator
     val body: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
         Text(tr("More Options"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(groupBg)) {
+        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(SmoothRoundedCornerShape(18.dp)).background(groupBg)) {
             for ((i, row) in rows.withIndex()) {
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(sep))
                 Box(Modifier.fillMaxWidth().height(44.dp).clickable(enabled = row.enabled, onClick = row.onClick).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(row.label, color = if (row.enabled) Pc.PanelTitle else Pc.ActionsDisabled, fontSize = 17.sp)
                 }
@@ -2949,13 +3335,12 @@ private fun PinchOpeningOverlay(o: PinchOpening, version: Int, done: (Boolean) -
         val scrim = if (Pc.light) Color(0x28F2F2F7) else Color(0x52000000)
         Box(Modifier.fillMaxSize().background(scrim.copy(alpha = scrim.alpha * progress)))
         val corner = PreviewCardCorner * progress
-        val shape = RoundedCornerShape(corner)
+        val shape = SmoothRoundedCornerShape(corner)
         image?.let { img ->
             Box(
                 Modifier
                     .offset { IntOffset(shown.left.roundToInt(), shown.top.roundToInt()) }
                     .size(with(density) { shown.width.toDp() }, with(density) { shown.height.toDp() })
-                    .shadow((22f * progress).dp, shape)
                     .clip(shape),
             ) {
                 ThumbnailImage(img, o.artwork.name, ContentScale.Crop, smooth = true)
@@ -3357,7 +3742,7 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
         val targetRect = previewCardBounds(screen, ratio, density.density)
         val cardW = with(density) { targetRect.width.toDp() }
         val cardH = with(density) { targetRect.height.toDp() }
-        val cardShape = RoundedCornerShape(PreviewCardCorner)
+        val cardShape = SmoothRoundedCornerShape(PreviewCardCorner)
         var cardOrigin by remember { mutableStateOf(Offset.Zero) }
 
         // Magazine / ColorOS-style glossy floor reflection beneath the card
@@ -3382,7 +3767,6 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
             Modifier
                 .offset { IntOffset(targetRect.left.roundToInt(), targetRect.top.roundToInt()) }
                 .size(cardW, cardH)
-                .shadow(24.dp, cardShape)
                 .clip(cardShape)
                 .background(if (Pc.light) Color(0xFFF5F5F7) else Color(0xFF1C1C1E))
                 .onSizeChanged { cardBox = it }
@@ -3544,7 +3928,7 @@ private fun PreviewLiquidGlassPill(
     compact: Boolean,
 ) {
     val pillCorner = 22.dp
-    val pillShape = RoundedCornerShape(pillCorner)
+    val pillShape = SmoothRoundedCornerShape(pillCorner)
     var pillOrigin by remember { mutableStateOf(Offset.Zero) }
     val runtimeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(PREVIEW_PILL_LIQUID_GLASS_AGSL) else null
@@ -4140,11 +4524,14 @@ private fun loadArtboardFolderPreview(a: Artwork): ArtboardFolderPreview? {
     return ArtboardFolderPreview(totalCount = manifest.boards.size, boards = manifest.boards, tiles = tiles, activeId = manifest.activeId)
 }
 
+private val ThumbnailDecodeStamps = java.util.concurrent.ConcurrentHashMap<String, String>()
+
 @Composable
 private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: Boolean = false, onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit = {}) {
     val folderCacheKey = "${a.dir.path}|${a.modified}|$version"
     val initialFolder = CollectionFolderCache.get(folderCacheKey) ?: CollectionFolderByPath[a.dir.path]
     val folderPreview by produceState(initialFolder, a.dir.path, a.modified, version) {
+        if (CollectionFolderCache.get(folderCacheKey) != null) return@produceState
         val loaded = withContext(Dispatchers.IO) { loadArtboardFolderPreview(a) }
         if (loaded != null) {
             CollectionFolderCache.put(folderCacheKey, loaded)
@@ -4179,9 +4566,8 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
             Box(
                 Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(outerCorner))
+                    .clip(SmoothRoundedCornerShape(outerCorner))
                     .background(folderBg)
-                    .border(1.dp, folderEdge, RoundedCornerShape(outerCorner))
                     .padding(innerPad),
             ) {
                 Column(
@@ -4201,9 +4587,8 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
                                         Modifier
                                             .weight(1f)
                                             .fillMaxHeight()
-                                            .clip(RoundedCornerShape(tileCorner))
-                                            .background(Color.White)
-                                            .border(0.6.dp, Color(0x1E000000), RoundedCornerShape(tileCorner)),
+                                            .clip(SmoothRoundedCornerShape(tileCorner))
+                                            .background(Color.White),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         if (bmp != null) {
@@ -4230,27 +4615,6 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
                 if (wash) Box(Modifier.matchParentSize().background(DropWash))
             }
 
-            // HyperOS-style artboard count badge at top-right when not in Select mode
-            if (chosen == null) {
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 4.dp, y = (-4).dp)
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(Pc.Accent)
-                        .border(1.2.dp, if (isLight) Color(0xF0FFFFFF) else Color(0xCC1A1B1E), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        "${folder.totalCount}",
-                        color = Color.White,
-                        fontSize = if (folder.totalCount >= 10) 9.5.sp else 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                }
-            }
 
             // Select mode checkmark
             FadingValue(chosen, Motion.selectMode()) { isPicked, shown ->
@@ -4267,10 +4631,17 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
         return
     }
 
-    // Standard single-canvas artwork thumbnail (unchanged)
-    val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
-        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
-        if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)
+    // Standard single-canvas artwork thumbnail (skip disk decode when RAM cache already matches modified+version)
+    val thumbPath = a.thumbnail.path
+    val thumbStamp = "${a.modified}|$version"
+    val cachedThumb = ThumbnailsShown.get(thumbPath)
+    val image by produceState(cachedThumb, a.dir.path, a.modified, version) {
+        if (cachedThumb != null && ThumbnailDecodeStamps[thumbPath] == thumbStamp) return@produceState
+        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(thumbPath)?.asImageBitmap() }
+        if (decoded != null) {
+            ThumbnailsShown.put(thumbPath, decoded)
+            ThumbnailDecodeStamps[thumbPath] = thumbStamp
+        }
         value = decoded ?: value
     }
     val ratio = a.ratio
@@ -4280,7 +4651,7 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
         Modifier.then(if (tall) Modifier.fillMaxHeight() else Modifier.fillMaxWidth())
             .aspectRatio(ratio, matchHeightConstraintsFirst = tall)
             .onGloballyPositioned { onPlaced(GalleryCoordSpace.unclippedRect(it)) }
-            .clip(RoundedCornerShape(8.dp))
+            .clip(SmoothRoundedCornerShape(8.dp))
             // a picture with its background hidden shows the gallery through it (white while it loads)
             .background(if (image == null) Color.White else Pc.GalleryBackground),
     ) {
@@ -4381,11 +4752,10 @@ private fun NewCanvasPanel(
             )
         }
         Column(
-            Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(groupFill)
+            Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(SmoothRoundedCornerShape(24.dp)).background(groupFill)
                 .kineticVerticalScroll(rememberScrollState()),
         ) {
             presets.forEachIndexed { i, p ->
-                if (i > 0) Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(sepColor))
                 PresetSwipeRow(
                     p.name, p.label, CanvasPreset.chip(p.profile), Modifier.height(if (i > 0) 44.dp else 45.dp), open = opened == i, onOpen = { opened = if (it) i else null },
                     onEdit = {
@@ -4443,7 +4813,7 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
     Box(Modifier.fillMaxSize().background(AboutVeil).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
         Column(Modifier.fillMaxWidth().padding(top = 95.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             // the launcher icon: its field, and its picture drawn at the adaptive icon's full size
-            Box(Modifier.size(300.dp).clip(RoundedCornerShape(67.dp)).background(AboutIconField), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(300.dp).clip(SmoothRoundedCornerShape(67.dp)).background(AboutIconField), contentAlignment = Alignment.Center) {
                 androidx.compose.foundation.Image(
                     androidx.compose.ui.res.painterResource(io.github.artcraftandroid.procraft.R.drawable.ic_launcher_playstore),
                     contentDescription = null,
@@ -4466,7 +4836,7 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
             )
         }
         Box(
-            Modifier.align(Alignment.TopCenter).padding(top = AboutButtonTop).size(220.dp, 38.dp).clip(RoundedCornerShape(8.dp))
+            Modifier.align(Alignment.TopCenter).padding(top = AboutButtonTop).size(220.dp, 38.dp).clip(SmoothRoundedCornerShape(8.dp))
                 .background(AboutButtonFill).clickable(onClick = onRecover),
             contentAlignment = Alignment.Center,
         ) {
@@ -4522,10 +4892,12 @@ private fun DiskCacheDialog(
     val maxMb = (limitBytes.toFloat() / (1024f * 1024f)).coerceAtLeast(128f)
     val chosenBytes = (sliderMb.toLong() * 1024L * 1024L).coerceIn(0L, limitBytes)
 
+    val galleryGlass = LocalGalleryGlassBackdrop.current
+    val useGalleryGlass = !Pc.disableLiquidGlass && galleryGlass != null
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color(0x66000000))
+            .background(if (useGalleryGlass) (if (Pc.light) Color(0x28000000) else Color(0x52000000)) else Color(0x66000000))
             .clickable(
                 interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                 indication = null,
@@ -4536,18 +4908,20 @@ private fun DiskCacheDialog(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            Modifier
-                .width(340.dp)
-                .liquidGlassMenu(24.dp, overPanel = true)
-                .clickable(
-                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                )
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        val cardContent: @Composable () -> Unit = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (useGalleryGlass) {
+                            Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x34101218))
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Disk Cache", color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 androidx.compose.material3.Switch(
@@ -4586,11 +4960,10 @@ private fun DiskCacheDialog(
                     Text("Clear Cache", color = Color(0xFFFF453A), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.CapsuleEdge))
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SmoothRoundedCornerShape(12.dp))
                     .clickable {
                         vm.updateDiskCache(enabled, chosenBytes)
                         onDismiss()
@@ -4606,7 +4979,6 @@ private fun DiskCacheDialog(
                 }
                 Icon(PcIcons.ChevronRight, contentDescription = null, tint = Pc.GallerySize, modifier = Modifier.size(16.dp))
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.CapsuleEdge.copy(alpha = 0.5f)))
             val sigSummary = when {
                 vm.defaultAuthor.isNotBlank() && vm.hasDefaultSignature -> "${vm.defaultAuthor} • ${tr("Signed")}"
                 vm.defaultAuthor.isNotBlank() -> vm.defaultAuthor
@@ -4616,7 +4988,7 @@ private fun DiskCacheDialog(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SmoothRoundedCornerShape(12.dp))
                     .clickable {
                         vm.updateDiskCache(enabled, chosenBytes)
                         onDismiss()
@@ -4633,6 +5005,25 @@ private fun DiskCacheDialog(
                 Icon(PcIcons.ChevronRight, contentDescription = null, tint = Pc.GallerySize, modifier = Modifier.size(16.dp))
             }
         }
+        }
+        val blockTap = Modifier.clickable(
+            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+            indication = null,
+            onClick = {},
+        )
+        if (useGalleryGlass) {
+            GalleryLiquidGlassSurface(
+                corner = 28.dp,
+                galleryLayer = galleryGlass!!.layer,
+                galleryOrigin = { galleryGlass.originProvider() },
+                scrollTick = { galleryGlass.scrollTickProvider() },
+                modifier = Modifier.width(340.dp).then(blockTap),
+            ) { cardContent() }
+        } else {
+            Box(Modifier.width(340.dp).liquidGlassMenu(28.dp, overPanel = true).then(blockTap)) {
+                cardContent()
+            }
+        }
     }
 }
 
@@ -4640,6 +5031,25 @@ private fun DiskCacheDialog(
 private object GalleryCoordSpace {
     var rootRef: java.lang.ref.WeakReference<androidx.compose.ui.layout.LayoutCoordinates>? = null
     var hostOrigin: Offset = Offset.Zero
+    var contentScale: Float = 1f
+    var settledTick by androidx.compose.runtime.mutableIntStateOf(0)
+
+    fun windowOriginAndScale(
+        coords: androidx.compose.ui.layout.LayoutCoordinates?,
+        fallbackOrigin: Offset,
+    ): Triple<Offset, Float, Float> {
+        val c = coords?.takeIf { it.isAttached } ?: return Triple(fallbackOrigin, 1f, 1f)
+        val o = c.localToWindow(Offset.Zero)
+        val px = c.localToWindow(Offset(100f, 0f))
+        val py = c.localToWindow(Offset(0f, 100f))
+        val sx = kotlin.math.hypot((px.x - o.x).toDouble(), (px.y - o.y).toDouble()).toFloat() / 100f
+        val sy = kotlin.math.hypot((py.x - o.x).toDouble(), (py.y - o.y).toDouble()).toFloat() / 100f
+        return Triple(
+            o,
+            if (sx > 0.05f) sx.coerceIn(0.25f, 4f) else 1f,
+            if (sy > 0.05f) sy.coerceIn(0.25f, 4f) else 1f,
+        )
+    }
 
     fun unclippedRect(coords: androidx.compose.ui.layout.LayoutCoordinates): androidx.compose.ui.geometry.Rect {
         val root = rootRef?.get()
@@ -4648,11 +5058,12 @@ private object GalleryCoordSpace {
         } else {
             coords.positionInWindow()
         }
+        val s = contentScale.coerceIn(0.5f, 1.5f)
         return androidx.compose.ui.geometry.Rect(
             pos.x,
             pos.y,
-            pos.x + coords.size.width.toFloat(),
-            pos.y + coords.size.height.toFloat(),
+            pos.x + coords.size.width.toFloat() * s,
+            pos.y + coords.size.height.toFloat() * s,
         )
     }
 }
@@ -4660,3 +5071,356 @@ private object GalleryCoordSpace {
 internal fun updateGalleryHostOrigin(origin: Offset) {
     GalleryCoordSpace.hostOrigin = origin
 }
+// =========================================================================
+// Unified AGSL Metaball Gooey Morph for Gallery Header <-> Select Header
+// =========================================================================
+
+@Stable
+private class GallerySelectGooeyState {
+    var progress by mutableFloatStateOf(0f)
+    var targetSelecting by mutableStateOf(false)
+    var normalMainW by mutableFloatStateOf(0f)
+    var selectMainW by mutableFloatStateOf(0f)
+    var selectAllW by mutableFloatStateOf(0f)
+    var estNormalMainW by mutableFloatStateOf(0f)
+    var estSelectMainW by mutableFloatStateOf(0f)
+    var estSelectAllW by mutableFloatStateOf(0f)
+    var densityPx by mutableFloatStateOf(2f)
+    var hostOrigin by mutableStateOf(Offset.Zero)
+    var hostWidth by mutableFloatStateOf(0f)
+    var overlayOrigin by mutableStateOf(Offset.Zero)
+    var hasOverlayOrigin by mutableStateOf(false)
+    var galleryLayer: GraphicsLayer? = null
+    var galleryOriginProvider: (() -> Offset)? = null
+
+    val active: Boolean
+        get() {
+            val target = if (targetSelecting) 1f else 0f
+            return abs(progress - target) > 0.0025f
+        }
+
+    val clampedP: Float
+        get() = progress.coerceIn(0f, 1f)
+
+    fun resolvedNormalW(): Float =
+        if (normalMainW > 1f) normalMainW else if (estNormalMainW > 1f) estNormalMainW else 248f * densityPx
+
+    fun resolvedSelectW(): Float =
+        if (selectMainW > 1f) selectMainW else if (estSelectMainW > 1f) estSelectMainW else resolvedNormalW() * 1.45f
+
+    fun resolvedSelectAllW(): Float =
+        if (selectAllW > 1f) selectAllW else if (estSelectAllW > 1f) estSelectAllW else 104f * densityPx
+
+    fun currentMainWidthPx(): Float {
+        val nw = resolvedNormalW()
+        val sw = resolvedSelectW()
+        return (nw + (sw - nw) * progress).coerceAtLeast(45f * densityPx)
+    }
+
+    /** Horizontal shift (px) so the `Select All` label physically rides inside its splitting gooey droplet. */
+    fun selectAllSlidePx(): Float {
+        val d = densityPx.coerceAtLeast(1f)
+        val p = clampedP
+        val curMainW = currentMainWidthPx()
+        val finalSelectW = resolvedSelectW()
+        val selAllW = resolvedSelectAllW()
+        val gap = 10f * d
+        val rPx = 22.5f * d
+
+        // Final Select All center relative to main capsule's right edge (x = 0)
+        val finalCenter = -(finalSelectW + gap + selAllW * 0.5f)
+        // Current live droplet center relative to main capsule's right edge
+        val budP = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
+        val budE = budP * budP * (3f - 2f * budP)
+        val curMainL = -curMainW
+        val target1R = curMainL - gap
+        val target1L = target1R - selAllW
+        val tuckL = curMainL + rPx * 0.25f
+        val tuckR = curMainL + rPx * 1.15f
+        val curB1L = tuckL + (target1L - tuckL) * budE
+        val curB1R = maxOf(curB1L + 2f, tuckR + (target1R - tuckR) * budE)
+        val curCenter = (curB1L + curB1R) * 0.5f
+        return curCenter - finalCenter
+    }
+
+    val normalLeftAlpha: Float
+        get() = if (!active) 1f else (1f - clampedP * 2.4f).coerceIn(0f, 1f)
+
+    val selectLeftAlpha: Float
+        get() = if (!active) 1f else ((clampedP - 0.28f) / 0.52f).coerceIn(0f, 1f)
+
+    val normalContentAlpha: Float
+        get() = if (!active) 1f else (1f - clampedP * 2.8f).coerceIn(0f, 1f)
+
+    val normalPlusAlpha: Float
+        get() = if (!active) 1f else (1f - clampedP * 2.5f).coerceIn(0f, 1f)
+
+    val selectMainContentAlpha: Float
+        get() = if (!active) 1f else ((clampedP - 0.30f) / 0.48f).coerceIn(0f, 1f)
+
+    val selectAllLabelAlpha: Float
+        get() = if (!active) 1f else ((clampedP - 0.44f) / 0.40f).coerceIn(0f, 1f)
+
+    val selectDoneAlpha: Float
+        get() = if (!active) 1f else ((clampedP - 0.32f) / 0.46f).coerceIn(0f, 1f)
+}
+
+private val LocalGallerySelectGooey = compositionLocalOf<GallerySelectGooeyState?> { null }
+
+private const val GALLERY_SELECT_GOOEY_AGSL = """
+uniform shader content;
+uniform float2 uSize;
+uniform float uPad;
+uniform float4 uBox0;
+uniform float4 uBox1;
+uniform float4 uBox2;
+uniform float4 uCircleCol;
+uniform float uCircleBlueT;
+uniform float uSmoothK;
+uniform float uBridgeK;
+uniform float uDensity;
+uniform float uIsLight;
+
+float sdRoundBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
+}
+
+float evalBox(float2 localPos, float4 box, float cy, float halfH) {
+    if (box.w < 0.5) return 1e5;
+    float w = max((box.y - box.x) * 0.5, 0.5);
+    float cx = (box.x + box.y) * 0.5;
+    float r = min(box.z, min(w, halfH));
+    return sdRoundBox(localPos - float2(cx, cy), float2(w, max(halfH - 0.5, 1.0)), r);
+}
+
+float smin(float a, float b, float k) {
+    if (k <= 0.01) return min(a, b);
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float evalScene(float2 localPos, float cy, float halfH) {
+    float d0 = evalBox(localPos, uBox0, cy, halfH);
+    float d1 = evalBox(localPos, uBox1, cy, halfH);
+    float dMain = smin(d0, d1, uSmoothK);
+    float dCirc = evalBox(localPos, uBox2, cy, halfH);
+    return smin(dMain, dCirc, uBridgeK);
+}
+
+half4 main(float2 fragCoord) {
+    float2 localPos = fragCoord - float2(uPad, uPad);
+    float2 nodeSize = uSize + float2(uPad * 2.0, uPad * 2.0);
+    float cy = uSize.y * 0.5;
+    float halfH = max(cy, 1.0);
+
+    float d0 = evalBox(localPos, uBox0, cy, halfH);
+    float d1 = evalBox(localPos, uBox1, cy, halfH);
+    float dMain = smin(d0, d1, uSmoothK);
+    float dCirc = evalBox(localPos, uBox2, cy, halfH);
+    float d = smin(dMain, dCirc, uBridgeK);
+
+    float cov = 1.0 - smoothstep(-0.75, 0.75, d);
+    if (cov <= 0.001) {
+        return half4(0.0);
+    }
+
+    // Surface normal of the unified metaball silhouette for curved-bezel refraction & rim
+    float eps = 1.25;
+    float gx = evalScene(localPos + float2(eps, 0.0), cy, halfH) - evalScene(localPos - float2(eps, 0.0), cy, halfH);
+    float gy = evalScene(localPos + float2(0.0, eps), cy, halfH) - evalScene(localPos - float2(0.0, eps), cy, halfH);
+    float2 g = float2(gx, gy);
+    float gl = length(g);
+    float2 n2d = gl > 1e-4 ? (g / gl) : float2(0.0);
+
+    float bezel = max(min(13.5 * uDensity, halfH * 0.78), 4.0 * uDensity);
+    float uEdge = 1.0 - clamp(-d / bezel, 0.0, 1.0);
+
+    float2 samplePos = fragCoord;
+    float highlight = 0.0;
+    if (uEdge > 0.001) {
+        float u2 = uEdge * uEdge;
+        float uCurve = uEdge * sqrt(max(uEdge, 0.0));
+        float bend = (uCurve * 1.15) / sqrt(max(1.0 - u2 * 0.92, 0.08));
+        float refractAmp = min(16.0 * uDensity, halfH * 0.85);
+        float refractPx = refractAmp * clamp(bend, 0.0, 2.8);
+        samplePos = clamp(fragCoord - n2d * refractPx, float2(1.0), max(nodeSize - float2(1.0), float2(1.0)));
+
+        float rimW = max(2.2 * uDensity, 2.0);
+        float rimT = 1.0 - clamp(-d / rimW, 0.0, 1.0);
+        float crispRim = (rimT * rimT) * smoothstep(0.0, max(0.8 * uDensity, 0.75), -d);
+        float wideSheen = (u2 * uEdge) * smoothstep(0.0, max(1.1 * uDensity, 1.0), -d);
+
+        float2 keyDir = normalize(float2(-0.52, -0.85));
+        float2 bounceDir = normalize(float2(0.52, 0.85));
+        float dKey = max(dot(n2d, keyDir), 0.0);
+        float dBounce = max(dot(n2d, bounceDir), 0.0);
+        float dirSpec = dKey * dKey * mix(0.42, 0.44, uIsLight)
+            + dBounce * dBounce * sqrt(max(dBounce, 0.0)) * mix(0.20, 0.22, uIsLight);
+        float fresnel = mix(0.14, 0.24, uIsLight);
+        highlight = (dirSpec + fresnel) * crispRim + (dirSpec * 0.22 + mix(0.025, 0.05, uIsLight)) * wideSheen;
+    }
+
+    half4 acc = content.eval(samplePos);
+    float bgA = clamp(float(acc.a), 0.0, 1.0);
+    float3 bgRgb = bgA > 0.005 ? clamp(float3(acc.rgb) / bgA, float3(0.0), float3(1.0)) : mix(float3(0.05), float3(0.95), uIsLight);
+    float lum = dot(bgRgb, float3(0.2126, 0.7152, 0.0722));
+    bgRgb = clamp(mix(float3(lum), bgRgb, mix(1.18, 1.14, uIsLight)), float3(0.0), float3(1.0));
+
+    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float tintAmt = mix(0.34, 0.44, uIsLight);
+    float3 glassRgb = mix(bgRgb, tintRgb, tintAmt);
+    glassRgb = clamp(glassRgb + float3(highlight), float3(0.0), float3(1.0));
+
+    // Smoothly colorize the right circle droplet into blue Done button as Select mode engages
+    float circWeight = smoothstep(3.0 * uDensity, -3.0 * uDensity, dCirc - dMain);
+    float blueMix = circWeight * clamp(uCircleBlueT, 0.0, 1.0);
+    float3 finalRgb = mix(glassRgb, clamp(uCircleCol.rgb + float3(highlight * 0.45), float3(0.0), float3(1.0)), blueMix);
+
+    // Crisp 0.75dp specular border matching GalleryLiquidGlassPill
+    float borderLine = 1.0 - smoothstep(0.0, max(1.1 * uDensity, 1.0), abs(d + 0.5 * uDensity));
+    float borderStrength = mix(0.24, 0.62, uIsLight) * (1.0 - blueMix * 0.75);
+    finalRgb = clamp(finalRgb + float3(borderLine * borderStrength), float3(0.0), float3(1.0));
+
+    float a = cov;
+    float4 fg = float4(finalRgb * a, a);
+    return half4(fg);
+}
+"""
+
+@Composable
+private fun GallerySelectGooeyOverlay(
+    state: GallerySelectGooeyState,
+    modifier: Modifier = Modifier,
+) {
+    val gooeyGlassLayer = rememberGraphicsLayer()
+    val gooeyShader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(GALLERY_SELECT_GOOEY_AGSL) }.getOrNull()
+        } else {
+            null
+        }
+    }
+    val isLight = Pc.light
+    val glassFallback = if (Pc.disableLiquidGlass) Pc.Capsule else if (isLight) Color(0xCCFFFFFF) else Color(0xCC12141A)
+    val blueDoneFill = Pc.tinted(Color(0xFF0190FF))
+    val ovCoordsRef = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+
+    Box(
+        modifier
+            .onGloballyPositioned {
+                ovCoordsRef[0] = it
+                state.overlayOrigin = it.positionInWindow()
+                state.hasOverlayOrigin = true
+            }
+            .drawBehind {
+                val w = size.width
+                val h = size.height
+                if (w <= 4f || h <= 4f) return@drawBehind
+                val rawP = state.progress
+                val p = rawP.coerceIn(0f, 1f)
+                val rPx = h * 0.5f
+
+                val circleSize = (42f + 2f * p) * density
+                val circleGap = (13f - 1f * p) * density
+                val circleL = w - circleSize
+                val circleR = w
+
+                val normalW = state.resolvedNormalW()
+                val selectW = state.resolvedSelectW()
+                val selAllW = state.resolvedSelectAllW()
+                val mainR = (circleL - circleGap).coerceAtLeast(10f)
+                val curMainW = (normalW + (selectW - normalW) * rawP).coerceIn(h, mainR.coerceAtLeast(h))
+                val mainL = (mainR - curMainW).coerceAtLeast(0f)
+
+                // Select All droplet buds and splits smoothly out of main capsule's left edge via metaball neck
+                val budP = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
+                val budE = budP * budP * (3f - 2f * budP)
+                val targetGap = 10f * density
+                val target1R = (mainL - targetGap).coerceAtLeast(4f)
+                val target1L = (target1R - selAllW).coerceAtLeast(0f)
+                val tuckL = mainL + rPx * 0.25f
+                val tuckR = mainL + rPx * 1.15f
+                val b1L = tuckL + (target1L - tuckL) * budE
+                val b1R = maxOf(b1L + 2f, tuckR + (target1R - tuckR) * budE)
+                val b1On = if (p > 0.03f) 1f else 0f
+
+                // Strong liquid meniscus while budding/splitting, cleanly pinching off as gap opens
+                val neckBell = kotlin.math.sin((budP * kotlin.math.PI).toDouble()).toFloat().coerceAtLeast(0f)
+                val smoothK = 26f * density * neckBell
+                // Subtle liquid tension between main capsule and +/Done circle at mid-transition
+                val bridgeK = 10f * density * kotlin.math.sin((p * kotlin.math.PI).toDouble()).toFloat().coerceAtLeast(0f)
+                val blueT = ((p - 0.10f) / 0.72f).coerceIn(0f, 1f)
+
+                val gl = state.galleryLayer
+                if (!Pc.disableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && gooeyShader != null && gl != null) {
+                    val padPx = kotlin.math.ceil(22.dp.toPx()).toInt().coerceAtLeast(22)
+                    val blurPx = (6.8f * density).coerceIn(4f, 24f)
+                    val blurEff = RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
+                    gooeyShader.setFloatUniform("uSize", w, h)
+                    gooeyShader.setFloatUniform("uPad", padPx.toFloat())
+                    gooeyShader.setFloatUniform("uBox0", mainL, mainR, rPx, 1f)
+                    gooeyShader.setFloatUniform("uBox1", b1L, b1R, rPx, b1On)
+                    gooeyShader.setFloatUniform("uBox2", circleL, circleR, circleSize * 0.5f, 1f)
+                    gooeyShader.setFloatUniform("uCircleCol", blueDoneFill.red, blueDoneFill.green, blueDoneFill.blue, 1f)
+                    gooeyShader.setFloatUniform("uCircleBlueT", blueT)
+                    gooeyShader.setFloatUniform("uSmoothK", smoothK)
+                    gooeyShader.setFloatUniform("uBridgeK", bridgeK)
+                    gooeyShader.setFloatUniform("uDensity", density)
+                    gooeyShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
+                    val refractEff = RenderEffect.createRuntimeShaderEffect(gooeyShader, "content")
+                    gooeyGlassLayer.renderEffect = RenderEffect.createChainEffect(refractEff, blurEff).asComposeRenderEffect()
+                    val _settled = GalleryCoordSpace.settledTick
+                    val gOrig = state.galleryOriginProvider?.invoke() ?: Offset.Zero
+                    val fallbackOv = if (state.hasOverlayOrigin) {
+                        state.overlayOrigin
+                    } else {
+                        Offset(state.hostOrigin.x, state.hostOrigin.y + 10.dp.toPx())
+                    }
+                    val (ovOrig, ovSx, ovSy) = GalleryCoordSpace.windowOriginAndScale(ovCoordsRef[0], fallbackOv)
+                    val layerScale = GalleryCoordSpace.contentScale.coerceIn(0.5f, 1.5f)
+                    val dx = (gOrig.x - ovOrig.x) / ovSx + padPx.toFloat()
+                    val dy = (gOrig.y - ovOrig.y) / ovSy + padPx.toFloat()
+                    val relSx = layerScale / ovSx
+                    val relSy = layerScale / ovSy
+                    gooeyGlassLayer.record(size = IntSize(w.roundToInt() + padPx * 2, h.roundToInt() + padPx * 2)) {
+                        drawRect(Pc.GalleryBackground)
+                        if (_settled >= 0) {
+                            translate(left = dx, top = dy) {
+                                scale(scaleX = relSx, scaleY = relSy, pivot = Offset.Zero) {
+                                    drawLayer(gl)
+                                }
+                            }
+                        }
+                    }
+                    translate(left = -padPx.toFloat(), top = -padPx.toFloat()) {
+                        drawLayer(gooeyGlassLayer)
+                    }
+                } else {
+                    val circleCol = androidx.compose.ui.graphics.lerp(glassFallback, blueDoneFill, blueT)
+                    drawRoundRect(glassFallback, Offset(mainL, 0f), androidx.compose.ui.geometry.Size(curMainW, h), CornerRadius(rPx))
+                    if (b1On > 0.5f) {
+                        drawRoundRect(glassFallback, Offset(b1L, 0f), androidx.compose.ui.geometry.Size((b1R - b1L).coerceAtLeast(1f), h), CornerRadius(rPx))
+                    }
+                    drawRoundRect(circleCol, Offset(circleL, 0f), androidx.compose.ui.geometry.Size(circleSize, h), CornerRadius(circleSize * 0.5f))
+                }
+            },
+    )
+}
+
+@androidx.compose.runtime.Stable
+private class SidebarAnimState(initial: Float) {
+    var progress by androidx.compose.runtime.mutableFloatStateOf(initial)
+    var animating by mutableStateOf(false)
+}
+
+@androidx.compose.runtime.Stable
+internal class GalleryGlassBackdrop(
+    val layer: GraphicsLayer,
+) {
+    var originProvider: () -> Offset = { Offset.Zero }
+    var scrollTickProvider: () -> Int = { 0 }
+}
+
+internal val LocalGalleryGlassBackdrop =
+    androidx.compose.runtime.staticCompositionLocalOf<GalleryGlassBackdrop?> { null }

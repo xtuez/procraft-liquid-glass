@@ -45,7 +45,7 @@ const TAP_SLOP: f32 = 24.0;
 const TAP_REACH: f32 = 6.0;
 /// Each of the fingers tapped together stays short of this (points) from where it landed, and
 /// two of them short of moving the canvas ([`VIEW_SLOP`]).
-const FINGERS_TAP_SLOP: f32 = 11.0;
+const FINGERS_TAP_SLOP: f32 = 18.0;
 /// A touch on the canvas with a panel open moved this far (points) is a drag, not a tap.
 const PANEL_SLOP: f32 = 10.0;
 /// How long the clone source is held on, still, to lock it (or let it go), where the app asks
@@ -4110,7 +4110,8 @@ impl CanvasSession {
     /// first lift: a finger left down after it counts for nothing, as measured.
     fn fingers_tapped(t: &Touches, now: f64) -> bool {
         let lifted = t.tap_lifted.unwrap_or(now);
-        lifted - t.tap_start <= TAP_MS && t.tap_moved < FINGERS_TAP_SLOP * t.scale && !t.tap_done
+        let limit_ms = if t.tap_pointers >= 3 { 350.0 } else { TAP_MS };
+        lifted - t.tap_start <= limit_ms && t.tap_moved < FINGERS_TAP_SLOP * t.scale && !t.tap_done
     }
 
     /// The fingers were a tap: two undo, three redo, four do what Four-finger tap is set to (none

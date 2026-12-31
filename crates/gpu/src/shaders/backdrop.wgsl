@@ -1,17 +1,18 @@
 // ============================================================================
-// backdrop.wgsl
-// Optimized Sleek Thin-Depth Liquid Glass:
-// - Hardware bilinear-paired symmetric Gaussian blur (~4x fewer taps & exp())
-// - Interior fast-path in fs_frost (skips bezel normal/refraction/rim math)
+// backdrop.wgsl — Pure Rust Liquid Glass (MasterKPG/rust-glass architecture)
+// - 5-tap tent downsample mip-chain (zero exp(), single scene render)
+// - Analytical rounded-rect SDF + normal (zero finite-difference calls)
+// - Quarter-circle bevel refraction, RGB chromatic dispersion, tone + vibrance
+// - Interior fast-path (skips bevel/dispersion/rim math inside panel body)
 // ============================================================================
 
 struct BackdropUniform {
     // fs_frost: [x0, y0, x1, y1] (target px)
-    // fs_blur : [step_x, step_y, sigma, radius]
+    // fs_blur : [inv_src_w, inv_src_h, 0.0, 0.0]
     v0: vec4<f32>,
     // fs_frost: [corner_radius, target_w, target_h, is_light (0.0 = dark, 1.0 = light)]
     v1: vec4<f32>,
-    // fs_frost: [alpha, scale_k, origin_x, origin_y]
+    // fs_frost: [alpha, scale_k, blur_lod, max_lod]
     v2: vec4<f32>,
 };
 
@@ -33,38 +34,18 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> FullVertOut {
     return out;
 }
 
+// 5-tap tent downsample filter (from rust-glass/src/gpu/blur.wgsl)
 @fragment
 fn fs_blur(in: FullVertOut) -> @location(0) vec4<f32> {
-    let step_uv = u.v0.xy;
-    let sigma = max(u.v0.z, 0.5);
-    let radius = i32(clamp(u.v0.w, 1.0, 32.0));
-    let inv_two_sig2 = 1.0 / (2.0 * sigma * sigma);
-
-    var accum = textureSampleLevel(src_tex, src_smp, in.uv, 0.0);
-    var w_sum = 1.0;
-
-    // Pair adjacent taps using hardware linear filtering and exploit +/- symmetry
-    for (var i: i32 = 1; i <= radius; i = i + 2) {
-        let f1 = f32(i);
-        let w1 = exp(-(f1 * f1) * inv_two_sig2);
-        var w = w1;
-        var off = f1;
-        if (i + 1 <= radius) {
-            let f2 = f32(i + 1);
-            let w2 = exp(-(f2 * f2) * inv_two_sig2);
-            w = w1 + w2;
-            off = (f1 * w1 + f2 * w2) / max(w, 1e-6);
-        }
-        let delta = step_uv * off;
-        let uv_pos = clamp(in.uv + delta, vec2<f32>(0.0), vec2<f32>(1.0));
-        let uv_neg = clamp(in.uv - delta, vec2<f32>(0.0), vec2<f32>(1.0));
-        accum = accum + (
-            textureSampleLevel(src_tex, src_smp, uv_pos, 0.0) +
-            textureSampleLevel(src_tex, src_smp, uv_neg, 0.0)
-        ) * w;
-        w_sum = w_sum + 2.0 * w;
-    }
-    return accum / max(w_sum, 1e-5);
+    let px = u.v0.xy;
+    let lo = vec2<f32>(0.0);
+    let hi = vec2<f32>(1.0);
+    var c = textureSampleLevel(src_tex, src_smp, in.uv, 0.0) * 4.0;
+    c = c + textureSampleLevel(src_tex, src_smp, clamp(in.uv + px * vec2<f32>(-1.0, -1.0), lo, hi), 0.0);
+    c = c + textureSampleLevel(src_tex, src_smp, clamp(in.uv + px * vec2<f32>( 1.0, -1.0), lo, hi), 0.0);
+    c = c + textureSampleLevel(src_tex, src_smp, clamp(in.uv + px * vec2<f32>(-1.0,  1.0), lo, hi), 0.0);
+    c = c + textureSampleLevel(src_tex, src_smp, clamp(in.uv + px * vec2<f32>( 1.0,  1.0), lo, hi), 0.0);
+    return c * 0.125;
 }
 
 struct FrostVertOut {
@@ -104,18 +85,48 @@ fn vs_frost(@builtin(vertex_index) vi: u32) -> FrostVertOut {
     return out;
 }
 
-fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
-    let q = abs(p) - b + vec2<f32>(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+// Analytical rounded-rectangle SDF + unit outward normal in 1 evaluation (zero pow / finite-diff)
+fn sd_rrect_grad(p: vec2<f32>, half_sz: vec2<f32>, r_in: f32) -> vec3<f32> {
+    let r = max(min(r_in, min(half_sz.x, half_sz.y)), 0.001);
+    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    let q = abs(p) - (half_sz - vec2<f32>(r));
+    if (q.x > 0.0 && q.y > 0.0) {
+        let l = max(length(q), 1e-5);
+        return vec3<f32>(l - r, s * (q / l));
+    }
+    if (q.x > q.y) {
+        return vec3<f32>(q.x - r, s.x, 0.0);
+    }
+    return vec3<f32>(q.y - r, 0.0, s.y);
 }
 
-fn liquid_normal(p: vec2<f32>, b: vec2<f32>, r: f32) -> vec2<f32> {
-    let eps = 1.25;
-    let dx = sd_rounded_box(p + vec2<f32>(eps, 0.0), b, r) - sd_rounded_box(p - vec2<f32>(eps, 0.0), b, r);
-    let dy = sd_rounded_box(p + vec2<f32>(0.0, eps), b, r) - sd_rounded_box(p - vec2<f32>(0.0, eps), b, r);
-    let g = vec2<f32>(dx, dy);
-    let len = length(g);
-    return select(vec2<f32>(0.0), g / len, len > 1e-4);
+// Quarter-circle bevel profile from rust-glass: 1 at rim, falling steeply to 0 inside
+fn bevel_profile(t: f32) -> f32 {
+    let u = 1.0 - clamp(t, 0.0, 1.0);
+    return 1.0 - sqrt(max(1.0 - u * u, 0.0));
+}
+
+fn sample_mip(uv: vec2<f32>, lod: f32, max_lod: f32) -> vec3<f32> {
+    let q = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let cl = clamp(lod, 0.0, max_lod);
+    let l0 = floor(cl);
+    let f = cl - l0;
+    let a = textureSampleLevel(src_tex, src_smp, q, l0).rgb;
+    if (f < 0.02 || l0 >= max_lod) {
+        return a;
+    }
+    let b = textureSampleLevel(src_tex, src_smp, q, min(l0 + 1.0, max_lod)).rgb;
+    return mix(a, b, f);
+}
+
+fn luma_rgb(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+// Smooth brightness tone remap from rust-glass/src/gpu/glass.wgsl
+fn tone_remap(l: f32, lo: f32, hi: f32) -> f32 {
+    let range = max(hi - lo, 0.001);
+    return lo + range * (l * (1.18 - 0.18 * l));
 }
 
 const KEY_DIR: vec2<f32> = vec2<f32>(-0.5523339, -0.8336229);
@@ -128,7 +139,8 @@ fn fs_frost(in: FrostVertOut) -> @location(0) vec4<f32> {
     let is_light = u.v1.w > 0.5;
     let alpha = clamp(u.v2.x, 0.0, 1.0);
     let scale_k = max(u.v2.y, 1.0);
-    let origin = u.v2.zw;
+    let blur_lod = max(u.v2.z, 0.0);
+    let max_lod = max(u.v2.w, 0.0);
 
     let center = 0.5 * (rect.xy + rect.zw);
     let half_size = max(0.5 * (rect.zw - rect.xy), vec2<f32>(1.0));
@@ -136,70 +148,94 @@ fn fs_frost(in: FrostVertOut) -> @location(0) vec4<f32> {
     let radius = clamp(u.v1.x, 0.0, min_half);
 
     let p = in.pixel_pos - center;
-    let d = sd_rounded_box(p, half_size, radius);
+    let fg = sd_rrect_grad(p, half_size, radius);
+    let d = fg.x;
+    let n = fg.yz;
 
-    let coverage = (1.0 - smoothstep(-0.75, 0.75, d)) * alpha;
-    if (coverage <= 0.001) {
+    // Anti-aliased coverage (rust-glass 0.72 px AA)
+    let cov = smoothstep(0.72, -0.72, d) * alpha;
+    if (cov <= 0.001) {
         discard;
     }
 
-    let tex_px = max(vec2<f32>(textureDimensions(src_tex)) * scale_k, vec2<f32>(1.0));
-    let base_uv = (in.pixel_pos - origin) / tex_px;
-
-    // Frosted Liquid Glass v3: wider 15.5 dp stretched edge refraction + frosted milky light tint
+    let tex_px = max(vec2<f32>(textureDimensions(src_tex, 0)) * scale_k, vec2<f32>(1.0));
+    let base_uv = in.pixel_pos / tex_px;
     let dpr = clamp(min(screen.x, screen.y) / 800.0, 1.0, 3.0);
+
+    let depth = max(-d, 0.0);
     let bezel = max(min(15.5 * dpr, min_half * 0.72), 4.5 * dpr);
-    let t = clamp(-d / bezel, 0.0, 1.0);
-    let u_edge = 1.0 - t;
 
-    var sample_uv = clamp(base_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    // Thin clear glass (lower blur_lod) gets slightly stronger optical dispersion
+    let clearness = 1.0 - smoothstep(1.2, 2.8, blur_lod);
+    var glass_rgb: vec3<f32>;
     var highlight = 0.0;
+    var dark_rim = 0.0;
 
-    if (u_edge > 0.001) {
-        let n2d = liquid_normal(p, half_size, radius);
-        let u2 = u_edge * u_edge;
-        let u_curve = u_edge * sqrt(max(u_edge, 0.0));
-        let bend = (u_curve * 1.15) / sqrt(max(1.0 - u2 * 0.94, 0.06));
-        let refract_amp = min(22.5 * dpr, min_half * 0.92);
-        let refract_px = refract_amp * clamp(bend, 0.0, 3.4);
-        sample_uv = clamp(base_uv - (n2d * refract_px) / tex_px, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (depth < bezel) {
+        // Bevel optical refraction + RGB chromatic dispersion (rust-glass physics)
+        let t = depth / bezel;
+        let b = bevel_profile(t);
+        let refract_px = min(22.0 * dpr, min_half * 0.90) * b;
+        // Rim stays slightly clearer than frosted body
+        let edge_lod = blur_lod * mix(0.50, 1.0, smoothstep(0.0, 1.0, t));
 
-        // Crisp frosted bevel catchlight + wider luminous meniscus glow
-        let rim_w = max(2.4 * dpr, 2.2);
-        let rim_t = 1.0 - clamp(-d / rim_w, 0.0, 1.0);
-        let crisp_rim = (rim_t * rim_t) * smoothstep(0.0, max(0.85 * dpr, 0.8), -d);
-        let wide_sheen = (u2 * u_edge) * smoothstep(0.0, max(1.2 * dpr, 1.0), -d);
+        let disp = (0.10 + 0.08 * clearness) * b;
+        if (refract_px > 0.75) {
+            let uv_r = base_uv - (n * refract_px * (1.0 + disp)) / tex_px;
+            let uv_g = base_uv - (n * refract_px) / tex_px;
+            let uv_b = base_uv - (n * refract_px * (1.0 - disp)) / tex_px;
+            glass_rgb = vec3<f32>(
+                sample_mip(uv_r, edge_lod, max_lod).r,
+                sample_mip(uv_g, edge_lod, max_lod).g,
+                sample_mip(uv_b, edge_lod, max_lod).b
+            );
+        } else {
+            glass_rgb = sample_mip(base_uv - (n * refract_px) / tex_px, edge_lod, max_lod);
+        }
 
-        let dk = max(dot(n2d, KEY_DIR), 0.0);
-        let db = max(dot(n2d, BOUNCE_DIR), 0.0);
-        let dir_spec = dk * dk * select(0.46, 0.44, is_light) + db * db * sqrt(max(db, 0.0)) * select(0.22, 0.22, is_light);
-        let fresnel_ring = select(0.15, 0.24, is_light);
-        highlight = (dir_spec + fresnel_ring) * crisp_rim + (dir_spec * 0.26 + select(0.032, 0.062, is_light)) * wide_sheen;
+        // Calm rust-glass rim: thin top/bottom catchlight (n.y^2) + subtle dark side definition (n.x^2)
+        let rim_w = max(0.95 * dpr, 0.9);
+        let rim_line = exp(-((depth / rim_w) * (depth / rim_w)));
+        let level = n.y * n.y;
+        let inner_halo = exp(-depth / max(2.4 * dpr, 1.0)) * 0.16;
+        if (is_light) {
+            highlight = level * (rim_line * 0.13 + inner_halo * 0.08);
+        } else {
+            highlight = (level * 0.82 + 0.18) * rim_line * 0.22 + level * inner_halo * 0.14;
+        }
+
+        let edge_sd = depth / max(0.75 * dpr, 0.9);
+        dark_rim = exp(-(edge_sd * edge_sd)) * select(0.16, 0.18, is_light) * (0.28 + 0.72 * n.x * n.x);
+    } else {
+        // Interior fast-path: single mip-chain lookup, zero bevel/refraction/rim math
+        glass_rgb = sample_mip(base_uv, blur_lod, max_lod);
     }
 
-    var glass_rgb = textureSampleLevel(src_tex, src_smp, sample_uv, 0.0).rgb;
+    // Rust-glass face tone + vibrance: preserves underlying color saturation while keeping UI legible
+    let lum = luma_rgb(glass_rgb);
+    let sat_boost = select(1.20, 1.15, is_light);
+    let chroma = (glass_rgb - vec3<f32>(lum)) * sat_boost;
+    let face_lo = select(0.06, 0.22, is_light);
+    let face_hi = select(0.72, 0.94, is_light);
+    glass_rgb = clamp(vec3<f32>(tone_remap(lum, face_lo, face_hi)) + chroma, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // Keep underlying colors vibrant as they diffuse through the frosted glass
-    let luma = dot(glass_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sat_boost = select(1.22, 1.16, is_light);
-    glass_rgb = clamp(mix(vec3<f32>(luma), glass_rgb, sat_boost), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
-    let tint_rgb = select(vec3<f32>(0.08, 0.085, 0.105), vec3<f32>(0.965, 0.972, 0.985), is_light);
-    let tint_amt = select(0.34, 0.44, is_light);
+    // Subtle frosted tint (lighter on thin clear glass, slightly richer on frosted panels)
+    let tint_rgb = select(vec3<f32>(0.08, 0.085, 0.105), vec3<f32>(0.955, 0.962, 0.976), is_light);
+    let tint_amt = select(0.30, 0.36, is_light) * (1.0 - 0.28 * clearness);
     glass_rgb = mix(glass_rgb, tint_rgb, tint_amt);
 
-    // Readability & frost diffusion guard on high-contrast backgrounds
-    let post_luma = dot(glass_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Glare / deep contrast guard
+    let post_l = luma_rgb(glass_rgb);
     if (!is_light) {
-        let glare = smoothstep(0.62, 0.95, post_luma);
-        glass_rgb = mix(glass_rgb, vec3<f32>(0.08, 0.085, 0.105), glare * 0.22);
+        let glare = smoothstep(0.62, 0.95, post_l);
+        glass_rgb = mix(glass_rgb, tint_rgb, glare * 0.20);
     } else {
-        let deep = 1.0 - smoothstep(0.08, 0.34, post_luma);
-        glass_rgb = mix(glass_rgb, vec3<f32>(0.96, 0.97, 0.985), deep * 0.22);
+        let deep = 1.0 - smoothstep(0.08, 0.34, post_l);
+        glass_rgb = mix(glass_rgb, tint_rgb, deep * 0.20);
     }
 
-    glass_rgb = clamp(glass_rgb + vec3<f32>(highlight), vec3<f32>(0.0), vec3<f32>(1.0));
+    glass_rgb = glass_rgb * (1.0 - dark_rim) + vec3<f32>(highlight);
+    glass_rgb = clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    return vec4<f32>(glass_rgb * coverage, coverage);
+    return vec4<f32>(glass_rgb * cov, cov);
 }

@@ -36,6 +36,9 @@ pub fn work_sent_here() -> u64 {
 /// GPU: a vector layer of 384 strokes laid again thirty times, four strokes a piece, left 58 pools
 /// holding 10,400 of the driver's mappings; held to this, 46 and 8,400, however long the burst.
 /// Frames and strokes send a few submissions at a time and never come near it.
+#[cfg(target_os = "android")]
+const MOST_IN_FLIGHT: usize = 8;
+#[cfg(not(target_os = "android"))]
 const MOST_IN_FLIGHT: usize = 32;
 
 /// The longest a submission waits for those before it (see [`MOST_IN_FLIGHT`]): past that the GPU

@@ -527,10 +527,21 @@ impl CanvasSession {
         st.finish_stroke();
         st.settle();
         let current = st.doc.current();
-        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| !l.visible || l.drawn_from_data()) {
+        let supports_live = st.doc.layer(current).is_some_and(|l| {
+            matches!(
+                l.kind,
+                procraft_engine::document::LayerKind::Adjustment
+                    | procraft_engine::document::LayerKind::Paint
+                    | procraft_engine::document::LayerKind::Group
+            ) && l.filter.is_none()
+        });
+        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| !l.visible) {
             return false;
         }
-        if st.doc.layer(current).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Adjustment) {
+        if !supports_live && st.doc.layer(current).is_some_and(|l| l.drawn_from_data()) {
+            return false;
+        }
+        if supports_live {
             let before_doc = st.doc.clone();
             let (before_data, before_name, table) = st
                 .doc
@@ -1267,6 +1278,26 @@ impl CanvasSession {
         });
         self.shared.frame(st);
     }
+
+    pub fn adjust_fx(&self, kind: u32, params: Vec<f32>, blur_sigma: f32, colors: Vec<f32>) {
+        let mut p = [0.0_f32; 8];
+        for (i, dst) in p.iter_mut().enumerate() {
+            *dst = params.get(i).copied().map(unit).unwrap_or(0.0);
+        }
+        let mut c = [[1.0_f32; 3]; 4];
+        for slot in 0..4 {
+            for ch in 0..3 {
+                if let Some(&v) = colors.get(slot * 3 + ch) {
+                    c[slot][ch] = unit(v);
+                }
+            }
+        }
+        let sigma = if blur_sigma.is_finite() { blur_sigma.clamp(0.0, 128.0) } else { 0.0 };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Fx { kind, params: p, blur_sigma: sigma, colors: c });
+        self.shared.frame(st);
+    }
 }
 
 #[cfg(test)]
@@ -1388,6 +1419,7 @@ fn filter_to_live(f: Filter) -> Option<procraft_engine::document::LiveFilter> {
             radius, exposure, threshold, soft_knee, falloff, aspect_ratio, chromatic_aberration,
             core_tint, core_mix, outer_tint, outer_mix, highlight_desaturation, aces_tonemap, blend_mode,
         },
+        Filter::Fx { kind, params, blur_sigma, colors } => LiveFilter::Fx { kind, params, blur_sigma, colors },
         Filter::Liquify { .. } | Filter::Clone { .. } | Filter::PyramidBlur { .. } => return None,
     })
 }
@@ -1405,7 +1437,7 @@ impl CanvasSession {
         }
         let before_doc = st.doc.clone();
         let changed = st.doc.layer_mut(lid).is_some_and(|l| {
-            if l.kind != procraft_engine::document::LayerKind::Adjustment {
+            if l.kind == procraft_engine::document::LayerKind::Mask || l.filter.is_some() {
                 return false;
             }
             let mut stack = l.live_adjustment_stack();
@@ -1437,7 +1469,7 @@ impl CanvasSession {
         }
         let before_doc = st.doc.clone();
         let changed = st.doc.layer_mut(lid).is_some_and(|l| {
-            if l.kind != procraft_engine::document::LayerKind::Adjustment {
+            if l.kind == procraft_engine::document::LayerKind::Mask || l.filter.is_some() {
                 return false;
             }
             let mut stack = l.live_adjustment_stack();
@@ -1469,7 +1501,7 @@ impl CanvasSession {
         }
         let before_doc = st.doc.clone();
         let changed = st.doc.layer_mut(lid).is_some_and(|l| {
-            if l.kind != procraft_engine::document::LayerKind::Adjustment {
+            if l.kind == procraft_engine::document::LayerKind::Mask || l.filter.is_some() {
                 return false;
             }
             let mut stack = l.live_adjustment_stack();

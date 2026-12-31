@@ -262,10 +262,16 @@ impl CanvasSession {
         }
         // what it set going stops, and the step under way closes
         st.liquify.halt();
+        let had_open = st.liquify_steps.open.is_some();
         st.close_liquify_step();
-        st.flush();
+        let defer_to_render_thread = st.frames_drawn();
+        if !defer_to_render_thread {
+            st.flush();
+        }
         // the oldest steps the field let go (they held too much) are gone here too
-        if let Some(canvas) = st.canvas.as_ref() {
+        if (!defer_to_render_thread || (!had_open && st.canvas.as_ref().is_some_and(|c| !c.changes_queued())))
+            && let Some(canvas) = st.canvas.as_ref()
+        {
             let (kept, _) = canvas.liquify_steps();
             let s = &mut st.liquify_steps;
             let over = s.undo.len().saturating_sub(kept);
@@ -287,7 +293,9 @@ impl CanvasSession {
                 }
             }
             st.show_liquify_amount(if undo { step.before } else { step.after });
-            st.flush();
+            if !defer_to_render_thread {
+                st.flush();
+            }
             st.revision += 1;
             self.shared.frame(st);
             return Some(Some(step.name.to_owned()));

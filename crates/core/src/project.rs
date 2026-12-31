@@ -591,7 +591,7 @@ pub(crate) struct Saved {
     pub(crate) layer_data: std::collections::HashMap<LayerId, u64>,
     /// The folder it was opened from or last saved into, the count of saves that changed it there
     /// ([`ArtworkFile::changes`]) and the session's edits as of then.
-    changed: Option<(PathBuf, u64, u64)>,
+    pub(crate) changed: Option<(PathBuf, u64, u64)>,
 }
 
 impl Saved {
@@ -1471,7 +1471,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     if let Some(history) = &history {
         let path = dir.join(history_file::FILE);
         let save = crate::gallery::fresh_name();
-        match stage_beside(&path, |p| history_file::write(p, &save, history)) {
+        match stage_beside(&path, |p| history_file::write_with_doc(p, &save, history, Some(&file.document))) {
             Ok(tmp) => {
                 staged.push((tmp, path));
                 file.history = Some(save);
@@ -1852,7 +1852,7 @@ impl CanvasSession {
             .map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
         let file: ArtworkFile =
             serde_json::from_str(&text).map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
-        let history = file.history.as_deref().and_then(|save| history_file::read(&dir, save));
+        let deferred_save = file.history.clone();
         if file.format != FORMAT || file.version > VERSION {
             return Err(MobileError::File {
                 reason: format!("not an artwork this version can open ({} {})", file.format, file.version),
@@ -1930,8 +1930,7 @@ impl CanvasSession {
             })
             .collect();
         {
-            let steps = history.as_ref().map_or(0, ProjectHistory::steps_made);
-            let edits = session.edits().wrapping_add(steps);
+            let edits = session.edits();
             let mut saving = session.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saving.opened(&dir);
             saving.changed = Some((dir.clone(), changes, edits));
@@ -1945,7 +1944,7 @@ impl CanvasSession {
             st.open_mark = open_mark;
             st.pending_pixels = pngs;
             st.pending_stores = stores;
-            st.opened_history = history.map(Arc::new);
+            st.opened_history = None;
             st.opened_thumbnails = thumbnails;
             st.layer_data_unread.extend(data_unread);
             st.info = file.info;
@@ -1962,6 +1961,10 @@ impl CanvasSession {
                 data: fs::read(dir.join(PLUGIN_DATA)).ok(),
                 layer: file.plugin_layer,
             });
+            if let Some(save) = deferred_save {
+                let def = crate::DeferredHistory::spawn(dir.clone(), save, Arc::downgrade(&session.shared));
+                st.deferred_history = Some(def);
+            }
         }
         Ok(session)
     }
@@ -2209,14 +2212,10 @@ impl CanvasSession {
             st.reference_picture = imported.reference_picture.map(|(png, turn)| {
                 Arc::new(crate::reference_window::kept_picture(crate::reference_window::upright(png, turn)))
             });
-            if let Some(bytes) = imported.history_json {
-                #[derive(serde::Deserialize)]
-                struct ReadHist {
-                    history: ProjectHistory,
-                }
-                if let Ok(parsed) = serde_json::from_slice::<ReadHist>(&bytes) {
-                    st.opened_history = Some(Arc::new(parsed.history));
-                }
+            if let Some(bytes) = imported.history_json
+                && let Ok((_, parsed)) = history_file::read_bytes(&bytes)
+            {
+                st.opened_history = Some(Arc::new(parsed));
             }
         }
         Ok(session)
@@ -2241,6 +2240,10 @@ pub(crate) fn file_said(path: &str) -> String {
 impl CanvasSession {
     /// [`CanvasSession::save`].
     fn save_into(&self, dir: &Path) -> Result<(), MobileError> {
+        let wait_def = self.shared.lock().deferred_history.clone();
+        if let Some(def) = wait_def {
+            def.wait_ms(if cfg!(test) { 2000 } else { 600 });
+        }
         // a time-lapse frame asked for and not taken yet (the frames stopped), and those on their
         // way to the disk, kept first: the app may make a video of them next
         self.keep_time_lapse();
@@ -3269,8 +3272,109 @@ pub(crate) fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8], icc: 
 /// under its paint and the clear columns right of it, and an empty one next to none: a whole clear
 /// layer of a 2732 × 2048 canvas took 114 KB, as the fast PNG packing spends bits on every run of
 /// 258 clear bytes. Lossless: what is left out is all zeros, which is what opening fills in.
-pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), MobileError> {
-    // pixels of another size would be written with the wrong rows (#485): refused
+/// Tightest 4-sided bounding box `(x0, y0, w, h)` covering every non-zero byte of `rgba` (at least `1 × 1`).
+pub(crate) fn painted_rect(rgba: &[u8], width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let row = (width as usize * 4).max(1);
+    let mut top: Option<usize> = None;
+    let mut bottom: usize = 0;
+    let mut left: usize = usize::MAX;
+    let mut right: usize = 0;
+    for (y, line) in rgba.chunks_exact(row).enumerate().take(height as usize) {
+        let Some(first_nz) = line.iter().position(|&v| v != 0) else { continue };
+        let last_nz = line.iter().rposition(|&v| v != 0).unwrap_or(first_nz);
+        if top.is_none() {
+            top = Some(y);
+        }
+        bottom = y;
+        let lx = first_nz / 4;
+        let rx = last_nz / 4;
+        if lx < left {
+            left = lx;
+        }
+        if rx > right {
+            right = rx;
+        }
+    }
+    let Some(y0) = top else { return (0, 0, 1, 1) };
+    let x0 = u32::try_from(left).unwrap_or(0).min(width.saturating_sub(1));
+    let y0 = u32::try_from(y0).unwrap_or(0).min(height.saturating_sub(1));
+    let w = u32::try_from(right.saturating_sub(left) + 1).unwrap_or(width).clamp(1, width.saturating_sub(x0).max(1));
+    let h = u32::try_from(bottom.saturating_sub(y0 as usize) + 1)
+        .unwrap_or(height)
+        .clamp(1, height.saturating_sub(y0).max(1));
+    (x0, y0, w, h)
+}
+
+fn encode_compact_layer_png(
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    compression: png::Compression,
+) -> Result<Vec<u8>, MobileError> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut all_gray = true;
+    let mut all_opaque = true;
+    for &[r, g, b, a] in pixels {
+        if r != g || g != b {
+            all_gray = false;
+        }
+        if a != 255 {
+            all_opaque = false;
+        }
+        if !all_gray && !all_opaque {
+            break;
+        }
+    }
+    let packed: Vec<u8>;
+    let (color_type, data) = match (all_gray, all_opaque) {
+        (true, true) => {
+            packed = pixels.iter().map(|&[r, ..]| r).collect();
+            (png::ColorType::Grayscale, packed.as_slice())
+        }
+        (true, false) => {
+            packed = pixels.iter().flat_map(|&[r, _, _, a]| [r, a]).collect();
+            (png::ColorType::GrayscaleAlpha, packed.as_slice())
+        }
+        (false, true) => {
+            packed = pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+            (png::ColorType::Rgb, packed.as_slice())
+        }
+        (false, false) => (png::ColorType::Rgba, rgba),
+    };
+    let mut out = Vec::new();
+    let mut info = png::Info::with_size(w, h);
+    info.color_type = color_type;
+    info.bit_depth = png::BitDepth::Eight;
+    {
+        let mut encoder =
+            png::Encoder::with_info(&mut out, info).map_err(|e| file_error(crate::message!("saving"), e))?;
+        encoder.set_compression(compression);
+        let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
+        if (x0 > 0 || y0 > 0)
+            && let (Ok(ox), Ok(oy)) = (i32::try_from(x0), i32::try_from(y0))
+        {
+            let xb = ox.to_be_bytes();
+            let yb = oy.to_be_bytes();
+            let offs = [xb[0], xb[1], xb[2], xb[3], yb[0], yb[1], yb[2], yb[3], 0u8];
+            writer
+                .write_chunk(png::chunk::ChunkType(*b"oFFs"), &offs)
+                .map_err(|e| file_error(crate::message!("saving"), e))?;
+        }
+        writer.write_image_data(data).map_err(|e| file_error(crate::message!("saving"), e))?;
+        writer.finish().map_err(|e| file_error(crate::message!("saving"), e))?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_layer_file_with_level(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    compression: png::Compression,
+) -> Result<(), MobileError> {
     let expected = width as usize * height as usize * 4;
     if rgba.len() != expected {
         return Err(file_error(
@@ -3278,18 +3382,32 @@ pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]
             crate::trf("{0} bytes for {1} × {2} pixels", &[("0", &rgba.len()), ("1", &width), ("2", &height)]),
         ));
     }
-    let (w, h) = painted_extent(rgba, width, height);
-    if (w, h) == (width, height) {
-        return write_png(path, width, height, rgba, &[]);
-    }
-    let (row, kept) = (width as usize * 4, w as usize * 4);
-    let mut part = Vec::with_capacity(kept * h as usize);
-    for line in rgba.chunks_exact(row).take(h as usize) {
-        part.extend_from_slice(line.get(..kept).unwrap_or(line));
-    }
-    // (a clear layer: one clear pixel)
-    part.resize(kept * h as usize, 0);
-    write_png(path, w, h, &part, &[])
+    let (x0, y0, w, h) = painted_rect(rgba, width, height);
+    let bytes = if (x0, y0, w, h) == (0, 0, width, height) {
+        encode_compact_layer_png(0, 0, width, height, rgba, compression)?
+    } else {
+        let row = width as usize * 4;
+        let start_b = x0 as usize * 4;
+        let kept_b = w as usize * 4;
+        let end_b = start_b.saturating_add(kept_b);
+        let mut part = Vec::with_capacity(kept_b.saturating_mul(h as usize));
+        for line in rgba.chunks_exact(row).skip(y0 as usize).take(h as usize) {
+            if let Some(seg) = line.get(start_b..end_b) {
+                part.extend_from_slice(seg);
+            } else {
+                let avail = line.get(start_b..).unwrap_or(&[]);
+                part.extend_from_slice(avail);
+                part.resize(part.len() + kept_b.saturating_sub(avail.len()), 0);
+            }
+        }
+        part.resize(kept_b.saturating_mul(h as usize), 0);
+        encode_compact_layer_png(x0, y0, w, h, &part, compression)?
+    };
+    crate::storage::write(path, bytes).map_err(|e| file_error(crate::message!("saving"), e))
+}
+
+pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), MobileError> {
+    write_layer_file_with_level(path, width, height, rgba, png::Compression::Balanced)
 }
 
 /// [`write_layer_file`], then the file read back from the storage and its pixels checked against
@@ -3617,45 +3735,125 @@ fn decode_png(from: impl std::io::BufRead + std::io::Seek, width: u32, height: u
 
 /// As [`decode_png`]; `fit`, a PNG of another size is taken from its top left corner into
 /// `width` × `height` (cut, or clear where it is smaller).
+/// Reads the PNG ancillary `oFFs` chunk (pixel unit = 0) if present before `IDAT`, then seeks back.
+fn read_png_pixel_offset(from: &mut (impl std::io::BufRead + std::io::Seek)) -> (u32, u32) {
+    let Ok(start) = from.stream_position() else { return (0, 0) };
+    let mut found = (0u32, 0u32);
+    let mut sig = [0u8; 8];
+    if from.read_exact(&mut sig).is_ok() && sig == [137, 80, 78, 71, 13, 10, 26, 10] {
+        for _ in 0..64 {
+            let mut hdr = [0u8; 8];
+            if from.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let ctype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+            if &ctype == b"IDAT" || &ctype == b"IEND" {
+                break;
+            }
+            if &ctype == b"oFFs" && len == 9 {
+                let mut payload = [0u8; 9];
+                if from.read_exact(&mut payload).is_ok() && payload[8] == 0 {
+                    let ox = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    let oy = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                    if ox >= 0 && oy >= 0 {
+                        found = (ox as u32, oy as u32);
+                    }
+                }
+                break;
+            }
+            if from.seek(std::io::SeekFrom::Current(i64::from(len) + 4)).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = from.seek(std::io::SeekFrom::Start(start));
+    found
+}
+
+fn expand_png_row_to_rgba(color: png::ColorType, src: &[u8], dst: &mut [u8]) {
+    match color {
+        png::ColorType::Rgba => {
+            for (to, from) in dst.iter_mut().zip(src.iter()) {
+                *to = *from;
+            }
+        }
+        png::ColorType::Rgb => {
+            let (spx, _) = src.as_chunks::<3>();
+            let (dpx, _) = dst.as_chunks_mut::<4>();
+            for (to, &[r, g, b]) in dpx.iter_mut().zip(spx.iter()) {
+                *to = [r, g, b, 255];
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let (spx, _) = src.as_chunks::<2>();
+            let (dpx, _) = dst.as_chunks_mut::<4>();
+            for (to, &[g, a]) in dpx.iter_mut().zip(spx.iter()) {
+                *to = [g, g, g, a];
+            }
+        }
+        png::ColorType::Grayscale => {
+            let (dpx, _) = dst.as_chunks_mut::<4>();
+            for (to, &g) in dpx.iter_mut().zip(src.iter()) {
+                *to = [g, g, g, 255];
+            }
+        }
+        _ => {}
+    }
+}
+
 fn decode_png_into(
-    from: impl std::io::BufRead + std::io::Seek,
+    mut from: impl std::io::BufRead + std::io::Seek,
     width: u32,
     height: u32,
     fit: bool,
 ) -> Result<Vec<u8>, MobileError> {
+    let (ox, oy) = if fit { read_png_pixel_offset(&mut from) } else { (0, 0) };
     let decoder = png::Decoder::new(from);
     let mut reader = decoder.read_info().map_err(|e| file_error(crate::message!("opening a layer"), e))?;
     let (color, depth) = reader.output_color_type();
     let (w, h, interlaced) = (reader.info().width, reader.info().height, reader.info().interlaced);
-    let sized = w == width && h == height;
-    if (!sized && !fit) || color != png::ColorType::Rgba || depth != png::BitDepth::Eight {
+    let bpp = match color {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Grayscale => 1usize,
+        _ => return Err(file_error(crate::message!("opening a layer"), format!("{w}×{h} {color:?}"))),
+    };
+    let sized = w == width && h == height && ox == 0 && oy == 0;
+    if (!sized && !fit) || depth != png::BitDepth::Eight {
         return Err(file_error(crate::message!("opening a layer"), format!("{w}×{h} {color:?}")));
     }
-    // (a smaller one is how a save leaves out the clear rows and columns at a layer's bottom and
-    // right, see `write_layer_file`; a larger one is a crop's save cut short)
-    if w > width || h > height {
-        log::warn!("a layer of {w}×{h} opened into {width}×{height}, from its top left");
+    if ox.saturating_add(w) > width || oy.saturating_add(h) > height {
+        log::warn!("a layer of {w}×{h} at ({ox},{oy}) opened into {width}×{height}");
     }
     let line = width as usize * 4;
+    let x_byte = ox as usize * 4;
     let mut buf = vec![0; line * height as usize];
     if interlaced {
         // not one of ours: whole or not at all
-        let mut whole = vec![0; w as usize * 4 * h as usize];
+        let src_line = w as usize * bpp;
+        let mut whole = vec![0; src_line * h as usize];
         reader.next_frame(&mut whole).map_err(|e| file_error(crate::message!("opening a layer"), e))?;
-        for (row, from) in buf.chunks_mut(line).zip(whole.chunks(w as usize * 4)) {
-            for (to, from) in row.iter_mut().zip(from) {
-                *to = *from;
+        for (row, src_row) in buf.chunks_mut(line).skip(oy as usize).zip(whole.chunks(src_line)) {
+            if let Some(dst_slice) = row.get_mut(x_byte..) {
+                expand_png_row_to_rgba(color, src_row, dst_slice);
             }
         }
         return Ok(buf);
     }
     // row by row: one damaged part way keeps the rows before the damage (the rest clear) rather
     // than the whole layer being lost
-    for (y, row) in buf.chunks_mut(line).enumerate().take(h as usize) {
+    for y in 0..h as usize {
         match reader.next_row() {
             Ok(Some(read)) => {
-                for (to, from) in row.iter_mut().zip(read.data()) {
-                    *to = *from;
+                let dst_y = (oy as usize).saturating_add(y);
+                let row_start = dst_y.saturating_mul(line);
+                if dst_y < height as usize
+                    && let Some(row) = buf.get_mut(row_start..row_start + line)
+                    && let Some(dst_slice) = row.get_mut(x_byte..)
+                {
+                    expand_png_row_to_rgba(color, read.data(), dst_slice);
                 }
             }
             Ok(None) => break,
@@ -4636,34 +4834,55 @@ mod slow_save_tests {
 
 /// Losslessly re-crops (painted_extent) and re-compresses (Balanced PNG) all layer PNGs in `dir`.
 /// Returns total bytes saved.
-#[uniffi::export]
-pub fn optimize_artwork_storage(dir: String) -> u64 {
-    let dir = PathBuf::from(dir);
+fn optimize_single_artwork_dir(dir: &Path) -> u64 {
     let Ok(text) = fs::read_to_string(dir.join("artwork.json")) else { return 0 };
     let Ok(file) = serde_json::from_str::<ArtworkFile>(&text) else { return 0 };
     let w = file.document.width();
     let h = file.document.height();
     let mut saved: u64 = 0;
     for id in file.document.pixel_layer_ids() {
-        let path = layer_path(&dir, id);
+        let path = layer_path(dir, id);
         let Ok(meta) = fs::metadata(&path) else { continue };
         let old_len = meta.len();
-        if old_len <= 256 {
+        if old_len <= 128 {
             continue;
         }
         let Ok(f) = fs::File::open(&path) else { continue };
         let Ok(rgba) = decode_png_into(BufReader::new(f), w, h, true) else { continue };
         let hash = pixels_hash(&rgba);
         let tmp = path.with_extension("opt.tmp");
-        if write_layer_checked(&tmp, w, h, &rgba, hash).is_ok() {
-            if let Ok(new_meta) = fs::metadata(&tmp)
-                && new_meta.len() < old_len
-                && fs::rename(&tmp, &path).is_ok()
-            {
-                saved = saved.saturating_add(old_len - new_meta.len());
-                continue;
+        let packed_ok = write_layer_file_with_level(&tmp, w, h, &rgba, png::Compression::High).is_ok();
+        let verified_ok = packed_ok
+            && fs::File::open(&tmp)
+                .ok()
+                .and_then(|rf| decode_png_into(BufReader::new(rf), w, h, true).ok())
+                .is_some_and(|back| pixels_hash(&back) == hash);
+        if verified_ok
+            && let Ok(new_meta) = fs::metadata(&tmp)
+            && new_meta.len() < old_len
+            && fs::rename(&tmp, &path).is_ok()
+        {
+            crate::disk_cache::refresh_layer_if_cached(dir, id, w, h, hash, &rgba, &path);
+            saved = saved.saturating_add(old_len - new_meta.len());
+            continue;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    saved = saved.saturating_add(history_file::optimize_file(dir, Some(&file.document)));
+    saved
+}
+
+#[uniffi::export]
+pub fn optimize_artwork_storage(dir: String) -> u64 {
+    let root = PathBuf::from(dir);
+    let mut saved = optimize_single_artwork_dir(&root);
+    let boards_dir = root.join("boards");
+    if let Ok(entries) = fs::read_dir(boards_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                saved = saved.saturating_add(optimize_single_artwork_dir(&p));
             }
-            let _ = fs::remove_file(&tmp);
         }
     }
     saved

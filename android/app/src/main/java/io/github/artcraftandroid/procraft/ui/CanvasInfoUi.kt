@@ -99,7 +99,7 @@ private val SignClear get() = if (Pc.light) Color(0xFF393939) else PhotoGlyph
 /** The pages by icon and name on a card headed "Canvas Info" (a wide screen's), as the brush studio's. */
 @Composable
 private fun InfoPagesCard(page: Int, onPage: (Int) -> Unit) {
-    val shape = RoundedCornerShape(20.dp)
+    val shape = SmoothRoundedCornerShape(20.dp)
     Column(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(320.dp).fillMaxHeight().clip(shape).background(RailFill).border(1.dp, CardEdge, shape)) {
         Text(tr("Canvas Info"), color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
         Column(Modifier.padding(start = 8.dp, end = 8.dp, top = 17.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -353,7 +353,7 @@ private fun CapsuleText(label: String, onClick: () -> Unit) {
 @Composable
 private fun ProfileRows(names: List<String>, picked: String?, onPick: (String) -> Unit) {
     // the profile picked to change to fills its row blue; the current one is not marked
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(CardCorner)).background(CardFill)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(CardCorner)).background(CardFill)) {
         names.forEachIndexed { i, name ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(2.dp).background(ScreenFill))
             val on = name == picked
@@ -370,7 +370,7 @@ private fun ProfileRows(names: List<String>, picked: String?, onPick: (String) -
 /** Rows of a name and its value in a rounded card, a line between. */
 @Composable
 private fun Rows(rows: List<Pair<String, String>>, tall: Int = 50) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(CardCorner)).background(CardFill)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(CardCorner)).background(CardFill)) {
         rows.forEachIndexed { i, (label, value) ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(ScreenFill))
             Row(Modifier.fillMaxWidth().height(tall.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -397,7 +397,7 @@ internal fun AboutCard(
         Modifier
             .fillMaxWidth()
             .height(if (onUseAsDefault != null) 334.dp else 300.dp)
-            .clip(RoundedCornerShape(CardCorner))
+            .clip(SmoothRoundedCornerShape(CardCorner))
             .background(CardFill),
     ) {
         Box(
@@ -463,7 +463,7 @@ internal fun AboutCard(
             }
         }
         if (onUseAsDefault != null) {
-            val btnShape = RoundedCornerShape(10.dp)
+            val btnShape = SmoothRoundedCornerShape(10.dp)
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)
@@ -515,25 +515,29 @@ internal fun DefaultSignatureDialog(vm: CanvasViewModel, onDismiss: () -> Unit) 
         }
     }
     BackHandler { onDismiss() }
+    val galleryGlass = LocalGalleryGlassBackdrop.current
+    val useGalleryGlass = !Pc.disableLiquidGlass && galleryGlass != null
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color(0x66000000))
+            .background(if (useGalleryGlass) (if (Pc.light) Color(0x28000000) else Color(0x52000000)) else Color(0x66000000))
             .pointerInput(Unit) { detectTapGestures { onDismiss() } },
         contentAlignment = Alignment.Center,
     ) {
-        val cardShape = RoundedCornerShape(CardCorner)
-        Column(
-            Modifier
-                .widthIn(max = 560.dp)
-                .fillMaxWidth(0.92f)
-                .wrapContentHeight()
-                .clip(cardShape)
-                .background(ScreenFill)
-                .border(1.dp, CardEdge, cardShape)
-                .pointerInput(Unit) { detectTapGestures { } }
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-        ) {
+        val cardShape = SmoothRoundedCornerShape(28.dp)
+        val innerContent: @Composable () -> Unit = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (useGalleryGlass) {
+                            Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x34101218))
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+            ) {
             Row(
                 Modifier.fillMaxWidth().height(45.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -543,8 +547,7 @@ internal fun DefaultSignatureDialog(vm: CanvasViewModel, onDismiss: () -> Unit) 
                     Modifier
                         .height(45.dp)
                         .clip(CircleShape)
-                        .background(CapsuleFill)
-                        .border(1.dp, CapsuleEdge, CircleShape),
+                        .background(CapsuleFill),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CapsuleText(tr("Cancel")) { onDismiss() }
@@ -603,7 +606,7 @@ internal fun DefaultSignatureDialog(vm: CanvasViewModel, onDismiss: () -> Unit) 
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(SmoothRoundedCornerShape(8.dp))
                             .clickable {
                                 author = ""
                                 photo = null
@@ -614,6 +617,25 @@ internal fun DefaultSignatureDialog(vm: CanvasViewModel, onDismiss: () -> Unit) 
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
+            }
+        }
+        }
+        val frameMod = Modifier
+            .widthIn(max = 560.dp)
+            .fillMaxWidth(0.92f)
+            .wrapContentHeight()
+            .pointerInput(Unit) { detectTapGestures { } }
+        if (useGalleryGlass) {
+            GalleryLiquidGlassSurface(
+                corner = 28.dp,
+                galleryLayer = galleryGlass!!.layer,
+                galleryOrigin = { galleryGlass.originProvider() },
+                scrollTick = { galleryGlass.scrollTickProvider() },
+                modifier = frameMod,
+            ) { innerContent() }
+        } else {
+            Box(frameMod.clip(cardShape).background(ScreenFill)) {
+                innerContent()
             }
         }
     }

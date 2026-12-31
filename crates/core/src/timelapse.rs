@@ -35,14 +35,14 @@ pub(crate) const KEEP_MOST: std::time::Duration = std::time::Duration::from_secs
 /// The most frames taken that wait to be kept (see [`FrameKeeper::keep`]): far more than strokes
 /// one after another leave waiting, each at most a picture of [`FRAME_SIDE`] square on its way back.
 pub(crate) const WAITING_MOST: usize = 16;
-const JPEG_QUALITY: u8 = 85;
+const JPEG_QUALITY: u8 = 78;
 /// A package's videos are made again as one rather than be more than this (while every frame is
 /// still a picture to make them of).
 const MOST_SEGMENTS: usize = 32;
 /// The frames kept as pictures after the last video at which they are made into one more while the
 /// artwork is open ([`TimeLapse::pack_due`]): ten seconds of the video, some 60 MB of pictures at
 /// most waiting on the storage, where a long session's thousands piled up until it was shared.
-pub(crate) const PACK_AT: u32 = 300;
+pub(crate) const PACK_AT: u32 = 90;
 
 /// The layout of a time-lapse's folder, as `version` in its note of videos (`segments.json`):
 /// - 1 (no `version`; every release to 0.0.6): the frames as `frame-000000.jpg` on, `settings.json`,

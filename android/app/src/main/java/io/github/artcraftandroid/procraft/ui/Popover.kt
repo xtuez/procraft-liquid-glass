@@ -1,4 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.nativeCanvas
 
 import android.graphics.BlurMaskFilter
@@ -63,6 +66,8 @@ class Backdrops(private val send: (List<Float>, List<Float>) -> Unit) {
 
     private val regions = LinkedHashMap<Any, FloatArray>()
     private val windows = LinkedHashMap<Any, FloatArray>()
+    private var batchDepth = 0
+    private var batchDirty = false
     var version by androidx.compose.runtime.mutableIntStateOf(0)
         private set
 
@@ -77,18 +82,40 @@ class Backdrops(private val send: (List<Float>, List<Float>) -> Unit) {
 
     fun resend() = sendAll()
 
+    fun batch(block: () -> Unit) {
+        batchDepth++
+        try {
+            block()
+        } finally {
+            batchDepth--
+            if (batchDepth == 0 && batchDirty) {
+                batchDirty = false
+                version++
+                sendAll()
+            }
+        }
+    }
+
     fun put(key: Any, region: FloatArray, window: Boolean = false) {
         val into = if (window) windows else regions
         if (into[key]?.contentEquals(region) == true) return
         into[key] = region
-        version++
-        sendAll()
+        if (batchDepth > 0) {
+            batchDirty = true
+        } else {
+            version++
+            sendAll()
+        }
     }
 
     fun remove(key: Any) {
         if (regions.remove(key) == null && windows.remove(key) == null) return
-        version++
-        sendAll()
+        if (batchDepth > 0) {
+            batchDirty = true
+        } else {
+            version++
+            sendAll()
+        }
     }
 }
 
@@ -120,6 +147,8 @@ data class BarGlass(
 fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
     if (Pc.disableLiquidGlass || LocalSolidPanels.current) return Modifier
     val backdrops = LocalBackdrops.current ?: return Modifier
+    val morphHost = LocalLiquidMorphHost.current
+    val anchorOwnerId = LocalMorphAnchorId.current
     val key = remember { Any() }
     val density = LocalDensity.current
     // the blur grows and fades with the panel — pushed synchronously on layout for zero-frame delay
@@ -128,46 +157,111 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
     val glassNow = androidx.compose.runtime.rememberUpdatedState(glass)
     val boxRef = remember { arrayOfNulls<FloatArray>(1) }
     val screenRectRef = remember { arrayOfNulls<Rect>(1) }
+    val barHiddenByMorph = remember { booleanArrayOf(false) }
     val cornerPx = with(density) { corner.toPx() }
 
+    fun staticRegionFor(alpha: Float): FloatArray? {
+        val b = boxRef[0] ?: return null
+        val curLook = lookNow.value
+        val curGlass = glassNow.value
+        val (x0, y0, x1, y1, cPx) = b
+        val (px, py) = curLook.pivot.x to curLook.pivot.y
+        val sx = curLook.scaleX
+        val sy = curLook.scaleY
+        val dx = curGlass.moved.x
+        val dy = curGlass.moved.y
+        val rx0 = px + (x0 + dx - px) * sx + curLook.shift.x
+        val ry0 = py + (y0 + dy - py) * sy + curLook.shift.y
+        val rx1 = px + (x1 + dx - px) * sx + curLook.shift.x
+        val ry1 = py + (y1 + dy - py) * sy + curLook.shift.y
+        val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
+        return floatArrayOf(rx0, ry0, rx1, ry1, (cPx * minOf(sx, sy)).coerceIn(0f, maxR), alpha)
+    }
+
     fun pushFrostNow() {
+        if (barHiddenByMorph[0]) return
         val curLook = lookNow.value
         val curGlass = glassNow.value
         val effAlpha = curLook.alpha * curGlass.shown
-        if (effAlpha <= 0.001f) {
-            backdrops.remove(key)
+        val morph = curLook.morph
+        val aid = morph?.anchorId
+        if (effAlpha <= 0.001f || (morph != null && !morph.visible)) {
+            if (aid != null && morphHost != null && !morphHost.isExpanding(aid)) {
+                backdrops.batch {
+                    morphHost.restoreBarBackdrop(aid)
+                    backdrops.remove(key)
+                }
+            } else {
+                backdrops.remove(key)
+            }
             return
         }
-        val morph = curLook.morph
         val sRect = screenRectRef[0]
         if (morph != null && !morph.isSettled && sRect != null) {
-            val region = morph.projectBackdrop(
-                targetScreenRect = sRect,
-                targetCornerPx = cornerPx,
-                density = density.density,
-                backdrops = backdrops,
-                alpha = effAlpha,
-            )
-            backdrops.put(key, region, curGlass.window)
+            val f = morph.syncRustGeometry(sRect, cornerPx, density.density)
+            val morphAlpha = (effAlpha * f.glassAlpha * morph.alphaOverride).coerceIn(0f, 1f)
+            if (!f.visible || morphAlpha <= 0.001f) {
+                if (aid != null && morphHost != null && !morphHost.isExpanding(aid)) {
+                    backdrops.batch {
+                        morphHost.restoreBarBackdrop(aid)
+                        backdrops.remove(key)
+                    }
+                } else {
+                    backdrops.remove(key)
+                }
+                return
+            }
+            val w = (f.right - f.left).coerceAtLeast(1f)
+            val h = (f.bottom - f.top).coerceAtLeast(1f)
+            val tl = backdrops.onCanvas(Offset(f.left, f.top))
+            val region = floatArrayOf(tl.x, tl.y, tl.x + w, tl.y + h, f.cornerPx, morphAlpha)
+            if (aid != null && morphHost != null && morphAlpha >= 0.98f) {
+                backdrops.batch {
+                    morphHost.hideBarBackdrop(aid)
+                    backdrops.put(key, region, curGlass.window)
+                }
+            } else {
+                backdrops.put(key, region, curGlass.window)
+            }
             return
         }
-        boxRef[0]?.let { (x0, y0, x1, y1, cPx) ->
-            val (px, py) = curLook.pivot.x to curLook.pivot.y
-            val sx = curLook.scaleX
-            val sy = curLook.scaleY
-            val dx = curGlass.moved.x
-            val dy = curGlass.moved.y
-            val rx0 = px + (x0 + dx - px) * sx + curLook.shift.x
-            val ry0 = py + (y0 + dy - py) * sy + curLook.shift.y
-            val rx1 = px + (x1 + dx - px) * sx + curLook.shift.x
-            val ry1 = py + (y1 + dy - py) * sy + curLook.shift.y
-            val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
-            val region = floatArrayOf(rx0, ry0, rx1, ry1, (cPx * minOf(sx, sy)).coerceIn(0f, maxR), effAlpha)
+        staticRegionFor(effAlpha)?.let { region ->
             backdrops.put(key, region, curGlass.window)
         }
     }
 
-    DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
+    if (anchorOwnerId != null && morphHost != null) {
+        SideEffect {
+            morphHost.registerBarBackdropCallbacks(
+                id = anchorOwnerId,
+                onRestore = {
+                    barHiddenByMorph[0] = false
+                    staticRegionFor(1f)?.let { backdrops.put(key, it, glassNow.value.window) }
+                },
+                onHide = {
+                    barHiddenByMorph[0] = true
+                    backdrops.remove(key)
+                },
+            )
+        }
+        DisposableEffect(morphHost, anchorOwnerId) {
+            onDispose { morphHost.unregisterBarBackdropCallbacks(anchorOwnerId) }
+        }
+    }
+
+    DisposableEffect(backdrops) {
+        onDispose {
+            val aid = lookNow.value.morph?.anchorId
+            if (aid != null && morphHost != null && !morphHost.isExpanding(aid)) {
+                backdrops.batch {
+                    morphHost.restoreBarBackdrop(aid)
+                    backdrops.remove(key)
+                }
+            } else {
+                backdrops.remove(key)
+            }
+        }
+    }
     SideEffect { pushFrostNow() }
     return Modifier.onGloballyPositioned { c ->
         val drawn = c.boundsInWindow()
@@ -296,6 +390,7 @@ private fun PopoverBody(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val backdrops = LocalBackdrops.current.takeIf { fill == null && Pc.PopoverFrost.alpha < 1f }
+    val morphHost = LocalLiquidMorphHost.current
     // frosted; a floating window, which may lie over the bars and other windows (only the canvas
     // blurs behind the frost), solid so what is under it doesn't read through
     val solid = window || LocalSolidPanels.current
@@ -341,12 +436,20 @@ private fun PopoverBody(
     fun pushBodyBackdropNow() {
         val bd = backdrops ?: return
         val curLook = lookNow.value
-        if (curLook.alpha <= 0.001f) {
+        val morph = curLook.morph
+        val aid = morph?.anchorId
+        if (curLook.alpha <= 0.001f || (morph != null && !morph.visible)) {
             baseBackdropRef[0] = null
-            bd.remove(key)
+            if (aid != null && morphHost != null && !morphHost.isExpanding(aid)) {
+                bd.batch {
+                    morphHost.restoreBarBackdrop(aid)
+                    bd.remove(key)
+                }
+            } else {
+                bd.remove(key)
+            }
             return
         }
-        val morph = curLook.morph
         if (morph != null && !morph.isSettled) {
             val effTarget = bodyScreenRectRef[0] ?: morph.anchor?.screenRect
             if (effTarget != null) {
@@ -358,7 +461,14 @@ private fun PopoverBody(
                     alpha = curLook.alpha,
                 )
                 baseBackdropRef[0] = region
-                bd.put(key, applyJellyBackdrop(region))
+                if (aid != null && morphHost != null && region[5] >= 0.98f) {
+                    bd.batch {
+                        morphHost.hideBarBackdrop(aid)
+                        bd.put(key, applyJellyBackdrop(region))
+                    }
+                } else {
+                    bd.put(key, applyJellyBackdrop(region))
+                }
                 return
             }
         }
@@ -374,14 +484,29 @@ private fun PopoverBody(
             val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
             val region = floatArrayOf(rx0, ry0, rx1, ry1, (base[4] * minOf(sx, sy)).coerceIn(0f, maxR), curLook.alpha)
             baseBackdropRef[0] = region
-            bd.put(key, applyJellyBackdrop(region))
+            if (aid != null && morphHost != null && curLook.alpha >= 0.98f) {
+                bd.batch {
+                    morphHost.hideBarBackdrop(aid)
+                    bd.put(key, applyJellyBackdrop(region))
+                }
+            } else {
+                bd.put(key, applyJellyBackdrop(region))
+            }
         }
     }
     if (backdrops != null) {
         DisposableEffect(backdrops) {
             onDispose {
                 baseBackdropRef[0] = null
-                backdrops.remove(key)
+                val aid = lookNow.value.morph?.anchorId
+                if (aid != null && morphHost != null && !morphHost.isExpanding(aid)) {
+                    backdrops.batch {
+                        morphHost.restoreBarBackdrop(aid)
+                        backdrops.remove(key)
+                    }
+                } else {
+                    backdrops.remove(key)
+                }
             }
         }
         SideEffect { pushBodyBackdropNow() }
@@ -472,8 +597,8 @@ private fun PopoverBody(
             }
             drawIntoCanvas { canvas ->
                 val shadow = Paint().apply {
-                    color = Pc.PopoverShadow.copy(alpha = Pc.PopoverShadow.alpha * (look.morph?.detailAlpha ?: 1f))
-                    asFrameworkPaint().maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
+                    color = Pc.PopoverShadow.copy(alpha = Pc.PopoverShadow.alpha * (look.morph?.let { m -> if (m.isSettled) 1f else if (!Pc.disableLiquidGlass) ((m.progress - 0.82f) / 0.18f).coerceIn(0f, 1f) else m.detailAlpha } ?: 1f))
+                    asFrameworkPaint().maskFilter = null
                 }
                 // only around the panel: none of it shows through
                 canvas.save()
@@ -492,12 +617,14 @@ private fun PopoverBody(
             ArrowSide.NONE -> Modifier
         }
         val contentAlpha = look.contentAlpha
+        val takesTouch = look.morph?.expanding != false
+        val pressMod = if (takesTouch) Modifier.takingItsPresses() else Modifier
         val colMod = if (morphing) {
-            inset.graphicsLayer { alpha = contentAlpha }.takingItsPresses()
+            inset.graphicsLayer { alpha = contentAlpha }.then(pressMod)
         } else if (contentAlpha < 0.999f) {
-            inset.clip(RoundedCornerShape(corner)).graphicsLayer { alpha = contentAlpha }.takingItsPresses()
+            inset.clip(SmoothRoundedCornerShape(corner)).graphicsLayer { alpha = contentAlpha }.then(pressMod)
         } else {
-            inset.clip(RoundedCornerShape(corner)).takingItsPresses()
+            inset.clip(SmoothRoundedCornerShape(corner)).then(pressMod)
         }
         Column(colMod, content = content)
     }
@@ -700,248 +827,135 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
     corner: androidx.compose.ui.unit.Dp = 20.dp,
     overPanel: Boolean = false,
 ): androidx.compose.ui.Modifier {
-    val shape = androidx.compose.foundation.shape.RoundedCornerShape(corner)
+    val shape = SmoothRoundedCornerShape(corner)
     if (Pc.disableLiquidGlass) {
         val fill = if (overPanel) Pc.GlassMenuOverPanel else Pc.MenuFill
         return this.clip(shape).drawBehind { drawRect(fill) }
     }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val activity = remember(context) { findActivity(context) }
-    val inMenuLayer = LocalInMenuLayer.current
+    // Pure Rust WGSL canvas glass + GPU GraphicsLayer panel blur (with HUD punch-out so sharp text never bleeds)
     val isLight = Pc.light
-    val useAgsl = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU && activity != null && !inMenuLayer
+    val hasCanvasBackdrop = LocalBackdrops.current != null
+    val insideHud = LocalInsideHudCapture.current
+    val composeBackdrop = if (overPanel && !insideHud && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+        LocalComposeBackdrop.current
+    } else {
+        null
+    }
+    val cutoutKey = remember { Any() }
+    val density = LocalDensity.current
+    val cornerPx = with(density) { corner.toPx() }
+    val look = LocalPanelLook.current
+    val lookNow = androidx.compose.runtime.rememberUpdatedState(look)
+    val posRef = remember { arrayOfNulls<Offset>(1) }
+    val winRectRef = remember { arrayOfNulls<Rect>(1) }
+    val screenRectRef = remember { arrayOfNulls<Rect>(1) }
 
-    var capture by remember { mutableStateOf<MenuBackdropCapture?>(null) }
-    var menuWinRect by remember { mutableStateOf<FloatArray?>(null) }
-    val lastKey = remember { arrayOf<String?>(null) }
-    val inFlight = remember { booleanArrayOf(false) }
-    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
-    val runtimeShader = remember {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            android.graphics.RuntimeShader(MENU_LIQUID_GLASS_AGSL)
-        } else {
-            null
+    fun pushCutoutNow() {
+        val cb = composeBackdrop ?: return
+        val curLook = lookNow.value
+        if (curLook.alpha < 0.35f) {
+            cb.removeCutout(cutoutKey)
+            return
+        }
+        val morph = curLook.morph
+        val wr = winRectRef[0]
+        val sr = screenRectRef[0]
+        if (morph != null && !morph.isSettled && wr != null && sr != null) {
+            val f = morph.computeScreenRect(sr, cornerPx, density.density)
+            val dx = wr.left - sr.left
+            val dy = wr.top - sr.top
+            cb.putCutout(cutoutKey, f.left + dx, f.top + dy, f.right + dx, f.bottom + dy, f.cornerPx)
+        } else if (wr != null) {
+            cb.putCutout(cutoutKey, wr.left, wr.top, wr.right, wr.bottom, cornerPx)
         }
     }
-    val shaderPaint = remember {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+    if (composeBackdrop != null) {
+        DisposableEffect(composeBackdrop) {
+            composeBackdrop.acquire()
+            onDispose {
+                composeBackdrop.removeCutout(cutoutKey)
+                composeBackdrop.release()
+            }
+        }
+        SideEffect { pushCutoutNow() }
     }
 
-    val pendingRect = remember { arrayOfNulls<FloatArray>(1) }
-    val captureMod = if (useAgsl && activity != null) {
-        androidx.compose.ui.Modifier.onGloballyPositioned { c ->
+    val menuBlurLayer = if (composeBackdrop != null) androidx.compose.ui.graphics.rememberGraphicsLayer() else null
+    val posMod = if (composeBackdrop != null) {
+        Modifier.onGloballyPositioned { c ->
             if (!c.isAttached) return@onGloballyPositioned
-            val drawn = c.boundsInWindow()
-            if (drawn.width < 2f || drawn.height < 2f) return@onGloballyPositioned
-            val rootOnScreen = c.positionOnScreen() - c.positionInWindow()
-            val screenLeft = rootOnScreen.x + drawn.left
-            val screenTop = rootOnScreen.y + drawn.top
-            val win = activity.window ?: return@onGloballyPositioned
-            val decor = win.decorView
-            if (decor.width <= 0 || decor.height <= 0 || decor.windowToken == null) return@onGloballyPositioned
-            val winLoc = IntArray(2)
-            decor.getLocationOnScreen(winLoc)
-            val left = screenLeft - winLoc[0]
-            val top = screenTop - winLoc[1]
-            val w = drawn.width
-            val h = drawn.height
-            menuWinRect = floatArrayOf(left, top, w, h)
-
-            fun requestComposite(rLeft: Float, rTop: Float, rW: Float, rH: Float) {
-                val key = "${(rLeft / 2f).toInt()},${(rTop / 2f).toInt()},${(rW / 2f).toInt()},${(rH / 2f).toInt()}"
-                if (key == lastKey[0]) return
-                if (inFlight[0]) {
-                    pendingRect[0] = floatArrayOf(rLeft, rTop, rW, rH)
-                    return
-                }
-                lastKey[0] = key
-                val d = decor.resources.displayMetrics.density
-                val pad = (32f * d).toInt()
-                val sx0 = (rLeft.toInt() - pad).coerceIn(0, decor.width - 1)
-                val sy0 = (rTop.toInt() - pad).coerceIn(0, decor.height - 1)
-                val sx1 = ((rLeft + rW).toInt() + pad).coerceIn(sx0 + 1, decor.width)
-                val sy1 = ((rTop + rH).toInt() + pad).coerceIn(sy0 + 1, decor.height)
-                val sw = sx1 - sx0
-                val sh = sy1 - sy0
-                if (sw < 2 || sh < 2) return
-
-                val bmpW = (sw * 0.5f).toInt().coerceAtLeast(2)
-                val bmpH = (sh * 0.5f).toInt().coerceAtLeast(2)
-                val blurRadius = if (overPanel) {
-                    (4.4f * d).toInt().coerceIn(5, 13)
-                } else {
-                    (3.4f * d).toInt().coerceIn(4, 10)
-                }
-
-                fun finishCapture(finalBmp: android.graphics.Bitmap?) {
-                    inFlight[0] = false
-                    if (finalBmp != null) {
-                        blurBackdropBitmap(finalBmp, blurRadius)
-                        val shdr = android.graphics.BitmapShader(
-                            finalBmp,
-                            android.graphics.Shader.TileMode.CLAMP,
-                            android.graphics.Shader.TileMode.CLAMP,
-                        )
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                            shdr.filterMode = android.graphics.BitmapShader.FILTER_MODE_LINEAR
-                        }
-                        capture = MenuBackdropCapture(finalBmp, shdr, sx0, sy0, sw, sh)
-                    }
-                    val next = pendingRect[0]
-                    if (next != null) {
-                        pendingRect[0] = null
-                        requestComposite(next[0], next[1], next[2], next[3])
-                    }
-                }
-
-                val sv = findSurfaceView(decor)
-                val bmpUi = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
-                inFlight[0] = true
-
-                if (sv != null) {
-                    val svLoc = IntArray(2)
-                    sv.getLocationOnScreen(svLoc)
-                    val svOffX = svLoc[0] - winLoc[0]
-                    val svOffY = svLoc[1] - winLoc[1]
-                    val svX0 = (sx0 - svOffX).coerceIn(0, sv.width - 1)
-                    val svY0 = (sy0 - svOffY).coerceIn(0, sv.height - 1)
-                    val svX1 = (sx1 - svOffX).coerceIn(svX0 + 1, sv.width)
-                    val svY1 = (sy1 - svOffY).coerceIn(svY0 + 1, sv.height)
-                    val svW = svX1 - svX0
-                    val svH = svY1 - svY0
-                    val bmpSv = android.graphics.Bitmap.createBitmap(
-                        (svW * 0.5f).toInt().coerceAtLeast(1),
-                        (svH * 0.5f).toInt().coerceAtLeast(1),
-                        android.graphics.Bitmap.Config.ARGB_8888,
-                    )
-                    runCatching {
-                        android.view.PixelCopy.request(
-                            sv,
-                            android.graphics.Rect(svX0, svY0, svX1, svY1),
-                            bmpSv,
-                            { svRes ->
-                                runCatching {
-                                    android.view.PixelCopy.request(
-                                        win,
-                                        android.graphics.Rect(sx0, sy0, sx1, sy1),
-                                        bmpUi,
-                                        { winRes ->
-                                            if (svRes == android.view.PixelCopy.SUCCESS && winRes == android.view.PixelCopy.SUCCESS) {
-                                                val bmpFinal = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
-                                                val canvas = android.graphics.Canvas(bmpFinal)
-                                                canvas.drawColor(if (isLight) 0xFFF0F0F0.toInt() else 0xFF141416.toInt())
-                                                val scX = bmpW.toFloat() / sw.coerceAtLeast(1)
-                                                val scY = bmpH.toFloat() / sh.coerceAtLeast(1)
-                                                val dst = android.graphics.RectF(
-                                                    (svX0 + svOffX - sx0) * scX,
-                                                    (svY0 + svOffY - sy0) * scY,
-                                                    (svX1 + svOffX - sx0) * scX,
-                                                    (svY1 + svOffY - sy0) * scY,
-                                                )
-                                                val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
-                                                canvas.drawBitmap(bmpSv, null, dst, p)
-                                                canvas.drawBitmap(bmpUi, 0f, 0f, null)
-                                                bmpSv.recycle()
-                                                bmpUi.recycle()
-                                                finishCapture(bmpFinal)
-                                            } else if (winRes == android.view.PixelCopy.SUCCESS) {
-                                                bmpSv.recycle()
-                                                finishCapture(bmpUi)
-                                            } else {
-                                                bmpSv.recycle()
-                                                bmpUi.recycle()
-                                                finishCapture(null)
-                                            }
-                                        },
-                                        mainHandler,
-                                    )
-                                }.onFailure {
-                                    bmpSv.recycle()
-                                    bmpUi.recycle()
-                                    finishCapture(null)
-                                }
-                            },
-                            mainHandler,
-                        )
-                    }.onFailure {
-                        bmpSv.recycle()
-                        bmpUi.recycle()
-                        finishCapture(null)
-                    }
-                } else {
-                    runCatching {
-                        android.view.PixelCopy.request(
-                            win,
-                            android.graphics.Rect(sx0, sy0, sx1, sy1),
-                            bmpUi,
-                            { winRes ->
-                                if (winRes == android.view.PixelCopy.SUCCESS) {
-                                    finishCapture(bmpUi)
-                                } else {
-                                    bmpUi.recycle()
-                                    finishCapture(null)
-                                }
-                            },
-                            mainHandler,
-                        )
-                    }.onFailure {
-                        bmpUi.recycle()
-                        finishCapture(null)
-                    }
-                }
-            }
-
-            requestComposite(left, top, w, h)
+            val pWin = c.positionInWindow()
+            val pScr = c.positionOnScreen()
+            posRef[0] = pWin
+            winRectRef[0] = Rect(pWin.x, pWin.y, pWin.x + c.size.width, pWin.y + c.size.height)
+            screenRectRef[0] = Rect(pScr.x, pScr.y, pScr.x + c.size.width, pScr.y + c.size.height)
+            pushCutoutNow()
         }
     } else {
-        androidx.compose.ui.Modifier
+        Modifier
+    }
+
+    val tint = when {
+        composeBackdrop != null -> if (isLight) Color(0x52F4F5F9) else Color(0x5A1A1C24)
+        hasCanvasBackdrop && overPanel -> if (isLight) Color(0x8AF0F1F6) else Color(0x8A1B1D24)
+        hasCanvasBackdrop -> if (isLight) Color(0x1CFFFFFF) else Color(0x22161820)
+        overPanel -> if (isLight) Color(0xDCF2F3F7) else Color(0xDC1E2028)
+        else -> if (isLight) Color(0xCCF5F6FA) else Color(0xCC1C1E26)
     }
     val sheen = androidx.compose.ui.graphics.Brush.linearGradient(
         listOf(
-            androidx.compose.ui.graphics.Color.White.copy(alpha = if (isLight) 0.28f else 0.16f),
-            androidx.compose.ui.graphics.Color.Transparent,
-            androidx.compose.ui.graphics.Color.White.copy(alpha = if (isLight) 0.10f else 0.06f),
+            Color.White.copy(alpha = if (isLight) 0.07f else 0.04f),
+            Color.Transparent,
+            Color.White.copy(alpha = if (isLight) 0.03f else 0.02f),
         ),
     )
-
+    val rimStroke = androidx.compose.ui.graphics.Brush.linearGradient(
+        listOf(
+            Color.White.copy(alpha = if (isLight) 0.22f else 0.12f),
+            if (isLight) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.04f),
+            Color.White.copy(alpha = if (isLight) 0.14f else 0.08f),
+        ),
+    )
     return this
-        .then(if (!useAgsl) rememberFrost(corner) else androidx.compose.ui.Modifier)
-        .then(captureMod)
+        .then(rememberFrost(corner))
+        .then(posMod)
         .clip(shape)
         .drawBehind {
-            val cap = capture
-            val rect = menuWinRect
-            if (useAgsl && cap != null && rect != null && runtimeShader != null &&
-                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+            if (composeBackdrop != null && menuBlurLayer != null &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
             ) {
-                val scaleX = cap.bitmap.width.toFloat() / cap.srcWidth.coerceAtLeast(1)
-                val scaleY = cap.bitmap.height.toFloat() / cap.srcHeight.coerceAtLeast(1)
-                val originX = (rect[0] - cap.srcLeft) * scaleX
-                val originY = (rect[1] - cap.srcTop) * scaleY
-                val sizeInTexX = rect[2] * scaleX
-                val sizeInTexY = rect[3] * scaleY
-
-                runtimeShader.setInputShader("img", cap.shader)
-                runtimeShader.setFloatUniform("uSize", size.width, size.height)
-                runtimeShader.setFloatUniform("uRadius", corner.toPx())
-                runtimeShader.setFloatUniform("uDensity", this.density)
-                runtimeShader.setFloatUniform("uIsLight", if (isLight) 1f else 0f)
-                runtimeShader.setFloatUniform("uTexSize", cap.bitmap.width.toFloat(), cap.bitmap.height.toFloat())
-                runtimeShader.setFloatUniform("uMenuOriginInTex", originX, originY)
-                runtimeShader.setFloatUniform("uMenuSizeInTex", sizeInTexX, sizeInTexY)
-                shaderPaint.shader = runtimeShader
-                drawIntoCanvas { canvas ->
-                    canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, shaderPaint)
+                val pos = posRef[0]
+                val w = kotlin.math.round(size.width).toInt()
+                val h = kotlin.math.round(size.height).toInt()
+                if (pos != null && w > 2 && h > 2 && composeBackdrop.hudWidth > 0 && composeBackdrop.hudHeight > 0) {
+                    val blurPx = (20f * this.density).coerceIn(18f, 48f)
+                    val pad = kotlin.math.ceil(blurPx).toInt().coerceAtLeast(20)
+                    val dx = composeBackdrop.rootOffsetInWindow.x - pos.x
+                    val dy = composeBackdrop.rootOffsetInWindow.y - pos.y
+                    menuBlurLayer.renderEffect = android.graphics.RenderEffect
+                        .createBlurEffect(blurPx, blurPx, android.graphics.Shader.TileMode.CLAMP)
+                        .asComposeRenderEffect()
+                    menuBlurLayer.record(
+                        size = androidx.compose.ui.unit.IntSize(w + pad * 2, h + pad * 2),
+                    ) {
+                        translate(
+                            left = dx + pad.toFloat(),
+                            top = dy + pad.toFloat(),
+                        ) {
+                            drawLayer(composeBackdrop.hudLayer)
+                        }
+                    }
+                    translate(
+                        left = -pad.toFloat(),
+                        top = -pad.toFloat(),
+                    ) {
+                        drawLayer(menuBlurLayer)
+                    }
                 }
-            } else {
-                val fallback = if (overPanel) {
-                    if (isLight) androidx.compose.ui.graphics.Color(0x6CECECF2) else androidx.compose.ui.graphics.Color(0x70202026)
-                } else {
-                    if (isLight) androidx.compose.ui.graphics.Color(0x28FFFFFF) else androidx.compose.ui.graphics.Color(0x281C1C20)
-                }
-                drawRect(fallback)
-                drawRect(sheen)
             }
+            drawRect(tint)
+            drawRect(sheen)
         }
 }
 

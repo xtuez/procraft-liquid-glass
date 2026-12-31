@@ -1,5 +1,13 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.size
 import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.WindowInsets
@@ -271,6 +279,27 @@ fun PcPopup(
     textScale: Float = 1f,
     content: @Composable () -> Unit,
 ) {
+    val provider = androidx.compose.runtime.remember(alignment, offset) {
+        object : androidx.compose.ui.window.PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: androidx.compose.ui.unit.IntRect,
+                windowSize: androidx.compose.ui.unit.IntSize,
+                layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                popupContentSize: androidx.compose.ui.unit.IntSize,
+            ): androidx.compose.ui.unit.IntOffset {
+                val parentPt = alignment.align(androidx.compose.ui.unit.IntSize.Zero, anchorBounds.size, layoutDirection)
+                val popupPt = alignment.align(androidx.compose.ui.unit.IntSize.Zero, popupContentSize, layoutDirection)
+                return androidx.compose.ui.unit.IntOffset(
+                    anchorBounds.left + parentPt.x - popupPt.x + offset.x,
+                    anchorBounds.top + parentPt.y - popupPt.y + offset.y,
+                )
+            }
+        }
+    }
+    if (LocalMenuLayer.current != null) {
+        InWindowPcPopup(provider, onDismissRequest, properties, textScale, content)
+        return
+    }
     val density = popupDensity(textScale)
     val menus = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.MENUS)
     val screen = LocalConfiguration.current
@@ -300,10 +329,114 @@ fun PcPopup(
     textScale: Float = 1f,
     content: @Composable () -> Unit,
 ) {
+    if (LocalMenuLayer.current != null) {
+        InWindowPcPopup(popupPositionProvider, onDismissRequest, properties, textScale, content)
+        return
+    }
     val density = popupDensity(textScale)
     val menus = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.MENUS)
     val screen = LocalConfiguration.current
     androidx.compose.ui.window.Popup(popupPositionProvider, onDismissRequest, properties) {
         CompositionLocalProvider(LocalDensity provides density, LocalPartScale provides menus, LocalConfiguration provides screen, content = content)
+    }
+}
+
+/**
+ * In-window popup hosted in [MenuLayerHost] so it shares the same HWUI Window as the canvas HUD,
+ * enabling real GPU-blurred stacked Liquid Glass over panels without PixelCopy or CPU blur.
+ */
+@Composable
+private fun InWindowPcPopup(
+    provider: androidx.compose.ui.window.PopupPositionProvider,
+    onDismissRequest: (() -> Unit)?,
+    properties: androidx.compose.ui.window.PopupProperties,
+    textScale: Float,
+    content: @Composable () -> Unit,
+) {
+    val anchorRectState = androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<androidx.compose.ui.unit.IntRect?>(null)
+    }
+    androidx.compose.foundation.layout.Box(
+        androidx.compose.ui.Modifier
+            .size(0.dp)
+            .onGloballyPositioned { c ->
+                val target = c.parentLayoutCoordinates?.takeIf { it.isAttached } ?: c
+                if (target.isAttached) {
+                    val p = target.positionInWindow()
+                    val lx = kotlin.math.round(p.x).toInt()
+                    val ly = kotlin.math.round(p.y).toInt()
+                    anchorRectState.value = androidx.compose.ui.unit.IntRect(
+                        lx,
+                        ly,
+                        lx + target.size.width,
+                        ly + target.size.height,
+                    )
+                }
+            },
+    )
+    val morphCtx = LocalLiquidMorph.current
+    val morphOpenNow = androidx.compose.runtime.rememberUpdatedState(morphCtx == null || morphCtx.expanding)
+    MenuLayerContent {
+        if (onDismissRequest != null && properties.dismissOnBackPress && morphOpenNow.value) {
+            androidx.activity.compose.BackHandler(onBack = onDismissRequest)
+        }
+        val hostOriginState = androidx.compose.runtime.remember {
+            androidx.compose.runtime.mutableStateOf(androidx.compose.ui.unit.IntOffset.Zero)
+        }
+        androidx.compose.foundation.layout.Box(
+            androidx.compose.ui.Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { c ->
+                    if (c.isAttached) {
+                        val p = c.positionInWindow()
+                        hostOriginState.value = androidx.compose.ui.unit.IntOffset(
+                            kotlin.math.round(p.x).toInt(),
+                            kotlin.math.round(p.y).toInt(),
+                        )
+                    }
+                },
+        ) {
+            if (onDismissRequest != null && properties.dismissOnClickOutside && morphOpenNow.value) {
+                androidx.compose.foundation.layout.Box(
+                    androidx.compose.ui.Modifier
+                        .fillMaxSize()
+                        .pointerInput(onDismissRequest) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown()
+                                down.consume()
+                                onDismissRequest()
+                            }
+                        },
+                )
+            }
+            val a = anchorRectState.value ?: androidx.compose.ui.unit.IntRect.Zero
+            val ho = hostOriginState.value
+            val anchorInHost = androidx.compose.ui.unit.IntRect(
+                a.left - ho.x,
+                a.top - ho.y,
+                a.right - ho.x,
+                a.bottom - ho.y,
+            )
+            androidx.compose.foundation.layout.Box(
+                androidx.compose.ui.Modifier.layout { measurable, constraints ->
+                    val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                    val placeable = measurable.measure(loose)
+                    val winSize = androidx.compose.ui.unit.IntSize(constraints.maxWidth, constraints.maxHeight)
+                    val popSize = androidx.compose.ui.unit.IntSize(placeable.width, placeable.height)
+                    val raw = provider.calculatePosition(anchorInHost, winSize, layoutDirection, popSize)
+                    val px = if (properties.clippingEnabled) raw.x.coerceIn(0, (winSize.width - popSize.width).coerceAtLeast(0)) else raw.x
+                    val py = if (properties.clippingEnabled) raw.y.coerceIn(0, (winSize.height - popSize.height).coerceAtLeast(0)) else raw.y
+                    layout(constraints.maxWidth, constraints.maxHeight) {
+                        placeable.place(px, py)
+                    }
+                },
+            ) {
+                PopupLocals(textScale) {
+                    androidx.compose.foundation.layout.Box(if (morphOpenNow.value) androidx.compose.ui.Modifier.takingItsPresses() else androidx.compose.ui.Modifier) {
+                        content()
+                    }
+                }
+            }
+        }
     }
 }

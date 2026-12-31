@@ -138,6 +138,23 @@ pub(crate) fn write_layer(
     write_layer_ready(artwork_dir, id, width, height, hash, source_path, &ready);
 }
 
+pub(crate) fn refresh_layer_if_cached(
+    artwork_dir: &Path,
+    id: LayerId,
+    width: u32,
+    height: u32,
+    hash: u64,
+    rgba: &[u8],
+    source_path: &Path,
+) {
+    if !is_active() {
+        return;
+    }
+    if layer_cache_path(artwork_dir, id).is_some_and(|p| p.is_file()) {
+        write_layer(artwork_dir, id, width, height, hash, rgba, Some(source_path));
+    }
+}
+
 struct PendingCacheWrite {
     artwork_dir: PathBuf,
     path: PathBuf,
@@ -502,6 +519,70 @@ pub(crate) fn write_composite(artwork_dir: &Path, snap: procraft_gpu::CompositeS
             }
         }
     });
+}
+
+/// Restamps the cached full composite snapshot in RAM (and rewrites the file header asynchronously)
+/// when `artwork.json` changed metadata (e.g. `tracked_ms`) without changing any rendered layer.
+pub(crate) fn refresh_composite_stamp_if_matches(
+    artwork_dir: &Path,
+    width: u32,
+    height: u32,
+    below_key: u64,
+    below_items: &[LayerId],
+) -> bool {
+    let Some(new_stamp) = file_stamp(&artwork_dir.join("artwork.json")) else {
+        return false;
+    };
+    let disk_ok = !is_active() || composite_cache_path(artwork_dir).is_some_and(|p| p.is_file());
+    let result = if let Ok(mut ram) = RAM_COMPOSITES.lock() {
+        let next_tick = ram.tick.wrapping_add(1);
+        let matched = if let Some(e) = ram.map.get_mut(artwork_dir)
+            && e.snap.width == width
+            && e.snap.height == height
+            && e.snap.above_items.is_empty()
+            && e.snap.below_key == below_key
+            && e.snap.below_items.as_slice() == below_items
+        {
+            let same_stamp = e.stamp == new_stamp;
+            e.tick = next_tick;
+            if !same_stamp {
+                e.stamp = new_stamp;
+            }
+            let snap_opt = (!same_stamp || !disk_ok).then(|| e.snap.clone());
+            Some(snap_opt)
+        } else {
+            None
+        };
+        if matched.is_some() {
+            ram.tick = next_tick;
+        }
+        matched
+    } else {
+        None
+    };
+    let Some(snap_opt) = result else {
+        return false;
+    };
+    if let Some(snap) = snap_opt {
+        write_composite(artwork_dir, snap);
+    }
+    true
+}
+
+pub(crate) fn has_fresh_composite(artwork_dir: &Path, width: u32, height: u32) -> bool {
+    let Some(stamp) = file_stamp(&artwork_dir.join("artwork.json")) else { return false };
+    let ram_ok = RAM_COMPOSITES
+        .lock()
+        .ok()
+        .and_then(|mut ram| ram.get(artwork_dir, width, height, stamp))
+        .is_some();
+    if !ram_ok {
+        return false;
+    }
+    if !is_active() {
+        return true;
+    }
+    composite_cache_path(artwork_dir).is_some_and(|p| p.is_file())
 }
 
 pub(crate) fn read_composite(artwork_dir: &Path, width: u32, height: u32) -> Option<procraft_gpu::CompositeSnapshot> {

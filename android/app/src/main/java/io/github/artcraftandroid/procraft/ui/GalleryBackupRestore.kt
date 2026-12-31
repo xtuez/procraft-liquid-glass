@@ -751,8 +751,11 @@ private fun restoreSeparateZipInto(
                     continue
                 }
 
+                val leafName = name.substringAfterLast('/')
                 val allowed = name == "artwork.json" ||
                     name == "thumbnail.png" ||
+                    name == "collection.json" ||
+                    (name.startsWith("boards/") && !isSkippableFileName(leafName)) ||
                     (name.startsWith("layers/") && name.endsWith(".png")) ||
                     (name.startsWith("timelapse/") && (name.endsWith(".jpg") || name == "timelapse/off")) ||
                     name == "about/photo.jpg" ||
@@ -1032,9 +1035,8 @@ internal fun GlassSheetPopup(
             Box(
                 Modifier
                     .width(width)
-                    .clip(RoundedCornerShape(32.dp))
+                    .clip(SmoothRoundedCornerShape(32.dp))
                     .background(Pc.LightPanel)
-                    .border(1.dp, Pc.CapsuleEdge, RoundedCornerShape(32.dp))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1164,7 +1166,7 @@ internal fun GlassSheetGroup(
     Column(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(SmoothRoundedCornerShape(24.dp))
             .background(groupFill),
         content = content,
     )
@@ -1179,7 +1181,7 @@ internal fun GlassSheetHairline() {
     } else {
         Color(0x20FFFFFF)
     }
-    Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(sep))
+    Spacer(Modifier.height(2.dp))
 }
 
 @Composable

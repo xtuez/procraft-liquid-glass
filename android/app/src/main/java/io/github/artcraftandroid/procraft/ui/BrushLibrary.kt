@@ -157,7 +157,7 @@ private fun BrushName(name: String, selected: Boolean, shaded: Boolean, modifier
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier.offset(x = (-6).dp, y = (-2).dp)
-            .then(if (shaded) Modifier.clip(RoundedCornerShape(50)).background(NamePill) else Modifier)
+            .then(if (shaded) Modifier.clip(SmoothRoundedCornerShape(50)).background(NamePill) else Modifier)
             .padding(horizontal = 6.dp, vertical = 2.dp),
     )
 }
@@ -187,7 +187,7 @@ private fun LibrarySearch(query: String, onQuery: (String) -> Unit, onFocus: (Bo
     }
     Row(
         Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp).fillMaxWidth().height(40.dp)
-            .clip(RoundedCornerShape(10.dp)).background(SearchFill),
+            .clip(SmoothRoundedCornerShape(10.dp)).background(SearchFill),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Canvas(Modifier.size(41.dp, 40.dp)) {
@@ -254,7 +254,7 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
             LaunchedEffect(key, preview == null, vm.previewRound) { if (preview == null) vm.loadPreview(b) }
             val selected = vm.highlighted(b)
             Box(
-                Modifier.fillMaxWidth().height(81.dp).clip(RoundedCornerShape(12.dp))
+                Modifier.fillMaxWidth().height(81.dp).clip(SmoothRoundedCornerShape(12.dp))
                     .background(if (selected) Pc.RowSelected else ResultFill)
                     .clickable { onPick(b) },
             ) {
@@ -612,7 +612,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                     }
                     Box(Modifier.menuAnchor(anchor)) {
                         Row(
-                            Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(12.dp))
+                            Modifier.fillMaxWidth().height(50.dp).clip(SmoothRoundedCornerShape(12.dp))
                                 .background(if (recent) Pc.RowSelected else Pc.SetCell)
                                 .clickable {
                                     if (recent) {
@@ -664,7 +664,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                         onDragCancel = { draggedSet = null },
                                     )
                                 }
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(SmoothRoundedCornerShape(12.dp))
                                 .background(if (overSet == i) Pc.Accent else if (selected) Pc.RowSelected else Pc.SetCell)
                                 .clickable {
                                     if (selected) {
@@ -712,7 +712,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 },
                                 onDismissRequest = { iconPicker = false },
                             ) {
-                                val shape = RoundedCornerShape(26.dp)
+                                val shape = SmoothRoundedCornerShape(26.dp)
                                 // an icon that isn't one of the picker's starts it at the top
                                 val own = set.icon.toInt().takeIf { it in 0 until PcIcons.PICKED_SET_ICONS }
                                 val first = if (own == null) 0 else (own / PICKER_COLUMNS - 3).coerceAtLeast(0) * PICKER_COLUMNS
@@ -726,7 +726,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                     items(PcIcons.PICKED_SET_ICONS) { k ->
                                         val chosen = k == set.icon.toInt()
                                         Box(
-                                            Modifier.size(48.dp).clip(RoundedCornerShape(21.dp)).background(if (chosen) Pc.Accent else Color.Transparent).clickable {
+                                            Modifier.size(48.dp).clip(SmoothRoundedCornerShape(21.dp)).background(if (chosen) Pc.Accent else Color.Transparent).clickable {
                                                 vm.changeBrushSetIcon(i, k)
                                                 iconPicker = false
                                                 setMenu = null
@@ -916,7 +916,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                                 true
                                             }
                                         }
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(SmoothRoundedCornerShape(12.dp))
                                         .background(if (selected) Pc.RowSelected else if (picked) PickedBrush else Pc.LayerRow)
                                         .clickable {
                                             // with a brush swiped open, a tap only closes it
@@ -975,7 +975,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                     Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) }
                         .size(with(density) { dragSize.width.toDp() }, BrushHeight),
                 ) {
-                    Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(Pc.RowSelected.copy(alpha = 0.9f))) {
+                    Box(Modifier.matchParentSize().clip(SmoothRoundedCornerShape(12.dp)).background(Pc.RowSelected.copy(alpha = 0.9f))) {
                         vm.previews["${d.set}-${d.index}"]?.let {
                             Image(it, contentDescription = null, contentScale = ContentScale.Crop, colorFilter = pluginFilter(tints.second), modifier = Modifier.fillMaxSize())
                         }
@@ -1001,7 +1001,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 Row(
                     Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) }
                         .size(with(density) { (setBounds[i]?.width ?: 0f).toDp() }, 50.dp)
-                        .clip(RoundedCornerShape(12.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
+                        .clip(SmoothRoundedCornerShape(12.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = Color.White, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
@@ -1275,7 +1275,7 @@ internal fun SwipeBrush(
 @Composable
 private fun SwipeButton(icon: ImageVector, label: String, fill: Color, ink: Color, modifier: Modifier, onClick: () -> Unit) {
     Column(
-        modifier.fillMaxHeight().clip(RoundedCornerShape(16.dp)).background(fill).clickable(onClick = onClick).padding(top = 5.dp),
+        modifier.fillMaxHeight().clip(SmoothRoundedCornerShape(16.dp)).background(fill).clickable(onClick = onClick).padding(top = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -1653,7 +1653,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
 @Composable
 private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraftandroid.procraft.core.BrushLibraryInfo, onOpen: () -> Unit, onMenu: () -> Unit) {
     val tints = remember(vm.colorRgb(), vm.pluginLooks) { vm.previewTints() }
-    val shape = RoundedCornerShape(CardCorner)
+    val shape = SmoothRoundedCornerShape(CardCorner)
     Column(
         Modifier.fillMaxWidth().height(CardHeight).clip(shape).background(Pc.SetCell)
             .then(if (library.current) Modifier.border(2.dp, Pc.Accent, shape) else Modifier)
@@ -1671,7 +1671,7 @@ private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraft
             Column(Modifier.weight(0.45f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 library.sets.forEachIndexed { s, set ->
                     Row(
-                        Modifier.fillMaxWidth().height(CardSetRow).clip(RoundedCornerShape(5.dp))
+                        Modifier.fillMaxWidth().height(CardSetRow).clip(SmoothRoundedCornerShape(5.dp))
                             .background(if (s == chosen) Pc.RowSelected else Pc.PopoverFill.copy(alpha = 0.35f)),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

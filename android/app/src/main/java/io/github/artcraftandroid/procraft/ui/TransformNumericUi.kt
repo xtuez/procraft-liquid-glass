@@ -113,7 +113,7 @@ fun TransformNumeric(vm: CanvasViewModel) {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                 Text(if (open.angle) tr("Rotation") else tr("Dimensions"), color = KeyInk, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp))
                 if (open.angle) {
-                    Row(Modifier.fillMaxWidth().height(41.dp).clip(RoundedCornerShape(10.dp)).background(FieldIdle), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().height(41.dp).clip(SmoothRoundedCornerShape(10.dp)).background(FieldIdle), verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("Angle"), color = KeyInk, fontSize = 15.sp, modifier = Modifier.weight(1f).padding(start = 12.dp))
                         NumberField(shown(0), chosen = true) { field = 0 }
                     }
@@ -124,7 +124,7 @@ fun TransformNumeric(vm: CanvasViewModel) {
                             typed = ""
                         }
                         Box(
-                            Modifier.size(52.dp, 35.dp).clip(RoundedCornerShape(9.dp)).background(if (linked) LinkOn else FieldIdle).tap { linked = !linked },
+                            Modifier.size(52.dp, 35.dp).clip(SmoothRoundedCornerShape(9.dp)).background(if (linked) LinkOn else FieldIdle).tap { linked = !linked },
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(PcIcons.Link, contentDescription = tr("Link"), tint = if (linked) Pc.Accent else KeyInk, modifier = Modifier.size(22.dp))
@@ -154,7 +154,7 @@ fun TransformNumeric(vm: CanvasViewModel) {
 @Composable
 private fun NumberField(text: String, chosen: Boolean, onClick: () -> Unit) {
     Box(
-        Modifier.size(80.dp, 41.dp).clip(RoundedCornerShape(10.dp)).background(if (chosen) Pc.Accent else FieldIdle).tap(onClick),
+        Modifier.size(80.dp, 41.dp).clip(SmoothRoundedCornerShape(10.dp)).background(if (chosen) Pc.Accent else FieldIdle).tap(onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(text, color = Color.White, fontSize = 15.sp, maxLines = 1)
@@ -163,7 +163,7 @@ private fun NumberField(text: String, chosen: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun NumericKey(label: String, fill: Color, width: Int, onClick: () -> Unit) {
-    Box(Modifier.size(width.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(fill).tap(onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(width.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(fill).tap(onClick), contentAlignment = Alignment.Center) {
         if (label == "⌫") {
             Icon(PcIcons.Backspace, contentDescription = tr("Back space"), tint = KeyInk, modifier = Modifier.size(22.dp))
         } else {

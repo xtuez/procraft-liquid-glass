@@ -128,7 +128,7 @@ private fun TextureLibrary(vm: CanvasViewModel, key: String, onClose: () -> Unit
     PcPopup(atOrigin, onDismissRequest = onClose, properties = PopupProperties(focusable = true, clippingEnabled = false)) {
         Box(Modifier.fillMaxSize().background(TexturesVeil).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
             Column(
-                Modifier.align(Alignment.TopCenter).offset(y = 74.dp).size(580.dp, 575.dp).clip(RoundedCornerShape(26.dp)).background(TexturesSheet)
+                Modifier.align(Alignment.TopCenter).offset(y = 74.dp).size(580.dp, 575.dp).clip(SmoothRoundedCornerShape(26.dp)).background(TexturesSheet)
                     .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } },
             ) {
                 Row(Modifier.fillMaxWidth().padding(start = 19.dp, end = 19.dp, top = 40.dp).height(39.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -164,8 +164,8 @@ private fun TextureLibrary(vm: CanvasViewModel, key: String, onClose: () -> Unit
                             },
                         ) {
                             Box(
-                                Modifier.size(147.dp, 146.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black)
-                                    .border(if (chosen) 3.dp else 1.dp, if (chosen) Pc.Accent else TexturesEdge, RoundedCornerShape(8.dp)),
+                                Modifier.size(147.dp, 146.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Color.Black)
+                                    .border(if (chosen) 3.dp else 1.dp, if (chosen) Pc.Accent else TexturesEdge, SmoothRoundedCornerShape(8.dp)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 when {
@@ -180,18 +180,16 @@ private fun TextureLibrary(vm: CanvasViewModel, key: String, onClose: () -> Unit
             }
         }
     }
-    deleting?.let { file ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text(tr("Delete this picture?")) },
-            text = { Text(tr("It goes from the plugin's textures.")) },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.clearPluginFile(file)
-                    deleting = null
-                }) { Text(tr("Delete"), color = Color(0xFFFF453A)) }
-            },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text(tr("Cancel")) } },
-        )
-    }
+    Alert(
+        deleting,
+        title = { tr("Delete this picture?") },
+        message = { tr("It goes from the plugin's textures.") },
+        action = tr("Delete"),
+        icon = PcIcons.Trash,
+        onCancel = { deleting = null },
+        onAction = { file ->
+            vm.clearPluginFile(file)
+            deleting = null
+        },
+    )
 }

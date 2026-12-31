@@ -22,6 +22,8 @@ mod adjust;
 mod adjust_menu;
 mod adjusting;
 mod animation;
+mod rust_glass_anim;
+mod rust_flight_anim;
 mod app_log;
 mod app_values;
 #[cfg(test)]
@@ -857,6 +859,8 @@ pub(crate) struct State {
     crop_redo: Option<(Box<Canvas>, Document, u64)>,
     opened_crop: Option<project::history_file::CropHistory>,
     opened_history: Option<Arc<project::history_file::ProjectHistory>>,
+    opened_hashes: Option<std::collections::HashMap<procraft_engine::document::LayerId, u64>>,
+    deferred_history: Option<Arc<DeferredHistory>>,
     /// The text layer being edited, the document as the edit began, and the width changes made
     /// inside it.
     text_edit: Option<text::TextEdit>,
@@ -1849,7 +1853,9 @@ impl State {
                 };
                 self.layers_unread(unread);
                 self.canvas = Some(c);
-                if !self.restore_opened_history(&hashes) {
+                if self.deferred_history.as_ref().is_some_and(|d| !d.is_done()) {
+                    self.opened_hashes = Some(hashes);
+                } else if !self.restore_opened_history(&hashes) {
                     self.put_opened_stores(&hashes);
                 }
                 // what its filter layers run, as the plugins on offer them
@@ -3061,7 +3067,9 @@ impl Shared {
                 st.layers_unread(unread);
                 st.pending_pixels.clear();
                 st.canvas = Some(c);
-                if !st.restore_opened_history(&hashes) {
+                if st.deferred_history.as_ref().is_some_and(|d| !d.is_done()) {
+                    st.opened_hashes = Some(hashes);
+                } else if !st.restore_opened_history(&hashes) {
                     st.put_opened_stores(&hashes);
                 }
                 st.needs_frame = true;
@@ -3416,6 +3424,29 @@ impl CanvasSession {
 
 #[uniffi::export]
 impl CanvasSession {
+    /// Whether the artwork has pending edits relative to the last save/open in `dir`.
+    /// Lock order: `saving` before `shared` (matches `release_canvas`).
+    pub fn has_unsaved_edits(&self, dir: String) -> bool {
+        let target = std::path::Path::new(&dir);
+        let saved_match = self
+            .shared
+            .saving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .changed
+            .as_ref()
+            .map(|(saved_dir, _, saved_edits)| (saved_dir == target, *saved_edits));
+        let st = self.shared.lock();
+        let Some((true, saved_edits)) = saved_match else { return true };
+        if !st.idle() {
+            return true;
+        }
+        if st.canvas.as_ref().is_some_and(|c| !c.changed().is_empty()) {
+            return true;
+        }
+        st.edits() != saved_edits
+    }
+
     /// Preloads the canvas (decoding PNGs and compositing) in the background if a GPU device is kept.
     pub fn preload_canvas(&self) {
         if let Some(gpu) = crate::device::kept().as_ref().filter(|g| !g.is_lost()).cloned() {
@@ -3447,6 +3478,147 @@ impl CanvasSession {
 }
 
 /// What a new artwork is called.
+static OPEN_FLIGHT_GATE: std::sync::LazyLock<(parking_lot::Mutex<bool>, parking_lot::Condvar)> =
+    std::sync::LazyLock::new(|| (parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+
+/// Signals whether a gallery-to-canvas opening animation is currently in flight so background
+/// history decompression waits until the transition finishes (unless forced by undo/redo/save).
+#[uniffi::export]
+pub fn set_opening_flight_active(active: bool) {
+    let (lock, cv) = &*OPEN_FLIGHT_GATE;
+    let mut flag = lock.lock();
+    *flag = active;
+    if !active {
+        cv.notify_all();
+    }
+}
+
+pub(crate) struct DeferredHistory {
+    done: parking_lot::Mutex<bool>,
+    force: std::sync::atomic::AtomicBool,
+    cv: parking_lot::Condvar,
+}
+
+impl DeferredHistory {
+    fn wait_flight_idle(&self, deadline: std::time::Instant) {
+        let (lock, cv) = &*OPEN_FLIGHT_GATE;
+        let mut active = lock.lock();
+        while *active && !self.force.load(std::sync::atomic::Ordering::Acquire) {
+            if cv.wait_until(&mut active, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn spawn(
+        dir: std::path::PathBuf,
+        save: String,
+        shared_weak: std::sync::Weak<Shared>,
+    ) -> Arc<Self> {
+        let me = Arc::new(Self {
+            done: parking_lot::Mutex::new(false),
+            force: std::sync::atomic::AtomicBool::new(false),
+            cv: parking_lot::Condvar::new(),
+        });
+        let me_bg = Arc::clone(&me);
+        let (dir_bg, save_bg, weak_bg) = (dir.clone(), save.clone(), shared_weak.clone());
+        let spawned = std::thread::Builder::new().name("open-history".into()).spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+            me_bg.wait_flight_idle(deadline);
+            let still_open = weak_bg.upgrade().is_some_and(|sh| !sh.lock().closed);
+            if still_open {
+                let loaded = project::history_file::read(&dir_bg, &save_bg);
+                me_bg.wait_flight_idle(deadline);
+                if let Some(shared) = weak_bg.upgrade() {
+                    shared.apply_deferred_history(loaded);
+                }
+            }
+            let mut d = me_bg.done.lock();
+            *d = true;
+            me_bg.cv.notify_all();
+        });
+        if spawned.is_err() {
+            let loaded = project::history_file::read(&dir, &save);
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.apply_deferred_history(loaded);
+            }
+            *me.done.lock() = true;
+            me.cv.notify_all();
+        }
+        me
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        *self.done.lock()
+    }
+
+    pub(crate) fn wait_ms(&self, ms: u64) {
+        self.force.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let _g = OPEN_FLIGHT_GATE.0.lock();
+            OPEN_FLIGHT_GATE.1.notify_all();
+        }
+        let limit = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let mut d = self.done.lock();
+        while !*d {
+            if self.cv.wait_until(&mut d, limit).timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+impl Shared {
+    pub(crate) fn apply_deferred_history(&self, loaded: Option<project::history_file::ProjectHistory>) {
+        let mut extra_steps: Option<u64> = None;
+        {
+            let mut st = self.lock();
+            st.deferred_history = None;
+            if st.closed {
+                return;
+            }
+            if st.canvas.is_none() {
+                st.opened_history = loaded.map(Arc::new);
+                return;
+            }
+            let hashes = st.opened_hashes.take().unwrap_or_default();
+            match loaded {
+                Some(hist) => {
+                    let can_apply = st.idle()
+                        && st
+                            .canvas
+                            .as_ref()
+                            .is_some_and(|c| c.steps_made() == 0 && !c.can_undo() && !c.can_redo());
+                    if can_apply {
+                        let steps = hist.steps_made();
+                        st.opened_history = Some(Arc::new(hist));
+                        if st.restore_opened_history(&hashes) {
+                            extra_steps = Some(steps);
+                            st.needs_frame = true;
+                        } else {
+                            st.put_opened_stores(&hashes);
+                        }
+                    } else {
+                        log::info!("open_perf: deferred history skipped (canvas already edited)");
+                        st.put_opened_stores(&hashes);
+                    }
+                }
+                None => {
+                    st.put_opened_stores(&hashes);
+                }
+            }
+        }
+        if let Some(steps) = extra_steps {
+            if let Ok(mut saving) = self.saving.lock()
+                && let Some((_, _, edits)) = saving.changed.as_mut()
+            {
+                *edits = edits.wrapping_add(steps);
+            }
+            self.wake.notify_all();
+        }
+    }
+}
+
 pub(crate) const DEFAULT_NAME: &str = "Untitled Artwork";
 
 impl CanvasSession {
@@ -3516,6 +3688,8 @@ impl CanvasSession {
             crop_redo: None,
             opened_crop: None,
             opened_history: None,
+            opened_hashes: None,
+            deferred_history: None,
             library: shelf,
             libraries: brush_libraries::Libraries::default(),
             shipped,
@@ -4887,7 +5061,23 @@ impl CanvasSession {
             if let (Some(dir), Some(canvas), Some(gpu)) = (dir.as_deref(), st.canvas.as_ref(), st.gpu.as_ref())
                 && st.doc.pixel_layer_ids().count() > 4
             {
+                let clean_key = canvas.clean_composite_key(&st.doc);
+                let is_clean = clean_key.is_some();
+                let has_fresh = match &clean_key {
+                    Some((key, tops)) => crate::disk_cache::refresh_composite_stamp_if_matches(
+                        dir,
+                        st.doc.width(),
+                        st.doc.height(),
+                        *key,
+                        tops,
+                    ),
+                    None => crate::disk_cache::has_fresh_composite(dir, st.doc.width(), st.doc.height()),
+                };
+                if is_clean && has_fresh {
+                    log::info!("open_perf: export_composite_snapshot skipped (clean, restamped)");
+                } else {
                 let t_exp = std::time::Instant::now();
+                log::info!("open_perf: export_composite_snapshot reason clean={is_clean} fresh={has_fresh}");
                 match canvas.export_composite_snapshot(gpu, &st.doc) {
                     Some(snap) => {
                         log::info!(
@@ -4899,6 +5089,7 @@ impl CanvasSession {
                         crate::disk_cache::write_composite(dir, snap);
                     }
                     None => log::warn!("open_perf: export_composite_snapshot returned None for {}", dir.display()),
+                }
                 }
             }
             st.closed = true;
@@ -5075,6 +5266,10 @@ impl CanvasSession {
 
     /// [`CanvasSession::undo`], before the trail notes it.
     fn undo_now(&self) -> Option<String> {
+        let wait_def = self.shared.lock().deferred_history.clone();
+        if let Some(def) = wait_def {
+            def.wait_ms(if cfg!(test) { 2000 } else { 600 });
+        }
         // (nothing while a plugin changes the artwork: its step isn't one yet)
         if self.shared.lock().plugin_stepping > 0 {
             trail::note(trail::Act::UndoRefused, [0; 3]);
@@ -5162,6 +5357,10 @@ impl CanvasSession {
 
     /// [`CanvasSession::redo`], before the trail notes it.
     fn redo_now(&self) -> Option<String> {
+        let wait_def = self.shared.lock().deferred_history.clone();
+        if let Some(def) = wait_def {
+            def.wait_ms(if cfg!(test) { 2000 } else { 600 });
+        }
         if self.shared.lock().plugin_stepping > 0 {
             trail::note(trail::Act::UndoRefused, [0; 3]);
             return None;

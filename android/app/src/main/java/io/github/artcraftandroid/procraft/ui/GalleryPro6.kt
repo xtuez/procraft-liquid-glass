@@ -406,7 +406,7 @@ private fun diskCacheArtworkKey(dir: File): String {
     var h = 0xcbf29ce484222325UL
     for (b in dir.path.toByteArray(Charsets.UTF_8)) {
         h = h xor b.toUByte().toULong()
-        h *= 0x100000001b3UL
+        h *= 0x1000000001b3UL
     }
     return "%016x".format(java.util.Locale.US, h.toLong())
 }
@@ -426,7 +426,18 @@ internal fun scanProjectStorage(
         val key = art.dir.name
         val subDir = File(diskCacheDir, diskCacheArtworkKey(art.dir))
         val subFiles = if (subDir.isDirectory) subDir.listFiles()?.filter { it.isFile } ?: emptyList() else emptyList()
-        val matchedCache = subFiles + cachePool.filter { it.name.contains(key, ignoreCase = true) }
+        val boardsDir = File(art.dir, "boards")
+        val boardFiles = if (boardsDir.isDirectory) {
+            boardsDir.listFiles()
+                ?.filter { it.isDirectory }
+                ?.flatMap { bd ->
+                    val bCache = File(diskCacheDir, diskCacheArtworkKey(bd))
+                    if (bCache.isDirectory) bCache.listFiles()?.filter { it.isFile } ?: emptyList() else emptyList()
+                } ?: emptyList()
+        } else {
+            emptyList()
+        }
+        val matchedCache = subFiles + boardFiles + cachePool.filter { it.name.contains(key, ignoreCase = true) }
         val cBytes = matchedCache.sumOf { it.length() }
         items.add(
             ProjectStorageItem(
@@ -665,7 +676,6 @@ private fun FakeGlassCapsule(
 
     Box(
         modifier
-            .shadow(elevation = 8.dp, shape = CircleShape, clip = false, ambientColor = shadowAmbient, spotColor = shadowSpot)
             .clip(CircleShape),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -688,13 +698,11 @@ private fun FakeGlassCapsule(
                     }
                     .drawBehind { drawRect(glassSourceBg) },
             )
-            Box(Modifier.matchParentSize().border(0.75.dp, specularEdge, CircleShape))
         } else {
             Box(
                 Modifier
                     .matchParentSize()
-                    .background(if (isLight) Color(0xCCFFFFFF) else Color(0xCC0D0E12))
-                    .border(0.75.dp, specularEdge, CircleShape),
+                    .background(if (isLight) Color(0xCCFFFFFF) else Color(0xCC0D0E12)),
             )
         }
         content()
@@ -726,7 +734,7 @@ internal fun GalleryPro6Sidebar(
     val isLight = Pc.light
     val sidebarBg = if (isLight) Color(0xFFE7E8EC) else Color(0xFF141518)
     val cardBorder = if (isLight) Color(0xFFDADADA) else Color(0xFF2E3036)
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = SmoothRoundedCornerShape(20.dp)
     val mutedInk = Pc.GallerySize
     val mainInk = Pc.GalleryText
 
@@ -740,7 +748,6 @@ internal fun GalleryPro6Sidebar(
                 .fillMaxSize()
                 .clip(cardShape)
                 .background(sidebarBg)
-                .border(1.dp, cardBorder, cardShape)
                 .padding(top = 14.dp, start = 12.dp, end = 12.dp, bottom = 14.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
@@ -1175,7 +1182,7 @@ private fun DeviceMediaTile(
         Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(SmoothRoundedCornerShape(10.dp))
             .background(tileBg)
             .clickable(onClick = onClick),
     ) {
@@ -1193,7 +1200,7 @@ private fun DeviceMediaTile(
                 Modifier
                     .align(Alignment.BottomEnd)
                     .padding(5.dp)
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(SmoothRoundedCornerShape(5.dp))
                     .background(Color(0x88000000))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
@@ -1256,9 +1263,9 @@ internal fun GalleryMediaBrowserView(
             Column(
                 Modifier
                     .width(380.dp)
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(SmoothRoundedCornerShape(24.dp))
                     .background(cardBg)
-                    .border(0.75.dp, cardBorder, RoundedCornerShape(24.dp))
+                    .border(0.75.dp, cardBorder, SmoothRoundedCornerShape(24.dp))
                     .padding(26.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1354,7 +1361,11 @@ internal fun GalleryMediaBrowserView(
 
     val mediaGrid = rememberLazyGridState()
     val mediaLayer = rememberGraphicsLayer()
+    val mediaCoordsRef = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var mediaOrigin by remember { mutableStateOf(Offset.Zero) }
+    val liveMediaOrigin: () -> Offset = {
+        mediaCoordsRef[0]?.takeIf { it.isAttached }?.positionInWindow() ?: mediaOrigin
+    }
     var thumbLoadedTick by remember { mutableIntStateOf(0) }
     SideEffect { onGridReady?.invoke(mediaGrid) }
     val mediaScrollTick: () -> Int = {
@@ -1373,7 +1384,7 @@ internal fun GalleryMediaBrowserView(
         Box(
             Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { mediaOrigin = it.positionInWindow() }
+                .onGloballyPositioned { mediaCoordsRef[0] = it; mediaOrigin = it.positionInWindow() }
                 .drawWithContent {
                     mediaLayer.record {
                         drawRect(mediaBg)
@@ -1430,7 +1441,7 @@ internal fun GalleryMediaBrowserView(
                     item(key = "__system_gallery_more__") {
                         GalleryLiquidGlassPill(
                             galleryLayer = mediaLayer,
-                            galleryOrigin = { mediaOrigin },
+                            galleryOrigin = liveMediaOrigin,
                             scrollTick = mediaScrollTick,
                             modifier = Modifier.height(36.dp),
                             onClick = onOpenSystemPicker,
@@ -1456,7 +1467,7 @@ internal fun GalleryMediaBrowserView(
                         val chipInk = if (chosen) Color.White else Pc.GalleryText
                         GalleryLiquidGlassPill(
                             galleryLayer = mediaLayer,
-                            galleryOrigin = { mediaOrigin },
+                            galleryOrigin = liveMediaOrigin,
                             scrollTick = mediaScrollTick,
                             modifier = Modifier.height(36.dp),
                             onClick = { selectedAlbum = albumName },
@@ -1494,7 +1505,7 @@ internal fun GalleryMediaBrowserView(
                 Box(Modifier.padding(end = 18.dp, top = 6.dp, bottom = 8.dp)) {
                     GalleryLiquidGlassPill(
                         galleryLayer = mediaLayer,
-                        galleryOrigin = { mediaOrigin },
+                        galleryOrigin = liveMediaOrigin,
                         scrollTick = mediaScrollTick,
                         modifier = Modifier.height(36.dp),
                         onClick = { refreshTick++ },
@@ -1516,7 +1527,7 @@ internal fun GalleryMediaBrowserView(
                     GalleryLiquidGlassSurface(
                         corner = 14.dp,
                         galleryLayer = mediaLayer,
-                        galleryOrigin = { mediaOrigin },
+                        galleryOrigin = liveMediaOrigin,
                         scrollTick = mediaScrollTick,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -1583,7 +1594,7 @@ internal fun GallerySortMenu(
                         .fillMaxWidth()
                         .padding(horizontal = 6.dp)
                         .height(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(SmoothRoundedCornerShape(12.dp))
                         .background(if (hovered) Pc.Accent.copy(alpha = 0.34f) else Color.Transparent)
                         .holdDragItem(id = itemId, groupId = "gallery_sort", closeOnCommit = true, onSelect = { onPick(mode) })
                         .clickable { onPick(mode) }
@@ -1608,9 +1619,9 @@ internal fun GallerySortMenu(
     if (Pc.disableLiquidGlass) {
         Box(
             modifier
-                .clip(RoundedCornerShape(22.dp))
+                .clip(SmoothRoundedCornerShape(22.dp))
                 .background(Pc.LightPanel)
-                .border(1.dp, Pc.CapsuleEdge, RoundedCornerShape(22.dp)),
+                .border(1.dp, Pc.CapsuleEdge, SmoothRoundedCornerShape(22.dp)),
         ) { content() }
     } else {
         GalleryLiquidGlassSurface(
@@ -1706,7 +1717,7 @@ private fun Pro6StorageThumb(file: File, modifier: Modifier = Modifier) {
     }
     Box(
         modifier
-            .clip(RoundedCornerShape(11.dp))
+            .clip(SmoothRoundedCornerShape(11.dp))
             .background(if (Pc.light) Color(0x16000000) else Color(0x1AFFFFFF)),
         contentAlignment = Alignment.Center,
     ) {
@@ -1749,7 +1760,11 @@ internal fun GalleryAppStorageView(
     val backupController = rememberBackupRestoreController(vm, tagStore, onRefreshStorage)
     val listState = rememberLazyListState()
     val storageLayer = rememberGraphicsLayer()
+    val storageCoordsRef = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var storageOrigin by remember { mutableStateOf(Offset.Zero) }
+    val liveStorageOrigin: () -> Offset = {
+        storageCoordsRef[0]?.takeIf { it.isAttached }?.positionInWindow() ?: storageOrigin
+    }
     val storageScrollTick: () -> Int = {
         (listState.firstVisibleItemIndex * 100_000) +
             listState.firstVisibleItemScrollOffset +
@@ -1762,7 +1777,7 @@ internal fun GalleryAppStorageView(
         Box(
             Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { storageOrigin = it.positionInWindow() }
+                .onGloballyPositioned { storageCoordsRef[0] = it; storageOrigin = it.positionInWindow() }
                 .drawWithContent {
                     storageLayer.record {
                         drawRect(storageBg)
@@ -1781,9 +1796,8 @@ internal fun GalleryAppStorageView(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(SmoothRoundedCornerShape(20.dp))
                         .background(cardBg)
-                        .border(0.75.dp, cardBorder, RoundedCornerShape(20.dp))
                         .padding(horizontal = 20.dp, vertical = 18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -1858,35 +1872,72 @@ internal fun GalleryAppStorageView(
                         }
                     }
 
+                    var optimizingAll by remember { mutableStateOf(false) }
+                    androidx.compose.runtime.LaunchedEffect(optimizingAll) {
+                        if (!optimizingAll) return@LaunchedEffect
+                        try {
+                            val snapshot = items.toList()
+                            val totalSaved = withContext(Dispatchers.IO) {
+                                var sum = 0L
+                                for (it in snapshot) {
+                                    sum += runCatching {
+                                        io.github.artcraftandroid.procraft.core.optimizeArtworkStorage(it.artwork.dir.path).toLong()
+                                    }.getOrDefault(0L)
+                                }
+                                sum
+                            }
+                            onRefreshStorage()
+                            if (totalSaved > 0L) {
+                                vm.showNotice("Optimized ${snapshot.size} projects • Saved ${formatPro6Bytes(totalSaved)}")
+                            } else {
+                                vm.showNotice("All projects are already optimized")
+                            }
+                        } finally {
+                            optimizingAll = false
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Used: ${formatPro6Bytes(vm.diskCacheUsedBytes)}", color = Pc.GalleryText, fontSize = 13.sp)
-                        TextButton(
-                            onClick = {
-                                vm.clearDiskCacheNow()
-                                onRefreshStorage()
-                            },
-                        ) {
-                            Text("Clear Cache", color = Color(0xFFFF453A), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                enabled = !optimizingAll && items.isNotEmpty(),
+                                onClick = { optimizingAll = true },
+                            ) {
+                                Text(
+                                    if (optimizingAll) "Optimizing..." else "Optimize All",
+                                    color = Color(0xFF34C759),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    vm.clearDiskCacheNow()
+                                    onRefreshStorage()
+                                },
+                            ) {
+                                Text("Clear Cache", color = Color(0xFFFF453A), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(divider))
+                    Spacer(Modifier.height(2.dp))
 
                     BackupRestoreActionRow(
                         controller = backupController,
                         hasProjects = items.isNotEmpty(),
                     )
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(divider))
+                    Spacer(Modifier.height(2.dp))
 
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(SmoothRoundedCornerShape(12.dp))
                             .clickable {
                                 vm.updateDiskCache(enabled, chosenBytes)
                                 onOpenGestureControls()
@@ -1902,7 +1953,7 @@ internal fun GalleryAppStorageView(
                         Icon(PcIcons.ChevronRight, contentDescription = null, tint = Pc.GallerySize, modifier = Modifier.size(16.dp))
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(divider))
+                    Spacer(Modifier.height(2.dp))
 
                     val sigSummary = when {
                         vm.defaultAuthor.isNotBlank() && vm.hasDefaultSignature -> "${vm.defaultAuthor} • ${tr("Signed")}"
@@ -1913,7 +1964,7 @@ internal fun GalleryAppStorageView(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(SmoothRoundedCornerShape(12.dp))
                             .clickable {
                                 vm.updateDiskCache(enabled, chosenBytes)
                                 onOpenDefaultSignature()
@@ -1956,7 +2007,7 @@ internal fun GalleryAppStorageView(
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(SmoothRoundedCornerShape(18.dp))
                             .background(cardBg)
                             .padding(32.dp),
                         contentAlignment = Alignment.Center,
@@ -1977,9 +2028,8 @@ internal fun GalleryAppStorageView(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(SmoothRoundedCornerShape(16.dp))
                             .background(cardBg)
-                            .border(0.75.dp, cardBorder, RoundedCornerShape(16.dp))
                             .clickable { inspecting = item }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2063,7 +2113,7 @@ internal fun GalleryAppStorageView(
                 allTags = tagStore.allTags,
                 currentTag = tagStore.tagOf(detail.artwork.dir.name),
                 galleryLayer = storageLayer,
-                galleryOrigin = { storageOrigin },
+                galleryOrigin = liveStorageOrigin,
                 scrollTick = storageScrollTick,
                 onPickTag = { tagStore.setTag(detail.artwork.dir.name, it) },
                 onOpen = {
@@ -2099,7 +2149,7 @@ internal fun GalleryAppStorageView(
         BackupRestoreDialogsHost(
             controller = backupController,
             galleryLayer = storageLayer,
-            galleryOrigin = { storageOrigin },
+            galleryOrigin = liveStorageOrigin,
             scrollTick = storageScrollTick,
         )
     }
@@ -2363,9 +2413,8 @@ internal fun Pro6InAppPhotoPickerDialog(
             Column(
                 Modifier
                     .size(modalW, modalH)
-                    .clip(RoundedCornerShape(26.dp))
+                    .clip(SmoothRoundedCornerShape(26.dp))
                     .background(sheetBg)
-                    .border(1.dp, sheetBorder, RoundedCornerShape(26.dp))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -2549,8 +2598,8 @@ internal fun CreateCustomTagDialog(
                     Modifier
                         .fillMaxWidth()
                         .height(146.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .border(0.8.dp, rimBorder, RoundedCornerShape(16.dp))
+                        .clip(SmoothRoundedCornerShape(16.dp))
+                        .border(0.8.dp, rimBorder, SmoothRoundedCornerShape(16.dp))
                         .pointerInput(Unit) {
                             detectTapGestures { pos ->
                                 sat = (pos.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
@@ -2700,9 +2749,9 @@ internal fun StackBreadcrumbTreeMenu(
     if (Pc.disableLiquidGlass) {
         Box(
             modifier
-                .clip(RoundedCornerShape(22.dp))
+                .clip(SmoothRoundedCornerShape(22.dp))
                 .background(Pc.LightPanel)
-                .border(1.dp, Pc.CapsuleEdge, RoundedCornerShape(22.dp)),
+                .border(1.dp, Pc.CapsuleEdge, SmoothRoundedCornerShape(22.dp)),
         ) { content() }
     } else {
         GalleryLiquidGlassSurface(
@@ -2792,9 +2841,9 @@ internal fun BatchTagMenu(
     if (Pc.disableLiquidGlass) {
         Box(
             modifier
-                .clip(RoundedCornerShape(22.dp))
+                .clip(SmoothRoundedCornerShape(22.dp))
                 .background(Pc.LightPanel)
-                .border(1.dp, Pc.CapsuleEdge, RoundedCornerShape(22.dp)),
+                .border(1.dp, Pc.CapsuleEdge, SmoothRoundedCornerShape(22.dp)),
         ) { content() }
     } else {
         GalleryLiquidGlassSurface(
@@ -2919,9 +2968,9 @@ internal fun MoveToStackMenu(
     if (Pc.disableLiquidGlass) {
         Box(
             modifier
-                .clip(RoundedCornerShape(22.dp))
+                .clip(SmoothRoundedCornerShape(22.dp))
                 .background(Pc.LightPanel)
-                .border(1.dp, Pc.CapsuleEdge, RoundedCornerShape(22.dp)),
+                .border(1.dp, Pc.CapsuleEdge, SmoothRoundedCornerShape(22.dp)),
         ) { content() }
     } else {
         GalleryLiquidGlassSurface(

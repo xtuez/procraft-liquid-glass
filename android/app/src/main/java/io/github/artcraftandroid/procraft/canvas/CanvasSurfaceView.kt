@@ -470,10 +470,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.ShowColours -> vm.toggle(Panel.COLOR)
             TouchCommand.ShowBrushes -> vm.toggle(Panel.BRUSHES)
             // a touch on the canvas with a panel open: dragged, it fades the panel; tapped, it only closes it
-            TouchCommand.PanelFades -> {
-                vm.swipedBrush = null
-                vm.fadePanels()
-            }
+            TouchCommand.PanelFades -> vm.closePanels()
             TouchCommand.PanelTapped -> vm.tapOutsidePanel()
             // the guide editor: a touch came down (symmetry's options close), dragged a handle or
             // added a point; a handle tapped shows its menu

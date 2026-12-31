@@ -143,7 +143,7 @@ private fun BoxScope.WindowTabs(tabs: List<WindowTab>, buttons: Int) {
             val now by rememberUpdatedState(tab)
             var origin by remember { mutableStateOf(Offset.Zero) }
             Box(
-                Modifier.weight(1f, fill = false).height(22.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(11.dp))
+                Modifier.weight(1f, fill = false).height(22.dp).clip(SmoothRoundedCornerShape(11.dp))
                     .background(if (tab.active) Pc.Accent.copy(alpha = 0.35f) else androidx.compose.ui.graphics.Color.Transparent)
                     .onGloballyPositioned { origin = it.positionInRoot() - corner }
                     .pointerInput(Unit) { detectTapGestures { now.onPick() } }
@@ -702,7 +702,7 @@ fun BoxScope.FloatableBottom(
                 }
                 Box(
                     Modifier.offset { IntOffset((at.left * density).roundToInt(), ((at.top - FloatingTopHeight.value) * density).roundToInt()) }
-                        .size(at.width.dp, FloatingTopHeight).clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                        .size(at.width.dp, FloatingTopHeight).clip(SmoothRoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
                         .background(Pc.PopoverFill),
                 ) { FloatingTop(frame) }
             } else if (shown == null && vm.mayFloat(piece)) {
@@ -804,7 +804,7 @@ fun BoxScope.EditLayoutHandles(vm: CanvasViewModel) {
             val rNow by rememberUpdatedState(r)
             Box(
                 Modifier.offset { IntOffset((r.x * d).roundToInt(), (r.y * d).roundToInt()) }.size(r.width.dp, r.height.dp)
-                    .border(2.dp, Pc.Accent, androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+                    .border(2.dp, Pc.Accent, SmoothRoundedCornerShape(12.dp))
                     .semantics { contentDescription = tr("Move") }
                     .pointerInput(bar) {
                         var total = Offset.Zero
@@ -865,7 +865,7 @@ private fun NamedLayoutsList(vm: CanvasViewModel, onAsk: (Pair<String?, String>)
     val chosen = vm.chosenLayout()
     androidx.compose.ui.window.Popup(alignment = Alignment.BottomCenter, offset = IntOffset(0, -260), onDismissRequest = onClose) {
         androidx.compose.foundation.layout.Column(
-            Modifier.size(320.dp, (12 + 44 * names.size + 44).dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            Modifier.size(320.dp, (12 + 44 * names.size + 44).dp).clip(SmoothRoundedCornerShape(16.dp))
                 .background(Pc.PopoverFill).padding(vertical = 6.dp),
         ) {
             for (name in names) {
@@ -925,7 +925,7 @@ private fun ToolBelt(vm: CanvasViewModel, belt: io.github.artcraftandroid.procra
             18.dp,
         )
         val chips: @Composable (@Composable () -> Unit) -> Unit = { content ->
-            val shape = Modifier.size(w.dp, h.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(c[0], c[1], c[2], c[3])).background(Pc.PopoverFill).keepsItsTouches()
+            val shape = Modifier.size(w.dp, h.dp).clip(SmoothRoundedCornerShape(c[0], c[1], c[2], c[3])).background(Pc.PopoverFill).keepsItsTouches()
             if (upright) {
                 androidx.compose.foundation.layout.Column(at.then(shape), horizontalAlignment = Alignment.CenterHorizontally) { content() }
             } else {

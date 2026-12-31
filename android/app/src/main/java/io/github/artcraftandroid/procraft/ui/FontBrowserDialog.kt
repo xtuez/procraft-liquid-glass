@@ -209,16 +209,31 @@ private object FontBrowserNetwork {
     private fun httpGetText(urlStr: String, ua: String = UA, charset: Charset = Charsets.UTF_8): String =
         String(httpGetBytes(urlStr, ua), charset)
 
-    private fun unescapeHtml(s: String): String = s
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#039;", "'")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("™", "™")
-        .trim()
+    private fun unescapeHtml(s: String): String {
+        val basic = s
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#039;", "'")
+            .replace("&#39;", "'")
+            .replace("&rsquo;", "'")
+            .replace("&lsquo;", "'")
+            .replace("&ndash;", "-")
+            .replace("&mdash;", "-")
+            .replace("&trade;", "™")
+            .replace("&copy;", "©")
+            .replace("&reg;", "®")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+        val decNum = Regex("""&#(\d+);""").replace(basic) { m ->
+            val cp = m.groupValues[1].toIntOrNull()
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }
+        return Regex("""&#x([0-9a-fA-F]+);""").replace(decNum) { m ->
+            val cp = m.groupValues[1].toIntOrNull(16)
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }.trim()
+    }
 
     fun fetchPreviewBitmap(url: String): ImageBitmap? {
         previewCache[url]?.let { return it }
@@ -441,29 +456,85 @@ private object FontBrowserNetwork {
         val html = httpGetText(url, charset = win1252)
         val out = ArrayList<RemoteFontItem>()
         val dlRegex = Regex("""href="(//dl\.dafont\.com/dl/\?f=([^"]+))"""")
+        val lv1Regex = Regex("""<div[^>]*class="lv1left[^"]*"[^>]*>(.*?)</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val byLinkRegex = Regex("""(?:<span[^>]*>\s*)?\bby\b\s*(?:</span>\s*)?<a[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val byPlainRegex = Regex("""(?:<span[^>]*>\s*)?\bby\b\s*(?:</span>\s*)?([^<]+)""", RegexOption.IGNORE_CASE)
+        val lv2Regex = Regex("""<div[^>]*class="lv2right[^"]*"[^>]*>(.*?)</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val anchorRegex = Regex("""<a[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val commentRegex = Regex("""\bcomments?\b""", RegexOption.IGNORE_CASE)
+        val bgUrlRegex = Regex("""background-image\s*:\s*url\(\s*['"]?([^)'"\s]+)['"]?\s*\)""", RegexOption.IGNORE_CASE)
+        val imgPreviewRegex = Regex("""<img[^>]+src=['"]([^'"]*(?:/img/preview|preview)[^'"]*)['"]""", RegexOption.IGNORE_CASE)
+        val tagStripRegex = Regex("""<[^>]+>""")
+        val multiSpaceRegex = Regex("""\s+""")
+
+        fun cleanText(raw: String): String =
+            unescapeHtml(raw.replace(tagStripRegex, " ")).replace(multiSpaceRegex, " ").trim()
+
+        val allMatches = dlRegex.findAll(html).toList()
         val seen = HashSet<String>()
-        for (m in dlRegex.findAll(html)) {
+        for ((idx, m) in allMatches.withIndex()) {
             val dlUrl = "https:" + m.groupValues[1]
             val slug = m.groupValues[2]
             if (!seen.add(slug)) continue
-            val start = (m.range.first - 1400).coerceAtLeast(0)
-            val end = (m.range.last + 1400).coerceAtMost(html.length)
-            val chunk = html.substring(start, end)
 
-            val name = Regex("""class="lv1left[^"]*"[^>]*>.*?<a[^>]*>([^<]+)</a>""", RegexOption.DOT_MATCHES_ALL)
-                .find(chunk)?.groupValues?.get(1)?.let(::unescapeHtml)
-                ?: slug.replace('_', ' ').replaceFirstChar { it.uppercase() }
+            val prevEnd = if (idx > 0) allMatches[idx - 1].range.last + 1 else 0
+            val nextStart = if (idx + 1 < allMatches.size) allMatches[idx + 1].range.first else html.length
 
-            val author = Regex("""by\s*<a[^>]*>([^<]+)</a>""", RegexOption.IGNORE_CASE)
-                .find(chunk)?.groupValues?.get(1)?.let { "by ${unescapeHtml(it)}" }
-                ?: "DaFont"
+            // Batasi blok persis dari <div class="lv1left" milik font ini sampai sebelum <div class="lv1left" font berikutnya
+            val lv1Marker = html.lastIndexOf("class=\"lv1left", m.range.first)
+            val blockStart = if (lv1Marker >= prevEnd) {
+                html.lastIndexOf('<', lv1Marker).takeIf { it >= prevEnd } ?: lv1Marker
+            } else {
+                maxOf(prevEnd, m.range.first - 600)
+            }
+            val nextLv1Marker = html.indexOf("class=\"lv1left", m.range.last)
+            val blockEnd = if (nextLv1Marker in m.range.last..nextStart) {
+                html.lastIndexOf('<', nextLv1Marker).takeIf { it >= m.range.last } ?: nextLv1Marker
+            } else {
+                minOf(nextStart, m.range.last + 1400)
+            }
 
-            val license = Regex("""class="lv2right[^"]*"[^>]*>.*?<a[^>]*>([^<]+)</a>""", RegexOption.DOT_MATCHES_ALL)
-                .find(chunk)?.groupValues?.get(1)?.let(::unescapeHtml)
-                ?: "Check license on DaFont"
+            val beforeDl = html.substring(blockStart, m.range.first)
+            val afterDl = html.substring(m.range.last + 1, blockEnd)
 
-            val previewPath = Regex("""background-image:url\(([^)]+)\)""")
-                .find(chunk)?.groupValues?.get(1)?.trim('\'', '"')
+            // Nama font = teks sebelum "by <a>Author</a>" di dalam lv1left (bukan <a> pertama!)
+            val lv1Html = lv1Regex.find(beforeDl)?.groupValues?.get(1)
+            val byMatch = lv1Html?.let { byLinkRegex.find(it) }
+            val byPlain = if (byMatch == null) lv1Html?.let { byPlainRegex.find(it) } else null
+            val rawNameHtml = when {
+                lv1Html == null -> null
+                byMatch != null -> lv1Html.substring(0, byMatch.range.first)
+                byPlain != null -> lv1Html.substring(0, byPlain.range.first)
+                else -> lv1Html
+            }
+            val parsedName = rawNameHtml?.let(::cleanText)
+                ?.replace(Regex("""^\d+\.\s*"""), "")
+                ?.replace(Regex("""\s*(?:&agrave;|&euro;|à|€)+\s*$""", RegexOption.IGNORE_CASE), "")
+                ?.replace(Regex("""\s+(?:&agrave;|&euro;|à|€)(?=\s|$)""", RegexOption.IGNORE_CASE), "")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val name = parsedName
+                ?: slug.replace('_', ' ').split(' ').filter { it.isNotEmpty() }.joinToString(" ") { w ->
+                    w.replaceFirstChar { it.uppercase() }
+                }
+
+            val authorName = (byMatch?.groupValues?.get(1) ?: byPlain?.groupValues?.get(1))
+                ?.let(::cleanText)
+                ?.takeIf { it.isNotBlank() }
+            val author = if (authorName != null) "by $authorName" else "DaFont"
+
+            // Lisensi: ambil link di lv2right yang BUKAN jumlah komentar ("176 comments")
+            val lv2Html = lv2Regex.find(afterDl)?.groupValues?.get(1)
+                ?: lv2Regex.find(beforeDl)?.groupValues?.get(1)
+            val license = lv2Html?.let { h ->
+                anchorRegex.findAll(h)
+                    .map { cleanText(it.groupValues[1]) }
+                    .firstOrNull { txt -> txt.isNotBlank() && !commentRegex.containsMatchIn(txt) }
+            } ?: "Check license on DaFont"
+
+            // Preview: HANYA cari sesudah link download di blok font ini (mustahil nyasar ke font sebelumnya!)
+            val previewPath = bgUrlRegex.find(afterDl)?.groupValues?.get(1)?.trim('\'', '"')
+                ?: imgPreviewRegex.find(afterDl)?.groupValues?.get(1)?.trim('\'', '"')
             val previewUrl = when {
                 previewPath == null -> null
                 previewPath.startsWith("//") -> "https:$previewPath"
@@ -697,7 +768,16 @@ private object FontBrowserNetwork {
 }
 
 @Composable
-internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
+internal fun FontBrowserDialog(vm: CanvasViewModel, open: Boolean = true, onClose: () -> Unit) {
+    MenuLayerContent {
+        RustGlassModalOverlay(open = open, onDismiss = onClose, triggerKey = "font_browser", corner = 26.dp) { modalMod ->
+            FontBrowserDialogBody(vm, modalMod, onClose)
+        }
+    }
+}
+
+@Composable
+private fun FontBrowserDialogBody(vm: CanvasViewModel, modalMod: Modifier, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var source by remember { mutableStateOf(FontSource.DAFONT) }
@@ -748,30 +828,16 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
     val ink = if (isLight) Color(0xFF141518) else Color(0xFFF2F3F5)
     val subInk = if (isLight) Color(0xFF565A64) else Color(0xFFB0B4BE)
     val accent = Pc.Accent
-    val dialogShape = RoundedCornerShape(26.dp)
-    val paneShape = RoundedCornerShape(18.dp)
+    val dialogShape = SmoothRoundedCornerShape(26.dp)
+    val paneShape = SmoothRoundedCornerShape(18.dp)
 
-    val atOrigin = remember {
-        object : PopupPositionProvider {
-            override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize) = IntOffset.Zero
-        }
-    }
-
-    PcPopup(atOrigin, onDismissRequest = onClose, properties = PopupProperties(focusable = true, clippingEnabled = false)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(if (isLight) Color(0x38000000) else Color(0x56000000))
-                .pointerInput(Unit) { detectTapGestures { onClose() } },
-            contentAlignment = Alignment.Center,
-        ) {
-            BoxWithConstraints(
+    BoxWithConstraints(
                 Modifier
                     .fillMaxWidth(0.90f)
                     .fillMaxHeight(0.88f)
-                    .shadow(24.dp, dialogShape, ambientColor = Color(0x38000000), spotColor = Color(0x4A000000))
+                    .then(modalMod)
                     .liquidGlassMenu(corner = 26.dp, overPanel = true)
-                    .pointerInput(Unit) { detectTapGestures { } }
+                    .takingItsPresses()
                     .padding(horizontal = 18.dp, vertical = 16.dp),
             ) {
                 val wide = maxWidth >= 640.dp
@@ -786,7 +852,6 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                                     Modifier
                                         .clip(CircleShape)
                                         .background(if (active) accent else cardBg)
-                                        .border(0.85.dp, if (active) accent else cardEdge, CircleShape)
                                         .clickable {
                                             if (source != src) {
                                                 source = src
@@ -807,7 +872,6 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                                     .size(34.dp)
                                     .clip(CircleShape)
                                     .background(cardBg)
-                                    .border(0.85.dp, cardEdge, CircleShape)
                                     .clickable(onClick = onClose),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -834,7 +898,6 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                                     Modifier
                                         .clip(CircleShape)
                                         .background(if (selected) accent else cardBg)
-                                        .border(0.85.dp, if (selected) accent else cardEdge, CircleShape)
                                         .clickable {
                                             category = cat
                                             if (source != FontSource.GOOGLE && query.isNotEmpty()) query = ""
@@ -866,7 +929,6 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                                     .fillMaxHeight()
                                     .clip(paneShape)
                                     .background(cardBg)
-                                    .border(0.85.dp, cardEdge, paneShape)
                                     .padding(vertical = 10.dp),
                             ) {
                                 Text(
@@ -890,7 +952,7 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                                             Modifier
                                                 .fillMaxWidth()
                                                 .height(38.dp)
-                                                .clip(RoundedCornerShape(12.dp))
+                                                .clip(SmoothRoundedCornerShape(12.dp))
                                                 .background(if (selected) accent else Color.Transparent)
                                                 .clickable {
                                                     category = cat
@@ -919,9 +981,8 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(SmoothRoundedCornerShape(14.dp))
                                     .background(cardBg)
-                                    .border(0.85.dp, cardEdge, RoundedCornerShape(14.dp))
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -1027,9 +1088,8 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(SmoothRoundedCornerShape(14.dp))
                                     .background(cardBg)
-                                    .border(0.85.dp, cardEdge, RoundedCornerShape(14.dp))
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1097,8 +1157,7 @@ internal fun FontBrowserDialog(vm: CanvasViewModel, onClose: () -> Unit) {
                     }
                 }
             }
-        }
-    }
+        
 }
 
 @Composable
@@ -1113,9 +1172,9 @@ private fun FontBrowserCard(
     onAdd: () -> Unit,
 ) {
     val cacheDir = LocalContext.current.cacheDir
-    var preview by remember(item.id) { mutableStateOf<ImageBitmap?>(null) }
-    var previewLoading by remember(item.id) { mutableStateOf(true) }
-    LaunchedEffect(item.id) {
+    var preview by remember(item.id, item.previewUrl) { mutableStateOf<ImageBitmap?>(null) }
+    var previewLoading by remember(item.id, item.previewUrl) { mutableStateOf(true) }
+    LaunchedEffect(item.id, item.previewUrl) {
         previewLoading = true
         preview = FontBrowserNetwork.fetchItemPreview(item, cacheDir)
         previewLoading = false
@@ -1125,16 +1184,15 @@ private fun FontBrowserCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(SmoothRoundedCornerShape(16.dp))
             .background(cardBg)
-            .border(0.85.dp, cardEdge, RoundedCornerShape(16.dp))
             .padding(10.dp),
     ) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(62.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(SmoothRoundedCornerShape(8.dp))
                 .background(Color.White)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             contentAlignment = Alignment.CenterStart,
@@ -1155,7 +1213,7 @@ private fun FontBrowserCard(
                         Modifier
                             .fillMaxWidth(0.74f)
                             .height(24.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(SmoothRoundedCornerShape(8.dp))
                             .background(shimmer),
                     )
                 }
@@ -1248,16 +1306,15 @@ private fun FontBrowserSkeletonGrid(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(SmoothRoundedCornerShape(16.dp))
                     .background(cardBg)
-                    .border(0.85.dp, cardEdge, RoundedCornerShape(16.dp))
                     .padding(10.dp),
             ) {
                 Box(
                     Modifier
                         .fillMaxWidth()
                         .height(62.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(SmoothRoundedCornerShape(8.dp))
                         .background(if (isLight) Color(0xD8FFFFFF) else Color(0xCCEEF0F4))
                         .padding(horizontal = 12.dp, vertical = 14.dp),
                     contentAlignment = Alignment.CenterStart,
@@ -1266,7 +1323,7 @@ private fun FontBrowserSkeletonGrid(
                         Modifier
                             .fillMaxWidth(titleFractions[idx % titleFractions.size])
                             .height(22.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(SmoothRoundedCornerShape(7.dp))
                             .background(previewShimmer),
                     )
                 }
@@ -1280,21 +1337,21 @@ private fun FontBrowserSkeletonGrid(
                             Modifier
                                 .fillMaxWidth(titleFractions[(idx + 1) % titleFractions.size])
                                 .height(12.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(SmoothRoundedCornerShape(6.dp))
                                 .background(shimmer),
                         )
                         Box(
                             Modifier
                                 .fillMaxWidth(authorFractions[idx % authorFractions.size])
                                 .height(9.dp)
-                                .clip(RoundedCornerShape(5.dp))
+                                .clip(SmoothRoundedCornerShape(5.dp))
                                 .background(shimmer),
                         )
                         Box(
                             Modifier
                                 .fillMaxWidth(0.38f)
                                 .height(8.dp)
-                                .clip(RoundedCornerShape(4.dp))
+                                .clip(SmoothRoundedCornerShape(4.dp))
                                 .background(shimmer),
                         )
                     }

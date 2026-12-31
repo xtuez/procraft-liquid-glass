@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.zIndex
 
 // buttons at least this wide, the panel growing with them (426 across for two, 630 for three) or
 // with a longer message
@@ -100,14 +101,22 @@ fun <T : Any> Alert(
     @Suppress("UNCHECKED_CAST")
     val kept = last[0] as T? ?: return
     if (shown <= 0f) return
-    PcPopup(
-        textScale = MATCHED_POPUP_TEXT,
-        alignment = Alignment.Center,
-        onDismissRequest = { if (value != null) onCancel() },
-        properties = PopupProperties(focusable = value != null, clippingEnabled = false),
-    ) {
+    val galleryGlass = LocalGalleryGlassBackdrop.current
+    val glassOn = !Pc.disableLiquidGlass
+    val useGalleryGlass = glassOn && galleryGlass != null
+    val scrimAlpha = if (glassOn) (if (Pc.light) 0.22f else 0.42f) else ALERT_DIM
+    val titleInk = if (glassOn) (if (Pc.light) Color(0xFF111216) else Color.White) else AlertInk
+    val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC1E2026) else Color(0xD8E8EAF0)) else AlertInk
+    val cancelFill = if (glassOn) (if (Pc.light) Color(0x1E000000) else Color(0x26FFFFFF)) else AlertCancelFill
+    val cancelInk = if (glassOn) (if (Pc.light) Color(0xFF141418) else Color.White) else AlertCancelInk
+    val cancelBorder = Color.Transparent
+    val destroyFill = if (glassOn) (if (Pc.light) Color(0xEBFF2D2B) else Color(0xE2FF3B30)) else AlertDestroyFill
+    val accentFill = if (glassOn) Pc.Accent.copy(alpha = 0.88f) else Pc.Accent
+    val actionBorder = Color.Transparent
+
+    val bodyOverlay: @Composable () -> Unit = {
         Box(
-            Modifier.fillMaxSize().background(Color.Black.copy(alpha = ALERT_DIM * shown))
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = scrimAlpha * shown))
                 // (asking for a name, above the keyboard as it comes up, and high in the screen)
                 .then(if (field != null) Modifier.imePadding() else Modifier)
                 // nothing under it is touched while it is up, and a tap beside the panel cancels
@@ -135,54 +144,98 @@ fun <T : Any> Alert(
             val width = (words + AlertTextSide * 2).coerceIn(need, maxOf(AlertMostWidth, need))
             // a title wider than the panel at its widest goes onto a second line, rather than cut off
             val titleWraps = titled > width - AlertSide * 2
-            Column(
-                Modifier.width(width).graphicsLayer {
-                    alpha = shown
-                    val k = ALERT_START_SCALE + (1f - ALERT_START_SCALE) * shown
-                    scaleX = k
-                    scaleY = k
-                }.liquidGlassMenu(24.dp, overPanel = true)
-                    // a tap on the panel itself is not one beside it
-                    .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }
-                    .padding(start = AlertSide, end = AlertSide, top = 21.dp, bottom = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Row(if (titleWraps) Modifier.heightIn(min = 31.dp) else Modifier.height(31.dp), verticalAlignment = Alignment.CenterVertically) {
-                    icon?.let {
-                        Icon(it, contentDescription = null, tint = Pc.Accent, modifier = Modifier.size(24.dp))
-                        Spacer(Modifier.width(8.dp))
+            val animMod = Modifier.width(width).graphicsLayer {
+                alpha = shown
+                val k = ALERT_START_SCALE + (1f - ALERT_START_SCALE) * shown
+                scaleX = k
+                scaleY = k
+            }.pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }
+
+            val cardInner: @Composable () -> Unit = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (useGalleryGlass) {
+                                Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x34101218))
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(start = AlertSide, end = AlertSide, top = 22.dp, bottom = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(if (titleWraps) Modifier.heightIn(min = 31.dp) else Modifier.height(31.dp), verticalAlignment = Alignment.CenterVertically) {
+                        icon?.let {
+                            Icon(it, contentDescription = null, tint = Pc.Accent, modifier = Modifier.size(24.dp))
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(title(kept), color = titleInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = if (titleWraps) 2 else 1, textAlign = TextAlign.Center)
                     }
-                    Text(title(kept), color = AlertInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = if (titleWraps) 2 else 1, textAlign = TextAlign.Center)
-                }
-                Spacer(Modifier.height(13.dp))
-                said.takeIf { it.isNotEmpty() }?.let { Text(it, color = AlertInk, fontSize = 16.sp, lineHeight = 20.sp, textAlign = TextAlign.Center) }
-                // a field for a name (a layout saved or renamed), when there is one
-                field?.let { text ->
-                    androidx.compose.foundation.text.BasicTextField(
-                        text,
-                        onValueChange = onField,
-                        singleLine = true,
-                        textStyle = androidx.compose.ui.text.TextStyle(color = AlertInk, fontSize = 17.sp),
-                        cursorBrush = androidx.compose.ui.graphics.SolidColor(Pc.Accent),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = AlertTextSide - AlertSide).height(40.dp)
-                            .clip(RoundedCornerShape(10.dp)).background(AlertCancelFill).padding(horizontal = 12.dp, vertical = 10.dp),
-                    )
-                }
-                Spacer(Modifier.height(27.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AlertButtonGap)) {
-                    // a first choice of three, blue too (a tap outside still cancels), or Cancel; a
-                    // notice has its action alone
-                    if (alone) {
-                        // nothing before it
-                    } else if (first != null) {
-                        AlertButton(cancel, Pc.Accent, Color.White, Modifier.weight(1f)) { if (value != null) first(kept) }
-                    } else {
-                        AlertButton(cancel, AlertCancelFill, AlertCancelInk, Modifier.weight(1f)) { if (value != null) onCancel() }
+                    Spacer(Modifier.height(13.dp))
+                    said.takeIf { it.isNotEmpty() }?.let { Text(it, color = bodyInk, fontSize = 16.sp, lineHeight = 20.sp, textAlign = TextAlign.Center) }
+                    // a field for a name (a layout saved or renamed), when there is one
+                    field?.let { text ->
+                        androidx.compose.foundation.text.BasicTextField(
+                            text,
+                            onValueChange = onField,
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(color = titleInk, fontSize = 17.sp),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(Pc.Accent),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = AlertTextSide - AlertSide).height(40.dp)
+                                .clip(SmoothRoundedCornerShape(12.dp)).background(cancelFill)
+                                .then(if (cancelBorder.alpha > 0.004f) Modifier.border(0.75.dp, cancelBorder, SmoothRoundedCornerShape(12.dp)) else Modifier)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
                     }
-                    extra?.let { AlertButton(it, Pc.Accent, Color.White, Modifier.weight(1f)) { if (value != null) onExtra(kept) } }
-                    AlertButton(action, if (destructive) AlertDestroyFill else Pc.Accent, Color.White, Modifier.weight(1f)) { if (value != null) onAction(kept) }
+                    Spacer(Modifier.height(27.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AlertButtonGap)) {
+                        // a first choice of three, blue too (a tap outside still cancels), or Cancel; a
+                        // notice has its action alone
+                        if (alone) {
+                            // nothing before it
+                        } else if (first != null) {
+                            AlertButton(cancel, accentFill, Color.White, Modifier.weight(1f), actionBorder) { if (value != null) first(kept) }
+                        } else {
+                            AlertButton(cancel, cancelFill, cancelInk, Modifier.weight(1f), cancelBorder) { if (value != null) onCancel() }
+                        }
+                        extra?.let { AlertButton(it, accentFill, Color.White, Modifier.weight(1f), actionBorder) { if (value != null) onExtra(kept) } }
+                        AlertButton(action, if (destructive) destroyFill else accentFill, Color.White, Modifier.weight(1f), actionBorder) { if (value != null) onAction(kept) }
+                    }
                 }
             }
+
+            if (useGalleryGlass) {
+                GalleryLiquidGlassSurface(
+                    corner = 28.dp,
+                    galleryLayer = galleryGlass!!.layer,
+                    galleryOrigin = { galleryGlass.originProvider() },
+                    scrollTick = { galleryGlass.scrollTickProvider() + (shown * 1000f).toInt() },
+                    modifier = animMod,
+                ) {
+                    cardInner()
+                }
+            } else {
+                Box(animMod.liquidGlassMenu(28.dp, overPanel = true)) {
+                    cardInner()
+                }
+            }
+        }
+    }
+
+    if (useGalleryGlass) {
+        androidx.activity.compose.BackHandler(enabled = value != null) { onCancel() }
+        Box(Modifier.fillMaxSize().zIndex(120f)) {
+            bodyOverlay()
+        }
+    } else {
+        PcPopup(
+            textScale = MATCHED_POPUP_TEXT,
+            alignment = Alignment.Center,
+            onDismissRequest = { if (value != null) onCancel() },
+            properties = PopupProperties(focusable = value != null, clippingEnabled = false),
+        ) {
+            bodyOverlay()
         }
     }
 }
@@ -254,98 +307,159 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
     val kept = last[0] ?: return
     val check by animateFloatAsState(if (kept.done) 1f else 0f, tween(EXPORT_CHECK_DRAW_MS), label = tr("export check"))
     if (appear <= 0f) return
-    PcPopup(
-        textScale = MATCHED_POPUP_TEXT,
-        alignment = Alignment.Center,
-        onDismissRequest = {},
-        properties = PopupProperties(focusable = shown != null, clippingEnabled = false),
-    ) {
+    val galleryGlass = LocalGalleryGlassBackdrop.current
+    val glassOn = !Pc.disableLiquidGlass
+    val useGalleryGlass = glassOn && galleryGlass != null
+    val scrimAlpha = if (glassOn) (if (Pc.light) 0.22f else 0.42f) else ALERT_DIM
+    val titleInk = if (glassOn) (if (Pc.light) Color(0xFF111216) else Color.White) else AlertInk
+    val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC1E2026) else Color(0xD8E8EAF0)) else AlertInk
+    val cancelFill = if (glassOn) (if (Pc.light) Color(0x1E000000) else Color(0x26FFFFFF)) else AlertCancelFill
+    val cancelInk = if (glassOn) (if (Pc.light) Color(0xFF141418) else Color.White) else AlertCancelInk
+    val cancelBorder = Color.Transparent
+
+    val cardOverlay: @Composable () -> Unit = {
         Box(
-            Modifier.fillMaxSize().background(Color.Black.copy(alpha = ALERT_DIM * appear))
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = scrimAlpha * appear))
                 .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
             contentAlignment = Alignment.Center,
         ) {
-            Column(
-                Modifier.width(ExportCardWidth).graphicsLayer {
-                    alpha = appear
-                    val k = ALERT_START_SCALE + (1f - ALERT_START_SCALE) * appear
-                    scaleX = k
-                    scaleY = k
-                }.liquidGlassMenu(24.dp, overPanel = true)
-                    .padding(start = 17.dp, end = 17.dp, top = 21.dp + if (kept.detail != null) ImportTitleDrop else 0.dp, bottom = 15.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Row(Modifier.height(31.dp), verticalAlignment = Alignment.CenterVertically) {
-                    // the glyph 22 tall (it fills 18.6 of its 50 frame), 13 before the title
-                    val importing = kept.detail != null
-                    Box(
-                        Modifier.size(if (importing) ImportGlyphWidth else 22.dp, 31.dp).offset(y = if (importing) ImportGlyphDrop else 0.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(glyph, contentDescription = null, tint = Pc.Accent, modifier = Modifier.requiredSize(59.dp))
-                    }
-                    Spacer(Modifier.width(if (importing) ImportGlyphGap else 13.dp))
-                    Text(title, color = AlertInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                }
-                val detail = kept.detail
-                if (detail == null) {
-                    Spacer(Modifier.height(40.dp))
-                } else {
-                    Box(Modifier.fillMaxWidth().height(ImportNameBlock), contentAlignment = Alignment.TopCenter) {
-                        Text(
-                            detail,
-                            color = AlertInk,
-                            fontSize = 18.sp,
-                            maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.MiddleEllipsis,
-                            modifier = Modifier.paddingFromBaseline(top = ImportNameBaseline),
+            val animMod = Modifier.width(ExportCardWidth).graphicsLayer {
+                alpha = appear
+                val k = ALERT_START_SCALE + (1f - ALERT_START_SCALE) * appear
+                scaleX = k
+                scaleY = k
+            }
+            val cardInner: @Composable () -> Unit = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (useGalleryGlass) {
+                                Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x34101218))
+                            } else {
+                                Modifier
+                            },
                         )
-                    }
-                }
-                val accent = Pc.Accent
-                androidx.compose.foundation.Canvas(Modifier.size(ExportPie)) {
-                    val r = size.minDimension / 2f
-                    val ring = ExportRing.toPx()
-                    if (kept.done) {
-                        drawCircle(accent, r)
-                        // the check drawn along its length as it shows
-                        val path = androidx.compose.ui.graphics.Path().apply {
-                            ExportCheck.forEachIndexed { i, (x, y) ->
-                                val at = center + androidx.compose.ui.geometry.Offset(x.dp.toPx(), y.dp.toPx())
-                                if (i == 0) moveTo(at.x, at.y) else lineTo(at.x, at.y)
-                            }
+                        .padding(start = 17.dp, end = 17.dp, top = 21.dp + if (kept.detail != null) ImportTitleDrop else 0.dp, bottom = 15.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(Modifier.height(31.dp), verticalAlignment = Alignment.CenterVertically) {
+                        // the glyph 22 tall (it fills 18.6 of its 50 frame), 13 before the title
+                        val importing = kept.detail != null
+                        Box(
+                            Modifier.size(if (importing) ImportGlyphWidth else 22.dp, 31.dp).offset(y = if (importing) ImportGlyphDrop else 0.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(glyph, contentDescription = null, tint = Pc.Accent, modifier = Modifier.requiredSize(59.dp))
                         }
-                        val measure = androidx.compose.ui.graphics.PathMeasure().apply { setPath(path, false) }
-                        val part = androidx.compose.ui.graphics.Path()
-                        if (check > 0f && measure.getSegment(0f, measure.length * check, part, true)) {
-                            drawPath(
-                                part,
-                                Color.White,
-                                style = androidx.compose.ui.graphics.drawscope.Stroke(
-                                    ExportCheckWidth.toPx(),
-                                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
-                                    join = androidx.compose.ui.graphics.StrokeJoin.Round,
-                                ),
+                        Spacer(Modifier.width(if (importing) ImportGlyphGap else 13.dp))
+                        Text(title, color = titleInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                    val detail = kept.detail
+                    if (detail == null) {
+                        Spacer(Modifier.height(40.dp))
+                    } else {
+                        Box(Modifier.fillMaxWidth().height(ImportNameBlock), contentAlignment = Alignment.TopCenter) {
+                            Text(
+                                detail,
+                                color = bodyInk,
+                                fontSize = 18.sp,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.MiddleEllipsis,
+                                modifier = Modifier.paddingFromBaseline(top = ImportNameBaseline),
                             )
                         }
-                    } else {
-                        drawCircle(accent, r - ring / 2f, style = androidx.compose.ui.graphics.drawscope.Stroke(ring))
-                        drawArc(accent, -90f, 360f * kept.progress.coerceIn(0f, 1f), useCenter = true)
+                    }
+                    val accent = Pc.Accent
+                    androidx.compose.foundation.Canvas(Modifier.size(ExportPie)) {
+                        val r = size.minDimension / 2f
+                        val ring = ExportRing.toPx()
+                        if (kept.done) {
+                            drawCircle(accent, r)
+                            // the check drawn along its length as it shows
+                            val path = androidx.compose.ui.graphics.Path().apply {
+                                ExportCheck.forEachIndexed { i, (x, y) ->
+                                    val at = center + androidx.compose.ui.geometry.Offset(x.dp.toPx(), y.dp.toPx())
+                                    if (i == 0) moveTo(at.x, at.y) else lineTo(at.x, at.y)
+                                }
+                            }
+                            val measure = androidx.compose.ui.graphics.PathMeasure().apply { setPath(path, false) }
+                            val part = androidx.compose.ui.graphics.Path()
+                            if (check > 0f && measure.getSegment(0f, measure.length * check, part, true)) {
+                                drawPath(
+                                    part,
+                                    Color.White,
+                                    style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                        ExportCheckWidth.toPx(),
+                                        cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                        join = androidx.compose.ui.graphics.StrokeJoin.Round,
+                                    ),
+                                )
+                            }
+                        } else {
+                            drawCircle(accent, r - ring / 2f, style = androidx.compose.ui.graphics.drawscope.Stroke(ring))
+                            drawArc(accent, -90f, 360f * kept.progress.coerceIn(0f, 1f), useCenter = true)
+                        }
+                    }
+                    Spacer(Modifier.height(if (onCancel != null) 22.dp else 7.dp))
+                    if (onCancel != null) {
+                        AlertButton(tr("Cancel"), cancelFill, cancelInk, Modifier.fillMaxWidth(), cancelBorder) { if (shown != null && !kept.done) onCancel() }
                     }
                 }
-                Spacer(Modifier.height(if (onCancel != null) 22.dp else 7.dp))
-                if (onCancel != null) {
-                    AlertButton(tr("Cancel"), AlertCancelFill, AlertCancelInk, Modifier.fillMaxWidth()) { if (shown != null && !kept.done) onCancel() }
+            }
+            if (useGalleryGlass) {
+                GalleryLiquidGlassSurface(
+                    corner = 28.dp,
+                    galleryLayer = galleryGlass!!.layer,
+                    galleryOrigin = { galleryGlass.originProvider() },
+                    scrollTick = { galleryGlass.scrollTickProvider() + (appear * 1000f).toInt() },
+                    modifier = animMod,
+                ) {
+                    cardInner()
+                }
+            } else {
+                Box(animMod.liquidGlassMenu(28.dp, overPanel = true)) {
+                    cardInner()
                 }
             }
+        }
+    }
+
+    if (useGalleryGlass) {
+        Box(Modifier.fillMaxSize().zIndex(120f)) {
+            cardOverlay()
+        }
+    } else {
+        PcPopup(
+            textScale = MATCHED_POPUP_TEXT,
+            alignment = Alignment.Center,
+            onDismissRequest = {},
+            properties = PopupProperties(focusable = shown != null, clippingEnabled = false),
+        ) {
+            cardOverlay()
         }
     }
 }
 
 @Composable
-private fun AlertButton(label: String, fill: Color, ink: Color, modifier: Modifier, onClick: () -> Unit) {
-    Box(modifier.height(48.dp).clip(CircleShape).background(fill).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Text(label, color = ink, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+private fun AlertButton(
+    label: String,
+    fill: Color,
+    ink: Color,
+    modifier: Modifier,
+    borderColor: Color = Color.Transparent,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier
+            .height(48.dp)
+            .clip(CircleShape)
+            .background(fill)
+            .then(if (borderColor.alpha > 0.004f) Modifier.border(0.75.dp, borderColor, CircleShape) else Modifier)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 

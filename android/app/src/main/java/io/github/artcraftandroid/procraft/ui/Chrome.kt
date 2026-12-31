@@ -169,13 +169,13 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) 
                     Modifier
                 } else {
                     Modifier
-                        .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-                        .background(Pc.Bar, RoundedCornerShape(corner))
+                        .clip(SmoothRoundedCornerShape(corner))
+                        .background(Pc.Bar, SmoothRoundedCornerShape(corner))
                 }
             } else {
                 Modifier
                     .then(rememberFrost(corner, BarGlass(shown = shown)))
-                    .clip(RoundedCornerShape(corner))
+                    .clip(SmoothRoundedCornerShape(corner))
             }
         }
 
@@ -189,7 +189,7 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) 
             glassSurface = { shown -> glassEffect(shown) },
         ) {
             Row(
-                Modifier.keepsItsTouches().trackGlassZone(GlassZone.TOP_LEFT, enabled = !vm.barsHidden).padding(horizontal = 8.dp),
+                Modifier.keepsItsTouches().trackGlassZone(GlassZone.TOP_LEFT, enabled = !vm.barsHidden).padding(start = 20.dp, end = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(fit.actionGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -343,7 +343,7 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
     val gap = if (left) fit.actionGap else fit.toolGap
     val c = barCorners(edges ?: io.github.artcraftandroid.procraft.core.BarSides(left = false, top = false, right = false, bottom = false), Pc.BarHeight / 2)
     val halfZone = if (left) GlassZone.TOP_LEFT else GlassZone.TOP_RIGHT
-    val glass = modifier.clip(RoundedCornerShape(c[0], c[1], c[2], c[3])).background(Pc.Bar).keepsItsTouches().trackGlassZone(halfZone, enabled = !vm.barsHidden)
+    val glass = modifier.clip(SmoothRoundedCornerShape(c[0], c[1], c[2], c[3])).background(Pc.Bar).keepsItsTouches().trackGlassZone(halfZone, enabled = !vm.barsHidden)
     ProvideGlassInk(halfZone, fallbackGlyph = Pc.BarGlyph, fallbackText = Pc.BarText, fallbackRing = Pc.ColorRing) {
         if (upright) {
             androidx.compose.foundation.layout.Column(
@@ -515,7 +515,8 @@ fun SideBar(
     val opacityTop = OpacityTrackTop - shorter
     // its glass slides out with it as the interface hides, its screen side's corners off the screen
     val floatPad = if (edges == null) 16.dp else 0.dp
-    val topExt = if (vm.showSliderPercentages) 16.dp else 0.dp
+    val topExt = if (vm.showSliderPercentages) 24.dp else 0.dp
+    val botExt = if (vm.showSliderPercentages) 18.dp else 0.dp
     val pillCorner = if (edges == null) Pc.SideBarWidth / 2 else Pc.SideBarCorner
     val aside = with(androidx.compose.ui.platform.LocalDensity.current) { (Pc.SideBarWidth + floatPad).toPx() } * (1f - shown) * if (right) 1f else -1f
     val moved = Offset(aside, 0f)
@@ -535,8 +536,8 @@ fun SideBar(
         floatMargin
             .then(turn)
             .then(modifier)
-            .then(if (Pc.disableLiquidGlass) Modifier.shadow(8.dp, RoundedCornerShape(pillCorner)) else rememberFrost(pillCorner, body))
-            .size(Pc.SideBarWidth, Pc.SideBarHeight - shorter * 2 + topExt)
+            .then(if (Pc.disableLiquidGlass) Modifier.clip(SmoothRoundedCornerShape(pillCorner)) else rememberFrost(pillCorner, body))
+            .size(Pc.SideBarWidth, Pc.SideBarHeight - shorter * 2 + topExt + botExt)
             // a touch on it keeps a slider's panel up
             .onGloballyPositioned { vm.sideBarOnWindow = it.boundsInWindow() }
             .drawBehind {
@@ -576,11 +577,11 @@ fun SideBar(
     ) {
         if (vm.showSliderPercentages) {
             val sideTopInk = rememberAdaptiveGlassInk(GlassZone.SIDE_TOP, fallbackGlyph = Pc.SideGlyph, fallbackDisabled = Pc.SideGlyphDisabled)
-            Box(Modifier.offset(x(SliderLeft, Pc.SliderWidth), SizeTrackTop + topExt - 16.dp).size(Pc.SliderWidth, 16.dp).trackGlassZone(GlassZone.SIDE_TOP, enabled = !vm.barsHidden).tap { vm.openSliderNumeric(true, (SizeTrackTop + topExt - 16.dp).value) }, contentAlignment = Alignment.Center) {
+            Box(Modifier.offset(0.dp, SizeTrackTop + topExt - 27.dp).size(Pc.SideBarWidth, 26.dp).registerMorphAnchor("slider_num_size", 12.dp).trackGlassZone(GlassZone.SIDE_TOP, enabled = !vm.barsHidden).tap { vm.openSliderNumeric(true, (SizeTrackTop + topExt - 27.dp).value) }, contentAlignment = Alignment.Center) {
                 Text("${sideSliderShownPercent(true, vm.size)}%", color = sideTopInk.text, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
-        BrushSlider(vm.size, vm::changeSize, Modifier.offset(x(SliderLeft, Pc.SliderWidth), SizeTrackTop + topExt).then(if (Pc.disableLiquidGlass) Modifier.background(Pc.SliderTrack, RoundedCornerShape(Pc.SliderCorner)) else track?.let { rememberFrost(Pc.SliderCorner, it) } ?: Modifier), panel(vm, CanvasViewModel.SliderPanel.SIZE), vm.sizeNotches, trackHeight)
+        BrushSlider(vm.size, vm::changeSize, Modifier.offset(x(SliderLeft, Pc.SliderWidth), SizeTrackTop + topExt).then(if (Pc.disableLiquidGlass) Modifier.background(Pc.SliderTrack, SmoothRoundedCornerShape(Pc.SliderCorner)) else track?.let { rememberFrost(Pc.SliderCorner, it) } ?: Modifier), panel(vm, CanvasViewModel.SliderPanel.SIZE), vm.sizeNotches, trackHeight)
         // the modify button: the next touch on the canvas picks a colour
         // (where it is on the window as a touch goes on: the bar may move under the finger)
         val placed = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
@@ -635,11 +636,11 @@ fun SideBar(
         }
         if (vm.showSliderPercentages) {
             val sideBotInk = rememberAdaptiveGlassInk(GlassZone.SIDE_BOTTOM, fallbackGlyph = Pc.SideGlyph, fallbackDisabled = Pc.SideGlyphDisabled)
-            Box(Modifier.offset(x(SliderLeft, Pc.SliderWidth), opacityTop + trackHeight + topExt).size(Pc.SliderWidth, 16.dp).trackGlassZone(GlassZone.SIDE_BOTTOM, enabled = !vm.barsHidden).tap { vm.openSliderNumeric(false, (opacityTop + trackHeight + topExt).value) }, contentAlignment = Alignment.Center) {
+            Box(Modifier.offset(0.dp, opacityTop + trackHeight + topExt + 4.dp).size(Pc.SideBarWidth, 26.dp).registerMorphAnchor("slider_num_opacity", 12.dp).trackGlassZone(GlassZone.SIDE_BOTTOM, enabled = !vm.barsHidden).tap { vm.openSliderNumeric(false, (opacityTop + trackHeight + topExt + 4.dp).value) }, contentAlignment = Alignment.Center) {
                 Text("${sideSliderShownPercent(false, vm.opacity)}%", color = sideBotInk.text, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
-        BrushSlider(vm.opacity, vm::changeOpacity, Modifier.offset(x(SliderLeft, Pc.SliderWidth), opacityTop + topExt).then(if (Pc.disableLiquidGlass) Modifier.background(Pc.SliderTrack, RoundedCornerShape(Pc.SliderCorner)) else track?.let { rememberFrost(Pc.SliderCorner, it) } ?: Modifier), panel(vm, CanvasViewModel.SliderPanel.OPACITY), vm.opacityNotches, trackHeight)
+        BrushSlider(vm.opacity, vm::changeOpacity, Modifier.offset(x(SliderLeft, Pc.SliderWidth), opacityTop + topExt).then(if (Pc.disableLiquidGlass) Modifier.background(Pc.SliderTrack, SmoothRoundedCornerShape(Pc.SliderCorner)) else track?.let { rememberFrost(Pc.SliderCorner, it) } ?: Modifier), panel(vm, CanvasViewModel.SliderPanel.OPACITY), vm.opacityNotches, trackHeight)
         // beside the slider it belongs to, a little above it, outside the bar — with Liquid Glass Morph
         val lastSliderWhich = remember { androidx.compose.runtime.mutableStateOf(CanvasViewModel.SliderPanel.SIZE) }
         vm.sliderPanel?.let { lastSliderWhich.value = it }
@@ -689,8 +690,8 @@ fun SideBar(
             }
         }
         // held, each goes on undoing or redoing until let go
-        SideButton(PcIcons.Undo, tr("Undo"), vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2 + topExt), repeats = true, zone = GlassZone.SIDE_UNDO) { vm.undoByPerson() }
-        SideButton(PcIcons.Redo, tr("Redo"), vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2 + topExt), repeats = true, zone = GlassZone.SIDE_REDO) { vm.redoByPerson() }
+        SideButton(PcIcons.Undo, tr("Undo"), vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2 + topExt + botExt), repeats = true, zone = GlassZone.SIDE_UNDO) { vm.undoByPerson() }
+        SideButton(PcIcons.Redo, tr("Redo"), vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2 + topExt + botExt), repeats = true, zone = GlassZone.SIDE_REDO) { vm.redoByPerson() }
     }
 }
 
@@ -765,15 +766,15 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
             Modifier
         } else {
             Modifier
-                .shadow(4.dp, RoundedCornerShape(22.dp))
-                .clip(RoundedCornerShape(22.dp))
+                .then(if (Pc.disableLiquidGlass) Modifier.clip(SmoothRoundedCornerShape(22.dp)) else Modifier)
+                .clip(SmoothRoundedCornerShape(22.dp))
                 .background(SliderPanelFill)
-                .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp))
+                .border(1.dp, Pc.GlassMenuEdge, SmoothRoundedCornerShape(22.dp))
         }
     } else {
         Modifier
             .then(rememberFrost(22.dp, BarGlass(shown = 1f - gone().coerceIn(0f, 1f))))
-            .then(if (morphing) Modifier else Modifier.clip(RoundedCornerShape(22.dp)))
+            .then(if (morphing) Modifier else Modifier.clip(SmoothRoundedCornerShape(22.dp)))
     }
 
     Box(
@@ -1158,12 +1159,12 @@ fun BottomTopRightBar(
         return if (Pc.disableLiquidGlass) {
             if (eff <= 0.01f) Modifier
             else Modifier
-                .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-                .background(Pc.Bar, RoundedCornerShape(corner))
+                .clip(SmoothRoundedCornerShape(corner))
+                .background(Pc.Bar, SmoothRoundedCornerShape(corner))
         } else {
             Modifier
                 .then(rememberFrost(corner, BarGlass(shown = eff, moved = Offset(0f, upPx))))
-                .clip(RoundedCornerShape(corner))
+                .clip(SmoothRoundedCornerShape(corner))
         }
     }
 
@@ -1373,12 +1374,12 @@ fun BottomUnifiedBar(
         return if (Pc.disableLiquidGlass) {
             if (eff <= 0.01f) Modifier
             else Modifier
-                .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-                .background(Pc.Bar, RoundedCornerShape(corner))
+                .clip(SmoothRoundedCornerShape(corner))
+                .background(Pc.Bar, SmoothRoundedCornerShape(corner))
         } else {
             Modifier
                 .then(rememberFrost(corner, BarGlass(shown = eff, moved = Offset(0f, downPx))))
-                .clip(RoundedCornerShape(corner))
+                .clip(SmoothRoundedCornerShape(corner))
         }
     }
 
@@ -1492,6 +1493,7 @@ fun BottomUnifiedBar(
                                 Modifier
                                     .widthIn(min = 32.dp)
                                     .height(34.dp)
+                                    .registerMorphAnchor("slider_num_size", 10.dp)
                                     .onGloballyPositioned { sizePctAnchorRef[0] = it.boundsInRoot() }
                                     .tap {
                                         val b = sizePctAnchorRef[0]
@@ -1525,6 +1527,7 @@ fun BottomUnifiedBar(
                                 Modifier
                                     .widthIn(min = 36.dp)
                                     .height(34.dp)
+                                    .registerMorphAnchor("slider_num_opacity", 10.dp)
                                     .onGloballyPositioned { opacityPctAnchorRef[0] = it.boundsInRoot() }
                                     .tap {
                                         val b = opacityPctAnchorRef[0]
@@ -1715,12 +1718,12 @@ fun BottomToolRail(
         return if (Pc.disableLiquidGlass) {
             if (eff <= 0.01f) Modifier
             else Modifier
-                .shadow(elevation = 8.dp, shape = RoundedCornerShape(corner))
-                .background(Pc.Bar, RoundedCornerShape(corner))
+                .clip(SmoothRoundedCornerShape(corner))
+                .background(Pc.Bar, SmoothRoundedCornerShape(corner))
         } else {
             Modifier
                 .then(rememberFrost(corner, BarGlass(shown = eff, moved = Offset(asidePx, 0f))))
-                .clip(RoundedCornerShape(corner))
+                .clip(SmoothRoundedCornerShape(corner))
         }
     }
 

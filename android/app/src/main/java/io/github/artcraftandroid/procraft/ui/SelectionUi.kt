@@ -149,7 +149,7 @@ fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
             SelectionPopup.FEATHER -> {
                 MenuTitle(tr("Feather"))
                 Spacer(Modifier.height(4.dp))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup).padding(vertical = 8.dp)) {
+                Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(MenuGroupCorner)).background(MenuGroup).padding(vertical = 8.dp)) {
                     val amount = vm.featherAmount
                     SliderRow(tr("Amount"), amount, if (amount <= 0f) tr("None") else "${(amount * 100).roundToInt()}%", onEnd = { vm.featherLetGo() }) { vm.featherTo(it) }
                 }
@@ -204,13 +204,13 @@ internal fun SavedSelectionRow(i: Int, thumbnail: ImageBitmap?, open: Boolean, o
     val x by animateFloatAsState(if (dragging) dragX else if (open) -reveal else 0f, if (dragging) snap() else Motion.swipeSettle(), label = "swipe")
     Box(Modifier.fillMaxWidth().height(51.dp).clipToBounds()) {
         Box(
-            Modifier.align(Alignment.CenterEnd).padding(end = 13.dp).size(59.dp, 38.dp).clip(RoundedCornerShape(11.dp)).background(SavedDelete).tap(onDelete),
+            Modifier.align(Alignment.CenterEnd).padding(end = 13.dp).size(59.dp, 38.dp).clip(SmoothRoundedCornerShape(11.dp)).background(SavedDelete).tap(onDelete),
             contentAlignment = Alignment.Center,
         ) {
             Text(tr("Delete"), color = Color.White, fontSize = 15.sp, maxLines = 1)
         }
         Row(
-            Modifier.fillMaxSize().offset { IntOffset(x.roundToInt(), 0) }.clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)
+            Modifier.fillMaxSize().offset { IntOffset(x.roundToInt(), 0) }.clip(SmoothRoundedCornerShape(MenuGroupCorner)).background(MenuGroup)
                 .pointerInput(i) {
                     detectRowSwipe(
                         onDragStart = {
@@ -230,7 +230,7 @@ internal fun SavedSelectionRow(i: Int, thumbnail: ImageBitmap?, open: Boolean, o
                 .tap(onTap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(64.dp, 46.dp).clip(RoundedCornerShape(topStart = MenuGroupCorner, bottomStart = MenuGroupCorner)).background(SavedThumb), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(64.dp, 46.dp).clip(SmoothRoundedCornerShape(topStart = MenuGroupCorner, bottomStart = MenuGroupCorner)).background(SavedThumb), contentAlignment = Alignment.Center) {
                 thumbnail?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
             }
             Spacer(Modifier.width(14.dp))
@@ -496,7 +496,7 @@ fun CompactSelectionPanel(
                                                     Modifier
                                                         .weight(1f)
                                                         .height(38.dp)
-                                                        .clip(RoundedCornerShape(11.dp))
+                                                        .clip(SmoothRoundedCornerShape(11.dp))
                                                         .background(if (chosen) Pc.Accent else Pc.ActionsGroup)
                                                         .tap { vm.chooseSelectionKind(kind) }
                                                         .padding(horizontal = 10.dp),
@@ -528,7 +528,7 @@ fun CompactSelectionPanel(
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(SmoothRoundedCornerShape(12.dp))
                                         .background(Pc.ActionsGroup)
                                         .padding(3.dp),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -539,7 +539,7 @@ fun CompactSelectionPanel(
                                         Modifier
                                             .weight(1f)
                                             .height(34.dp)
-                                            .clip(RoundedCornerShape(9.dp))
+                                            .clip(SmoothRoundedCornerShape(9.dp))
                                             .background(if (addActive) Pc.Accent else Color.Transparent)
                                             .tap { if (joins) vm.chooseSelectionRemoves(false) },
                                         verticalAlignment = Alignment.CenterVertically,
@@ -564,7 +564,7 @@ fun CompactSelectionPanel(
                                         Modifier
                                             .weight(1f)
                                             .height(34.dp)
-                                            .clip(RoundedCornerShape(9.dp))
+                                            .clip(SmoothRoundedCornerShape(9.dp))
                                             .background(if (removeActive) Pc.Accent else Color.Transparent)
                                             .then(if (removable) Modifier.tap { vm.chooseSelectionRemoves(true) } else Modifier),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -611,7 +611,7 @@ fun CompactSelectionPanel(
                                     Row(
                                         modifier
                                             .height(42.dp)
-                                            .clip(RoundedCornerShape(11.dp))
+                                            .clip(SmoothRoundedCornerShape(11.dp))
                                             .background(if (highlighted) Pc.Accent else Pc.ActionsGroup)
                                             .then(if (enabled) Modifier.tap(onClick) else Modifier)
                                             .padding(horizontal = 10.dp),
@@ -648,7 +648,7 @@ fun CompactSelectionPanel(
                                 Column(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .clip(SmoothRoundedCornerShape(13.dp))
                                         .background(Pc.ActionsGroup),
                                 ) {
                                     val featherEnabled = has || drawing

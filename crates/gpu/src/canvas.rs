@@ -908,15 +908,18 @@ const BACKDROP_TEXELS_WEAK: f32 = 2.5;
 struct BackdropGpu {
     size: (u32, u32),
     format: wgpu::TextureFormat,
-    views: [wgpu::TextureView; 3],
-    binds: [wgpu::BindGroup; 3],
+    mips: u32,
+    mip_views: Vec<wgpu::TextureView>,
+    mip_binds: Vec<wgpu::BindGroup>,
+    full_bind: wgpu::BindGroup,
     made: Option<FrostMade>,
-    /// Regions (in small-texture texels: [x0, y0, x1, y1]) freshly blurred for `made`.
+    /// Regions (in mip-0 texels: [x0, y0, x1, y1]) freshly downsampled for `made`.
     drawn_regions: Vec<[u32; 4]>,
 }
 
 /// The windows' own scene (see [`Canvas::windows_ready`]): drawn just where they are, fine enough
 /// for their thin glass, and blurred; and what it was drawn for.
+#[allow(dead_code)]
 struct WindowsGpu {
     small: BackdropGpu,
     made: Option<WindowsMade>,
@@ -925,6 +928,7 @@ struct WindowsGpu {
 /// What the windows' scene was drawn for: the glass's (see [`FrostMade`], its `k` and `sigma` the
 /// windows'), and the target pixel at its corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
 struct WindowsMade {
     frost: FrostMade,
     origin: [f32; 2],
@@ -968,22 +972,48 @@ impl BackdropGpu {
         format: wgpu::TextureFormat,
     ) -> BackdropGpu {
         let device = &gpu.device;
-        let view = || {
-            gpu.texture(&wgpu::TextureDescriptor {
-                label: Some("backdrop"),
-                size: extent(size.0, size.1),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default())
-        };
-        let views = [view(), view(), view()];
-        let binds = views.each_ref().map(|v| sampled_bind(device, layout, v, sampler));
-        BackdropGpu { size, format, views, binds, made: None, drawn_regions: Vec::new() }
+        let min_dim = size.0.min(size.1).max(1);
+        let mips = (min_dim.ilog2() + 1).min(5);
+        let tex = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop mipchain"),
+            size: extent(size.0, size.1),
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut mip_views = Vec::with_capacity(mips as usize);
+        let mut mip_binds = Vec::with_capacity(mips as usize);
+        for level in 0..mips {
+            let v = tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("backdrop mip"),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let b = sampled_bind(device, layout, &v, sampler);
+            mip_views.push(v);
+            mip_binds.push(b);
+        }
+        let full_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("backdrop full"),
+            base_mip_level: 0,
+            mip_level_count: Some(mips),
+            ..Default::default()
+        });
+        let full_bind = sampled_bind(device, layout, &full_view, sampler);
+        BackdropGpu {
+            size,
+            format,
+            mips,
+            mip_views,
+            mip_binds,
+            full_bind,
+            made: None,
+            drawn_regions: Vec::new(),
+        }
     }
 }
 
@@ -1023,7 +1053,7 @@ fn draw_glass(
     pass: &mut wgpu::RenderPass<'_>,
     frost: &wgpu::RenderPipeline,
     small: &BackdropGpu,
-    windows: Option<&WindowsGpu>,
+    _windows: Option<&WindowsGpu>,
     uniform_bind: &wgpu::BindGroup,
     uniforms: &mut UniformData,
     backdrop: Backdrop<'_>,
@@ -1031,26 +1061,28 @@ fn draw_glass(
     ready: GlassReady,
 ) {
     let (tw, th) = (size.0.max(1) as f32, size.1.max(1) as f32);
-    pass.set_pipeline(frost);
-    // each: the scene, the regions, how many times smaller it is, whether it is spread over a
-    // texel, and the target pixel at its corner
-    let panels = (&small.binds[2], backdrop.regions, ready.k, 0.0, [0.0, 0.0]);
-    let windows = match (ready.windows, windows) {
-        (Some((origin, k)), Some(w)) => (&w.small.binds[2], backdrop.windows, k, 0.0, origin),
-        _ => (&small.binds[0], backdrop.windows, ready.k, 1.0, [0.0, 0.0]),
+    let max_lod = small.mips.saturating_sub(1) as f32;
+    let panel_lod = ((backdrop.sigma / ready.k).max(0.0) * 0.90 + 1.0).log2().clamp(0.0, max_lod);
+    let win_sigma = if backdrop.window_sigma.is_finite() && backdrop.window_sigma > 0.0 {
+        backdrop.window_sigma
+    } else {
+        backdrop.sigma * 0.45
     };
-    for (bind, regions, k, _spread, origin) in [panels, windows] {
-        pass.set_bind_group(0, bind, &[]);
+    let window_lod = ((win_sigma / ready.k).max(0.0) * 0.90 + 1.0).log2().clamp(0.0, max_lod);
+    let is_light = if backdrop.light_interface { 1.0 } else { 0.0 };
+
+    pass.set_pipeline(frost);
+    pass.set_bind_group(0, &small.full_bind, &[]);
+    for (regions, blur_lod) in [(backdrop.regions, panel_lod), (backdrop.windows, window_lod)] {
         for &[x0, y0, x1, y1, corner, alpha] in regions {
             let usable = [x0, y0, x1, y1, corner, alpha].iter().all(|v| v.is_finite());
             if !usable || x1 <= x0 || y1 <= y0 || alpha <= 0.0 {
                 continue;
             }
-            let is_light = if backdrop.light_interface { 1.0 } else { 0.0 };
             let offset = uniforms.push(&BackdropUniform {
                 v0: [x0, y0, x1, y1],
                 v1: [corner, tw, th, is_light],
-                v2: [alpha.min(1.0), k, origin[0], origin[1]],
+                v2: [alpha.min(1.0), ready.k, blur_lod, max_lod],
             });
             pass.set_bind_group(1, uniform_bind, &[offset]);
             pass.draw(0..6, 0..1);
@@ -3529,6 +3561,8 @@ enum Op {
     },
     /// Layer `layer` multiplied by its mask `mask` in place; the caller removes the mask once
     /// this is queued (`before` is the document with it).
+    /// Bakes all enabled live adjustments on `layer` into permanent pixels (`before` is the document before baking).
+    BakeFilter { layer: LayerId, before: Box<Document> },
     ApplyMask {
         layer: LayerId,
         mask: LayerId,
@@ -3801,6 +3835,7 @@ pub enum Filter {
         aces_tonemap: bool,
         blend_mode: u32,
     },
+    Fx { kind: u32, params: [f32; 8], blur_sigma: f32, colors: [[f32; 3]; 4] },
 }
 
 #[repr(C)]
@@ -3961,6 +3996,7 @@ struct LiquifyScratch {
     sums: wgpu::TextureView,
     next: wgpu::Texture,
     next_view: wgpu::TextureView,
+    reads_unmasked: Option<wgpu::BindGroup>,
 }
 
 #[repr(C)]
@@ -3993,6 +4029,7 @@ fn makes_step(op: &Op) -> bool {
                 | Op::MergeDown { .. }
                 | Op::MergeMany { .. }
                 | Op::ApplyMask { .. }
+                | Op::BakeFilter { .. }
                 | Op::Flatten { .. }
                 | Op::TransformEnd { commit: true, .. }
                 | Op::Write { .. }
@@ -4910,6 +4947,9 @@ pub struct Canvas {
     /// A layer whose settings are being dragged (see [`Canvas::settings_dragged`]).
     dragged: Option<LayerId>,
     caches: Option<Caches>,
+    snapshot_clean: bool,
+    snapshot_ver: u64,
+    snapshot_key: u64,
     /// Caches being remade a little each render (more layers than fit), and the composite left
     /// as it was until they are ready.
     remake: Option<Remake>,
@@ -5419,6 +5459,9 @@ impl Canvas {
             composite_told: 0,
             dragged: None,
             caches: None,
+            snapshot_clean: false,
+            snapshot_ver: 0,
+            snapshot_key: 0,
             remake: None,
             last_screen_xform: None,
             nav_cooldown_until: None,
@@ -5566,6 +5609,7 @@ impl Canvas {
     pub fn let_go_of_spares(&mut self) {
         self.spare_caches = None;
         self.spare_before = None;
+        self.kept_liquify = None;
         self.spares.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.blur_textures.lock().unwrap_or_else(PoisonError::into_inner).clear();
         // a dual brush's second stroke's, unless one is open (or queued)
@@ -8204,7 +8248,7 @@ impl Canvas {
     /// document as the edit began); otherwise the held pixels are put back.
     pub fn release_layer(&mut self, keep: bool, before: Option<Document>) {
         self.ops.push(Op::Release { keep, before: before.map(Box::new) });
-        self.invalidate();
+        self.mark_dirty();
     }
 
     /// Keeps the composite inside `rect` as it is now (as the screen shows it while traced; copied
@@ -8406,7 +8450,7 @@ impl Canvas {
         let layers: Vec<(LayerId, IRect, Vec<u8>)> = layers.into_iter().filter(|(_, r, p)| fits(r, p)).collect();
         self.end_stroke();
         self.ops.push(Op::Write { layers, before: Some(Box::new(before)) });
-        self.invalidate();
+        self.mark_dirty();
     }
 
     /// Clears a layer without recording it (for scratch canvases such as brush previews).
@@ -8582,6 +8626,13 @@ impl Canvas {
     pub fn apply_mask(&mut self, layer: LayerId, mask: LayerId, before: Document) {
         self.end_stroke();
         self.ops.push(Op::ApplyMask { layer, mask, before: Box::new(before) });
+        self.invalidate();
+    }
+
+    /// Bakes all enabled live adjustments on `layer` into permanent pixels as one undo step.
+    pub fn bake_filter(&mut self, layer: LayerId, before: Document) {
+        self.end_stroke();
+        self.ops.push(Op::BakeFilter { layer, before: Box::new(before) });
         self.invalidate();
     }
 
@@ -8962,6 +9013,24 @@ impl Canvas {
                     read.extend([*layer, *mask]);
                     written.push(*layer);
                 }
+                Op::BakeFilter { layer, before } => {
+                    let needs_below = before.layer(*layer).is_some_and(|l| {
+                        l.kind == LayerKind::Adjustment
+                            || l.live_adjustment_stack().items.iter().any(|it| {
+                                it.enabled
+                                    && matches!(
+                                        it.adjustment.filter,
+                                        procraft_engine::document::LiveFilter::Fx { kind: 70 | 71, .. }
+                                    )
+                            })
+                    });
+                    if needs_below {
+                        read.extend(before.pixel_layer_ids());
+                    } else {
+                        read.push(*layer);
+                    }
+                    written.push(*layer);
+                }
                 Op::Flatten { group, into, before, .. } => {
                     read.extend(before.contents(*group));
                     written.push(*into);
@@ -9037,6 +9106,7 @@ impl Canvas {
 
     #[track_caller]
     pub fn invalidate(&mut self) {
+        self.snapshot_clean = false;
         self.let_go_caches(true);
         self.dirty = self.full();
     }
@@ -9044,6 +9114,7 @@ impl Canvas {
     /// Marks the canvas dirty without throwing away valid below/above caches:
     /// `ensure_caches` checks `below_key` and `above_key` and only remakes the half that changed.
     pub fn mark_dirty(&mut self) {
+        self.snapshot_clean = false;
         self.dirty = self.full();
     }
 
@@ -9810,6 +9881,7 @@ impl Canvas {
                 | Op::MergeDown { before: d, .. }
                 | Op::MergeMany { before: d, .. }
                 | Op::ApplyMask { before: d, .. }
+                | Op::BakeFilter { before: d, .. }
                 | Op::Flatten { before: d, .. } => ids.extend(d.pixel_layer_ids()),
                 Op::Commit(s) => ids.push(s.layer),
                 Op::Clear(id, _)
@@ -9843,6 +9915,9 @@ impl Canvas {
             }
             if let Op::Flatten { into, .. } = op {
                 ids.push(*into);
+            }
+            if let Op::BakeFilter { layer, .. } = op {
+                ids.push(*layer);
             }
         }
         if let Some(s) = self.active {
@@ -9895,6 +9970,7 @@ impl Canvas {
             | Op::MergeDown { before: d, .. }
             | Op::MergeMany { before: d, .. }
             | Op::ApplyMask { before: d, .. }
+            | Op::BakeFilter { before: d, .. }
             | Op::Flatten { before: d, .. }
             | Op::Release { before: Some(d), .. }
             | Op::Write { before: Some(d), .. } = op
@@ -10268,6 +10344,7 @@ impl Canvas {
 
         let mut next_instance = 0u32;
         let mut history_changed = false;
+        let mut vulkan_reclaim_due = false;
         // the upload buffers this render's work copies from, given back once it is sent
         let mut uploaded: Vec<wgpu::Buffer> = Vec::new();
         // what is worked on, for the caches: other work drops them
@@ -11445,9 +11522,21 @@ impl Canvas {
                 }
                 Op::LiquifyMark => self.mark_field(gpu, &mut encoder),
                 Op::LiquifyTakeBack => self.take_back_field(gpu, &mut encoder),
-                Op::LiquifyUndo => self.liquify_history(gpu, &mut encoder, true),
-                Op::LiquifyRedo => self.liquify_history(gpu, &mut encoder, false),
-                Op::LiquifyKeep => self.kept_liquify = self.liquify.take(),
+                Op::LiquifyUndo => {
+                    self.liquify_history(gpu, &mut encoder, true);
+                    vulkan_reclaim_due = true;
+                }
+                Op::LiquifyRedo => {
+                    self.liquify_history(gpu, &mut encoder, false);
+                    vulkan_reclaim_due = true;
+                }
+                Op::LiquifyKeep => {
+                    self.kept_liquify = self.liquify.take().map(|mut field| {
+                        field.scratch = None;
+                        field.bits = None;
+                        field
+                    });
+                }
                 Op::LiquifyResume => {
                     if self.keeps_liquify()
                         && let Some(mut field) = self.kept_liquify.take()
@@ -11459,6 +11548,7 @@ impl Canvas {
                 }
                 Op::LiquifyForget => self.kept_liquify = None,
                 Op::TransformEnd { commit, within } => {
+                    vulkan_reclaim_due = true;
                     let outside = std::mem::take(&mut self.outside_changed);
                     let before_doc = (commit && !outside.is_empty()).then(|| Box::new(doc.clone()));
                     let mut stores = Vec::new();
@@ -11666,6 +11756,23 @@ impl Canvas {
                 Op::ApplyMask { layer, mask, before } => {
                     let pixels =
                         self.masked_in_place(gpu, &mut encoder, &mut uniforms, layer, mask).into_iter().collect();
+                    self.push_step(Step {
+                        made: 0,
+                        name: None,
+                        doc: Some(before),
+                        pixels,
+                        selection: None,
+                        flip: None,
+                        stores: Vec::new(),
+                    });
+                    self.dirty = self.full();
+                    history_changed = true;
+                }
+                Op::BakeFilter { layer, before } => {
+                    let pixels = self
+                        .bake_layer_filters(gpu, &mut encoder, &mut uniforms, &before, layer)
+                        .into_iter()
+                        .collect();
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -11906,6 +12013,24 @@ impl Canvas {
             self.park_extra(gpu, doc);
         }
         self.pack_history(gpu);
+        // Routine Vulkan resource reclamation & idle transient trimming to prevent Adreno OOM/VMA exhaustion
+        let idle_for_trim = !navigating
+            && self.active.is_none()
+            && self.held.is_none()
+            && self.smudge.is_none()
+            && self.transforming.is_none()
+            && self.liquify.is_none()
+            && self.ops.is_empty();
+        if idle_for_trim && (self.renders % 128 == 0) {
+            self.spares.lock().unwrap_or_else(PoisonError::into_inner).truncate(2);
+            self.blur_textures.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.uploads.kept.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            gpu.let_go_of_kept_buffers();
+            vulkan_reclaim_due = true;
+        }
+        if !gpu.is_gl() && (vulkan_reclaim_due || history_changed || (self.renders % 8 == 0)) {
+            let _ = crate::poll(&gpu.device, wgpu::PollType::Poll);
+        }
         // the work held back, in a submission after this one's (a stroke being laid again goes on in
         // the next render that shows the canvas, as do the renders after one that shows the canvas:
         // see above)
@@ -13094,6 +13219,168 @@ impl Canvas {
         Some(())
     }
 
+    /// Bakes all enabled live adjustments on `layer` into permanent pixels in place;
+    /// returns the snapshot of `layer` from before baking for undo/redo.
+    fn bake_layer_filters(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        doc: &Document,
+        layer: LayerId,
+    ) -> Option<Snapshot> {
+        self.make_groups(gpu, group_levels(doc));
+        self.prepare_adjustment_tables(gpu, doc);
+        let settings = doc.layer(layer)?;
+        let full = self.full();
+        let snapshot = self.snapshot(gpu, encoder, layer, full);
+        if !settings.has_enabled_live_adjustments() {
+            return snapshot;
+        }
+        let is_adj = settings.kind == LayerKind::Adjustment;
+        let needs_below = is_adj
+            || settings.live_adjustment_stack().items.iter().any(|it| {
+                it.enabled
+                    && matches!(
+                        it.adjustment.filter,
+                        procraft_engine::document::LiveFilter::Fx { kind: 70 | 71, .. }
+                    )
+            });
+        let below_view: Option<&wgpu::TextureView> = if needs_below {
+            let (bg_tex, bg_view) = self.scratch.get(gpu);
+            let below_stack = Stack {
+                first: (bg_tex, bg_view),
+                second: Second::OnDemand(&self.composite_second, gpu),
+            };
+            let mut current = 0usize;
+            if let Some(base) = doc.clip_base(layer) {
+                let siblings = doc.members(doc.layer(base).and_then(|b| b.parent));
+                let base_pos = siblings.iter().position(|&id| id == base);
+                let layer_pos = siblings.iter().position(|&id| id == layer);
+                drop(render_pass(
+                    encoder,
+                    "bake below clear",
+                    bg_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                ));
+                if let (Some(bp), Some(lp)) = (base_pos, layer_pos) {
+                    if lp > bp {
+                        if let Some(bl) = doc.layer(base) {
+                            self.composite_layer(
+                                gpu,
+                                doc,
+                                encoder,
+                                uniforms,
+                                full,
+                                bl,
+                                Look { opacity: 1.0, tint: [0.0; 4] },
+                                CLIP_BASE,
+                                &below_stack,
+                                &mut current,
+                            );
+                            for &cid in &siblings[bp + 1..lp] {
+                                let Some(cl) = doc.layer(cid) else { continue };
+                                if doc.clip_base(cid) != Some(base) {
+                                    continue;
+                                }
+                                match cl.kind {
+                                    LayerKind::Adjustment => {
+                                        self.composite_adjustment_layer(
+                                            gpu,
+                                            doc,
+                                            encoder,
+                                            uniforms,
+                                            full,
+                                            cl,
+                                            Look { opacity: 1.0, tint: [0.0; 4] },
+                                            CLIP_ATOP,
+                                            &below_stack,
+                                            &mut current,
+                                        );
+                                    }
+                                    LayerKind::Paint if cl.filter.is_some() => {
+                                        self.composite_filter_layer(
+                                            gpu,
+                                            doc,
+                                            encoder,
+                                            uniforms,
+                                            full,
+                                            cl,
+                                            Look { opacity: 1.0, tint: [0.0; 4] },
+                                            CLIP_ATOP,
+                                            &below_stack,
+                                            &mut current,
+                                        );
+                                    }
+                                    LayerKind::Paint => {
+                                        self.composite_layer(
+                                            gpu,
+                                            doc,
+                                            encoder,
+                                            uniforms,
+                                            full,
+                                            cl,
+                                            Look { opacity: 1.0, tint: [0.0; 4] },
+                                            CLIP_ATOP,
+                                            &below_stack,
+                                            &mut current,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let siblings = doc.members(settings.parent);
+                let pos = siblings.iter().position(|&id| id == layer).unwrap_or(0);
+                let below_items = &siblings[..pos];
+                let has_visible_below = below_items.iter().any(|&id| doc.shows(id));
+                let clear_col = if settings.parent.is_none() && !has_visible_below && doc.background_visible {
+                    let [r, g, b] = doc.background;
+                    wgpu::Color { r: f64::from(r), g: f64::from(g), b: f64::from(b), a: 1.0 }
+                } else {
+                    wgpu::Color::TRANSPARENT
+                };
+                drop(render_pass(encoder, "bake below clear", bg_view, wgpu::LoadOp::Clear(clear_col)));
+                self.composite_items(
+                    gpu,
+                    doc,
+                    encoder,
+                    uniforms,
+                    full,
+                    below_items,
+                    settings.parent.is_none(),
+                    &below_stack,
+                    &mut current,
+                );
+            }
+            Some(if current == 0 { below_stack.first.1 } else { below_stack.second().1 })
+        } else {
+            None
+        };
+        let target = self.layers.get(&layer)?;
+        let src_view = if is_adj { below_view? } else { &target.view };
+        let backdrop_view = if is_adj { Some(src_view) } else { below_view.or(Some(&target.view)) };
+        let Some(final_out) =
+            self.apply_live_adjustment_stack(gpu, encoder, uniforms, full, settings, src_view, backdrop_view, !is_adj)
+        else {
+            return snapshot;
+        };
+        let none = &self.stroke_view;
+        let offset = uniforms.push(&LayerUniform { opacity: 1.0, ..Default::default() });
+        let bind = self.quad_masked(gpu, [final_out, none, none, none], none, none);
+        let mut pass =
+            render_pass(encoder, "bake filter write", &target.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(&self.pipelines.layer);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        snapshot
+    }
+
     /// Layer `layer` multiplied by mask `mask` (its brightness), by way of the scratch texture;
     /// returns what the layer was.
     fn masked_in_place(
@@ -13516,6 +13803,26 @@ impl Canvas {
                 "fs_balance",
                 FilterUniform { a: [s0, s1, s2, 0.0], b: [m0, m1, m2, 0.0], size: full, c: [h0, h1, h2, 0.0] },
             ),
+            Filter::Fx { kind, params, blur_sigma: _, colors } => {
+                let pack = |rgb: [f32; 3]| -> f32 {
+                    let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    ((r << 16) | (g << 8) | b) as f32
+                };
+                let mut p = params;
+                if kind == 26 { p[7] = pack(colors[3]); }
+                let pass = if kind <= 28 { "fs_fx_color" } else if kind <= 40 { "fs_fx_blur" } else if kind <= 56 { "fs_fx_edge" } else if kind <= 69 || kind == 88 || kind == 89 { "fs_fx_matte" } else { "fs_fx_distort" };
+                (
+                    pass,
+                    FilterUniform {
+                        a: [p[0], p[1], p[2], p[3]],
+                        b: [p[4], p[5], p[6], p[7]],
+                        size: full,
+                        c: [kind as f32, pack(colors[0]), pack(colors[1]), pack(colors[2])],
+                    },
+                )
+            }
         };
         // a motion or perspective blur drawn smaller: the last pass scales it back up
         let smaller = if divisor > 1 { self.smaller_streaks(gpu, encoder, uniforms, filter, divisor) } else { None };
@@ -13524,6 +13831,7 @@ impl Canvas {
             Filter::Blur { sigma } | Filter::Bloom { sigma, .. } => self.blur_copy(gpu, encoder, uniforms, sigma),
             Filter::UnsharpMask { radius, .. } => self.blur_copy(gpu, encoder, uniforms, radius / 2.0),
             Filter::DropShadow { softness, .. } if softness > 0.3 => self.blur_copy(gpu, encoder, uniforms, softness),
+            Filter::Fx { blur_sigma, .. } if blur_sigma > 0.3 => self.blur_copy(gpu, encoder, uniforms, blur_sigma),
             Filter::PyramidBlur { .. } => {
                 let made = t.pyramid.get_or_init(|| self.blur_pyramid(gpu, encoder, uniforms));
                 made.clone()
@@ -13544,9 +13852,17 @@ impl Canvas {
         out.set_pipeline(pipeline);
         out.set_bind_group(0, source.as_ref().unwrap_or(&t.bind), &[]);
         out.set_bind_group(1, &self.uniform_bind, &[offset]);
-        // liquify reads its field where the others read the table
-        let last = match (filter, &self.liquify) {
-            (Filter::Liquify { .. }, Some(field)) => &field.bind,
+        // liquify reads its field; Glass (70) & Liquid Glass (71) read the canvas layers below
+        let glass_backdrop_bind = match filter {
+            Filter::Fx { kind: 70 | 71, .. } => {
+                let bg_view = self.caches.as_ref().map(|c| &c.below.view).unwrap_or(&self.composite_view);
+                Some(self.copy_bind_with(&gpu.device, bg_view))
+            }
+            _ => None,
+        };
+        let last = match (filter, &self.liquify, &glass_backdrop_bind) {
+            (Filter::Liquify { .. }, Some(field), _) => &field.bind,
+            (_, _, Some(bg)) => bg,
             _ => &t.before_bind,
         };
         out.set_bind_group(2, last, &[]);
@@ -13823,14 +14139,24 @@ impl Canvas {
 
     /// Closes the liquify field's open step (see [`Canvas::liquify_mark`]).
     fn mark_field(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
-        let most = self.history_most() / 2;
+        let most = if cfg!(target_os = "android") { self.history_most() / 4 } else { self.history_most() / 2 };
+        let max_steps = if cfg!(target_os = "android") { 30usize } else { MAX_UNDO };
         let Some(field) = self.liquify.as_mut() else { return };
         let (w, h) = (field.texture.width(), field.texture.height());
         let area = std::mem::replace(&mut field.changed, IRect::EMPTY).intersect(IRect::from_size(w, h));
         let format = field.texture.format();
         // what was there before is the marked field's; the marked field then follows the field
         let pixels = (!area.is_empty()).then(|| {
-            let before = texture(gpu, "liquify step", area.width(), area.height(), format);
+            let before = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some("liquify step"),
+                size: extent(area.width(), area.height()),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
             let size = extent(area.width(), area.height());
             gpu.copy_texture_to_texture(
                 encoder,
@@ -13850,7 +14176,7 @@ impl Canvas {
         field.redo.clear();
         let per_pixel = u64::from(format.block_copy_size(None).unwrap_or(8));
         let mut bytes: u64 = field.undo.iter().map(|s| s.bytes(per_pixel)).sum();
-        while field.undo.len() > MAX_UNDO || (bytes > most && field.undo.len() > 1) {
+        while field.undo.len() > max_steps || (bytes > most && field.undo.len() > 1) {
             let dropped = field.undo.remove(0);
             bytes = bytes.saturating_sub(dropped.bytes(per_pixel));
         }
@@ -13881,7 +14207,16 @@ impl Canvas {
         let Some(FieldStep { area, pixels }) = step else { return };
         let format = field.texture.format();
         let pixels = pixels.map(|other| {
-            let now = texture(gpu, "liquify step", area.width(), area.height(), format);
+            let now = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some("liquify step"),
+                size: extent(area.width(), area.height()),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
             let size = extent(area.width(), area.height());
             gpu.copy_texture_to_texture(encoder, copy_at(&field.texture, area.x0, area.y0), now.as_image_copy(), size);
             gpu.copy_texture_to_texture(
@@ -13939,7 +14274,7 @@ impl Canvas {
         if area_w == 0 || area_h == 0 {
             return;
         }
-        let scratch = match field.scratch.take() {
+        let mut scratch = match field.scratch.take() {
             Some(s) if s.width >= area_w && s.height >= area_h => s,
             old => {
                 // each way up to the next size a little over, to do this seldom
@@ -13953,6 +14288,7 @@ impl Canvas {
                     sums: sums.create_view(&wgpu::TextureViewDescriptor::default()),
                     next_view: next.create_view(&wgpu::TextureViewDescriptor::default()),
                     next,
+                    reads_unmasked: None,
                 }
             }
         };
@@ -13974,18 +14310,47 @@ impl Canvas {
             pass.draw(0..6, 0..1);
         }
         drop(pass);
-        let reads = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("liquify step"),
-            layout: &pipes.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scratch.sums) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&field.view) },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(chosen.unwrap_or(&self.everything)),
-                },
-            ],
-        });
+        let reads_temp;
+        let reads: &wgpu::BindGroup = match chosen {
+            None => &*scratch.reads_unmasked.get_or_insert_with(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("liquify step"),
+                    layout: &pipes.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&scratch.sums),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&field.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.everything),
+                        },
+                    ],
+                })
+            }),
+            Some(mask) => {
+                reads_temp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("liquify step"),
+                    layout: &pipes.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&scratch.sums),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&field.view),
+                        },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mask) },
+                    ],
+                });
+                &reads_temp
+            }
+        };
         let offset = uniforms.push(&LiquifyUniform {
             stamp: [keep, 0.0, 0.0, 0.0],
             way: [0.0, 0.0, 0.0, if chosen.is_some() { 1.0 } else { 0.0 }],
@@ -13996,7 +14361,7 @@ impl Canvas {
         pass.set_viewport(0.0, 0.0, area[2], area[3], 0.0, 1.0);
         pass.set_pipeline(&pipes.step);
         pass.set_bind_group(0, &self.uniform_bind, &[offset]);
-        pass.set_bind_group(1, &reads, &[]);
+        pass.set_bind_group(1, reads, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
         gpu.copy_texture_to_texture(
@@ -14484,7 +14849,16 @@ impl Canvas {
         }
         let layer = |i: usize| tops.get(i).and_then(|t| doc.layer(*t));
         let mut end = tops.len();
-        while end > start + 1 && tops.get(end - 1).is_some_and(|t| plain(doc, *t)) {
+        let uses_backdrop = |t: LayerId| -> bool {
+            item_layers(doc, t).into_iter().any(|id| {
+                doc.layer(id).is_some_and(|l| {
+                    l.visible && l.live_adjustment_stack().items.iter().any(|it| {
+                        it.enabled && matches!(it.adjustment.filter, procraft_engine::document::LiveFilter::Fx { kind: 70 | 71, .. })
+                    })
+                })
+            })
+        };
+        while end > start + 1 && tops.get(end - 1).is_some_and(|t| plain(doc, *t) && !uses_backdrop(*t)) {
             end -= 1;
         }
         while end < tops.len() && layer(end).is_some_and(|l| l.clipped) {
@@ -15849,7 +16223,7 @@ impl Canvas {
                     let mask = doc.mask_of(layer.id).filter(|m| doc.layer(*m).is_some_and(|l| l.visible));
                     let mask_view = mask.and_then(|m| self.layers.get(&m)).map(|m| &m.view);
                     // its members straight onto what is below (only when unmasked, unclipped, normal, opacity 1)
-                    if layer.passes_through() && mask_view.is_none() && clip.is_none() && look.tint[3] == 0.0 && look.opacity >= 1.0 {
+                    if layer.passes_through() && !layer.has_enabled_live_adjustments() && mask_view.is_none() && clip.is_none() && look.tint[3] == 0.0 && look.opacity >= 1.0 {
                         let members = doc.members(Some(id));
                         self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
                         continue;
@@ -15899,11 +16273,27 @@ impl Canvas {
         rect: IRect,
         id: LayerId,
     ) -> Option<&wgpu::TextureView> {
+        let has_live = doc.layer(id).is_some_and(|l| l.has_enabled_live_adjustments());
+        let g_rect = if has_live
+            && doc.layer(id).is_some_and(|l| {
+                l.live_adjustment_stack().items.iter().any(|it| it.enabled && it.adjustment.filter.is_spatial())
+            })
+        {
+            self.full()
+        } else {
+            rect
+        };
         let (textures, views) = self.groups.get(doc.depth(id))?;
         let inner = Stack::pair(textures, views);
         drop(render_pass(encoder, "group clear", &views[0], wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
-        let at = self.composite_members(gpu, doc, encoder, uniforms, rect, Some(id), &inner);
-        inner.settle(gpu, encoder, rect, at);
+        let at = self.composite_members(gpu, doc, encoder, uniforms, g_rect, Some(id), &inner);
+        inner.settle(gpu, encoder, g_rect, at);
+        if has_live
+            && let Some(layer) = doc.layer(id)
+            && let Some(fv) = self.apply_live_adjustment_stack(gpu, encoder, uniforms, g_rect, layer, &views[0], None, true)
+        {
+            return Some(fv);
+        }
         Some(&views[0])
     }
 
@@ -16114,15 +16504,65 @@ impl Canvas {
         .with_dual(stroke.as_ref())
         .with_fill(fill, mask);
         let mask_view = mask_view.unwrap_or(&self.stroke_view);
+        let paint_on_layer =
+            stroke.is_some_and(|s| Some(s.layer) != mask) || fill.is_some_and(|f| Some(f.layer) != mask);
+        let filtered_view = if !rect.is_empty() && layer.has_enabled_live_adjustments() {
+            let src_view: &wgpu::TextureView = if paint_on_layer {
+                let (_, keep_tex) = self.filter_keep.get(gpu);
+                let mut pre_u = uniform;
+                pre_u.opacity = 1.0;
+                pre_u.tint = [0.0; 4];
+                pre_u.blend = BlendMode::Normal.id();
+                pre_u.clipped = CLIP_BASE;
+                pre_u.clip_masked = 0.0;
+                pre_u.masked = 0.0;
+                pre_u.stroke_on_mask = 0.0;
+                let pre_off = uniforms.push(&pre_u);
+                let pre_stroke = match (pre_u.stroke_mode, self.selection.as_ref()) {
+                    (STROKE_FILL | STROKE_FILL_LOCKED, Some(selection)) => &selection.view,
+                    _ => &self.stroke_view,
+                };
+                let pre_bind = self.quad_masked(
+                    gpu,
+                    [&gpu_layer.view, pre_stroke, &self.stroke_view, &self.stroke_view],
+                    &self.stroke_view,
+                    &self.stroke_view,
+                );
+                let mut pass =
+                    render_pass(encoder, "live adj prebake", keep_tex, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+                pass.set_pipeline(&self.pipelines.blend);
+                pass.set_bind_group(0, &pre_bind, &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[pre_off]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                keep_tex
+            } else {
+                &gpu_layer.view
+            };
+            let below_view = if *current == 0 { stack.first.1 } else { stack.second().1 };
+            self.apply_live_adjustment_stack(gpu, encoder, uniforms, rect, layer, src_view, Some(below_view), true)
+        } else {
+            None
+        };
+        let (draw_view, draw_uniform) = if let Some(fv) = filtered_view {
+            let mut u = uniform;
+            if paint_on_layer {
+                u.stroke_mode = STROKE_NONE;
+                u.stroke_opacity = 0.0;
+            }
+            (fv, u)
+        } else {
+            (&gpu_layer.view, uniform)
+        };
         self.draw_onto(
             gpu,
             encoder,
             uniforms,
             rect,
-            &gpu_layer.view,
+            draw_view,
             Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
             mask_view,
-            uniform,
+            draw_uniform,
             blend,
             stack,
             current,
@@ -16712,10 +17152,8 @@ impl Canvas {
         backdrop: Backdrop<'_>,
         other: Option<SmallScene<'_>>,
     ) -> GlassReady {
-        let own = other.is_none();
-        let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, other);
-        let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, redrawn) } else { None };
-        GlassReady { k, windows }
+        let (k, _redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, other);
+        GlassReady { k, windows: None }
     }
 
     /// Frosted panels: the canvas and its surround (or what `other` draws) drawn again, small, and
@@ -16730,9 +17168,8 @@ impl Canvas {
         other: Option<SmallScene<'_>>,
     ) -> (f32, bool) {
         let device = &gpu.device;
-        // Downsample proportionally so thin Liquid Glass (sigma ~5..7.5 px) runs at 1/4..1/9 pixels
-        let target_texels = if self.backdrop_texels <= 2.5 { 2.5 } else { 4.2 };
-        let k = (backdrop.sigma / target_texels).floor().clamp(1.0, 16.0);
+        // Single half-res (or 1/3 on weak GPUs) base texture + 5-level tent mip-chain (rust-glass style)
+        let k: f32 = if self.backdrop_texels <= 2.5 { 2.0 } else { 3.0 };
         let size = (
             ((target.size.0 as f32 / k).ceil() as u32).max(1),
             ((target.size.1 as f32 / k).ceil() as u32).max(1),
@@ -16741,32 +17178,34 @@ impl Canvas {
             self.backdrop =
                 Some(BackdropGpu::new(gpu, &self.pipelines.sampled_layout, &self.sampler, size, target.format));
         }
-        let sigma = backdrop.sigma / k;
-        let radius = (sigma * 3.0).ceil().min(32.0);
+        let mips = self.backdrop.as_ref().map_or(1, |b| b.mips);
+        let sigma = backdrop.sigma.max(backdrop.window_sigma.max(0.0));
         let made = FrostMade {
             to_screen: target.to_screen,
             k,
-            sigma,
+            sigma: 1.0,
             surround: target.surround,
             convert: target.convert,
             lut: target.lut.map(|l| l.id),
             look: target.look,
         };
-        let reach = (radius + 2.0) * k;
+        let reach = (sigma * 2.5 + (1u32 << mips.saturating_sub(1)) as f32 * k).max(16.0);
         let near = self.frost_stale.intersect(self.full());
 
-        // Active panel regions in small-texture texels (padded by 2 texels for frost/bilinear margin)
-        let mut active_rects: Vec<[u32; 4]> = Vec::with_capacity(backdrop.regions.len());
-        for &[rx0, ry0, rx1, ry1, _, alpha] in backdrop.regions {
-            if ![rx0, ry0, rx1, ry1, alpha].iter().all(|v| v.is_finite()) || rx1 <= rx0 || ry1 <= ry0 || alpha <= 0.0 {
-                continue;
-            }
-            let x0 = ((rx0 / k).floor() - 2.0).clamp(0.0, size.0 as f32) as u32;
-            let y0 = ((ry0 / k).floor() - 2.0).clamp(0.0, size.1 as f32) as u32;
-            let x1 = ((rx1 / k).ceil() + 2.0).clamp(0.0, size.0 as f32) as u32;
-            let y1 = ((ry1 / k).ceil() + 2.0).clamp(0.0, size.1 as f32) as u32;
-            if x1 > x0 && y1 > y0 {
-                active_rects.push([x0, y0, x1, y1]);
+        // Gather BOTH panels/menus (`regions`) and thin glass (`windows`) into one active rect list
+        let mut active_rects: Vec<[u32; 4]> = Vec::with_capacity(backdrop.regions.len() + backdrop.windows.len());
+        for list in [backdrop.regions, backdrop.windows] {
+            for &[rx0, ry0, rx1, ry1, _, alpha] in list {
+                if ![rx0, ry0, rx1, ry1, alpha].iter().all(|v| v.is_finite()) || rx1 <= rx0 || ry1 <= ry0 || alpha <= 0.0 {
+                    continue;
+                }
+                let x0 = ((rx0 / k).floor() - 2.0).clamp(0.0, size.0 as f32) as u32;
+                let y0 = ((ry0 / k).floor() - 2.0).clamp(0.0, size.1 as f32) as u32;
+                let x1 = ((rx1 / k).ceil() + 2.0).clamp(0.0, size.0 as f32) as u32;
+                let y1 = ((ry1 / k).ceil() + 2.0).clamp(0.0, size.1 as f32) as u32;
+                if x1 > x0 && y1 > y0 {
+                    active_rects.push([x0, y0, x1, y1]);
+                }
             }
         }
 
@@ -16782,14 +17221,11 @@ impl Canvas {
             return (k, false);
         }
 
-        // During zoom/pan/rotate (`!same_view`), scissor strictly to active glass pills/panels (~7% of screen).
-        // When canvas is stationary (`same_view`, e.g. Liquid Glass panel morph), render full small texture ONCE
-        // so every remaining frame of the morph hits the cache with 0 GPU blur passes.
         let total_area: u64 =
             active_rects.iter().map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1])).sum();
         let full_area = u64::from(size.0) * u64::from(size.1);
-        let skip_panels = other.is_none() && active_rects.is_empty() && backdrop.window_sigma > 0.0;
-        let draw_full = !skip_panels
+        let skip_all = other.is_none() && active_rects.is_empty();
+        let draw_full = !skip_all
             && (other.is_some() || same_view || active_rects.is_empty() || total_area * 4 >= full_area * 3);
 
         let Some(small) = self.backdrop.as_mut() else { return (k, false) };
@@ -16850,20 +17286,20 @@ impl Canvas {
                 },
             )
         });
-        if skip_panels {
+        if skip_all {
             return (k, true);
         }
 
-        let clamp_scissor = |r: [u32; 4], px: u32, py: u32| -> Option<(u32, u32, u32, u32)> {
-            let x0 = r[0].saturating_sub(px).min(size.0);
-            let y0 = r[1].saturating_sub(py).min(size.1);
-            let x1 = r[2].saturating_add(px).min(size.0);
-            let y1 = r[3].saturating_add(py).min(size.1);
+        let clamp_scissor = |r: [u32; 4], mw: u32, mh: u32, pad: u32| -> Option<(u32, u32, u32, u32)> {
+            let x0 = r[0].saturating_sub(pad).min(mw);
+            let y0 = r[1].saturating_sub(pad).min(mh);
+            let x1 = r[2].saturating_add(pad).min(mw);
+            let y1 = r[3].saturating_add(pad).min(mh);
             (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
         };
-        let r_pad = radius.ceil() as u32 + 2;
+        let pad0 = (1u32 << mips.saturating_sub(1)) + 4;
 
-        // the scene, small: the surround and the canvas
+        // Pass 0: render scene into mip 0 (half-res)
         let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
         let to_clip = Affine { a: 2.0 / w, b: 0.0, c: 0.0, d: -2.0 / h, e: -1.0, f: 1.0 };
         let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
@@ -16893,9 +17329,9 @@ impl Canvas {
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
         if let Some(draw) = other {
-            draw(encoder, &small.views[0], size);
+            draw(encoder, &small.mip_views[0], size);
         } else {
-            let mut pass = render_pass(encoder, "backdrop scene", &small.views[0], wgpu::LoadOp::Clear(clear));
+            let mut pass = render_pass(encoder, "backdrop scene", &small.mip_views[0], wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(display);
             let shown = self.trace.as_ref().filter(|_| target.traced);
             pass.set_bind_group(0, shown.map_or(&self.display_bind, |t| &t.display_bind), &[]);
@@ -16907,33 +17343,39 @@ impl Canvas {
                 pass.draw(0..6, 0..1);
             } else {
                 for &r in &active_rects {
-                    if let Some((x, y, sw, sh)) = clamp_scissor(r, r_pad, r_pad) {
+                    if let Some((x, y, sw, sh)) = clamp_scissor(r, size.0, size.1, pad0) {
                         pass.set_scissor_rect(x, y, sw, sh);
                         pass.draw(0..6, 0..1);
                     }
                 }
             }
         }
-        // blurred across (padded vertically for the down pass), then down (exact active glass rects)
-        for (pass_idx, (from, to, step)) in [
-            (&small.binds[0], &small.views[1], [1.0 / w, 0.0]),
-            (&small.binds[1], &small.views[2], [0.0, 1.0 / h]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let offset =
-                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
-            let mut pass = render_pass(encoder, "backdrop blur", to, wgpu::LoadOp::Clear(clear));
+
+        // Passes 1..mips: 5-tap tent filter downsample chain (rust-glass)
+        for level in 1..small.mips {
+            let src_w = (size.0 >> (level - 1)).max(1);
+            let src_h = (size.1 >> (level - 1)).max(1);
+            let dst_w = (size.0 >> level).max(1);
+            let dst_h = (size.1 >> level).max(1);
+            let offset = uniforms.push(&BackdropUniform {
+                v0: [1.0 / src_w as f32, 1.0 / src_h as f32, 0.0, 0.0],
+                v1: [0.0; 4],
+                v2: [0.0; 4],
+            });
+            let mut pass =
+                render_pass(encoder, "backdrop tent mip", &small.mip_views[level as usize], wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);
-            pass.set_bind_group(0, from, &[]);
+            pass.set_bind_group(0, &small.mip_binds[(level - 1) as usize], &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             if draw_full {
                 pass.draw(0..3, 0..1);
             } else {
-                let (px, py) = if pass_idx == 0 { (1, r_pad) } else { (1, 1) };
+                let shift = level;
+                let mask = (1u32 << shift) - 1;
+                let pad_m = (1u32 << (small.mips - level)) + 2;
                 for &r in &active_rects {
-                    if let Some((x, y, sw, sh)) = clamp_scissor(r, px, py) {
+                    let sr = [r[0] >> shift, r[1] >> shift, (r[2] + mask) >> shift, (r[3] + mask) >> shift];
+                    if let Some((x, y, sw, sh)) = clamp_scissor(sr, dst_w, dst_h, pad_m) {
                         pass.set_scissor_rect(x, y, sw, sh);
                         pass.draw(0..3, 0..1);
                     }
@@ -16949,115 +17391,17 @@ impl Canvas {
     /// while the panels' scene is (`panels_redrawn` false: nothing near the glass changed) and the
     /// windows lie where they did. Returns the target pixel at its corner and how many times
     /// smaller it is; none without windows that show (or a pipeline to draw them with yet).
+    #[allow(dead_code)]
     fn windows_ready(
         &mut self,
-        gpu: &Gpu,
-        encoder: &mut wgpu::CommandEncoder,
-        uniforms: &mut UniformData,
-        target: &Target<'_>,
-        backdrop: Backdrop<'_>,
-        panels_redrawn: bool,
+        _gpu: &Gpu,
+        _encoder: &mut wgpu::CommandEncoder,
+        _uniforms: &mut UniformData,
+        _target: &Target<'_>,
+        _backdrop: Backdrop<'_>,
+        _panels_redrawn: bool,
     ) -> Option<([f32; 2], f32)> {
-        let sigma_w = backdrop.window_sigma;
-        if !(sigma_w.is_finite() && sigma_w > 0.0) {
-            return None;
-        }
-        let target_texels = if self.backdrop_texels <= 2.5 { 2.2 } else { 3.6 };
-        let k = (sigma_w / target_texels).floor().clamp(1.0, 16.0);
-        let sigma = sigma_w / k;
-        let radius = (sigma * 3.0).ceil().min(64.0);
-        let reach = (radius + 2.0) * k;
-        // the box round the windows that show, as far as their blur reaches, within the target
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for &[a, b, c, d, corner, alpha] in backdrop.windows {
-            if [a, b, c, d, corner, alpha].iter().all(|v| v.is_finite()) && c > a && d > b && alpha > 0.0 {
-                (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
-            }
-        }
-        let (x0, y0) = ((x0 - reach).floor().max(0.0), (y0 - reach).floor().max(0.0));
-        let (x1, y1) = ((x1 + reach).ceil().min(target.size.0 as f32), (y1 + reach).ceil().min(target.size.1 as f32));
-        if !(x1 > x0 && y1 > y0) {
-            return None;
-        }
-        let step = |n: f32| ((n / k).ceil() as u32).max(1).div_ceil(WINDOWS_TEXTURE_STEP) * WINDOWS_TEXTURE_STEP;
-        let size = (step(x1 - x0), step(y1 - y0));
-        let origin = [x0, y0];
-        let made = WindowsMade {
-            frost: FrostMade {
-                to_screen: target.to_screen,
-                k,
-                sigma,
-                surround: target.surround,
-                convert: target.convert,
-                lut: target.lut.map(|l| l.id),
-                look: target.look,
-            },
-            origin,
-        };
-        if self.windows_glass.as_ref().is_none_or(|w| w.small.size != size || w.small.format != target.format) {
-            let small = BackdropGpu::new(gpu, &self.pipelines.sampled_layout, &self.sampler, size, target.format);
-            self.windows_glass = Some(WindowsGpu { small, made: None });
-        }
-        if !panels_redrawn && self.windows_glass.as_ref().is_some_and(|w| w.made == Some(made)) {
-            return Some((origin, k));
-        }
-        let blur = self.screen.blur.get(&target.format)?;
-        let w = self.windows_glass.as_mut()?;
-        // the scene where the windows are, drawn small as the panels' is
-        let srgb = target.format.is_srgb();
-        let (tw, th) = (size.0 as f32, size.1 as f32);
-        let to_clip = Affine { a: 2.0 / tw, b: 0.0, c: 0.0, d: -2.0 / th, e: -1.0, f: 1.0 };
-        let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
-        let there = Affine { a: 1.0 / k, b: 0.0, c: 0.0, d: 1.0 / k, e: -x0 / k, f: -y0 / k };
-        let m = unit_to_canvas.then(target.to_screen).then(there).then(to_clip);
-        let display_uniform = DisplayUniform::new(
-            [m.a, m.b, m.c, m.d],
-            [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
-            target.convert,
-            target.lut.is_some(),
-        )
-        .looking(target.look)
-        .smoothed(&m, (tw, th));
-        let Pipelines { display_module, display_pipeline_layout, display_lut_layout, .. } = &*self.pipelines;
-        let display = display_pipeline(
-            &mut self.screen.display,
-            &gpu.device,
-            self.pipelines.cache.as_ref(),
-            display_module,
-            (display_pipeline_layout, display_lut_layout),
-            (target.format, target.lut.is_some()),
-            display_uniform.average((self.width, self.height)),
-        );
-        let offset = uniforms.push(&display_uniform);
-        let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
-        let clear =
-            wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
-        {
-            let mut pass = render_pass(encoder, "windows scene", &w.small.views[0], wgpu::LoadOp::Clear(clear));
-            pass.set_pipeline(display);
-            let shown = self.trace.as_ref().filter(|_| target.traced);
-            pass.set_bind_group(0, shown.map_or(&self.display_bind, |t| &t.display_bind), &[]);
-            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            if let Some(lut) = target.lut {
-                pass.set_bind_group(2, &lut.bind, &[]);
-            }
-            pass.draw(0..6, 0..1);
-        }
-        // blurred across, then down
-        for (from, to, step) in [
-            (&w.small.binds[0], &w.small.views[1], [1.0 / tw, 0.0]),
-            (&w.small.binds[1], &w.small.views[2], [0.0, 1.0 / th]),
-        ] {
-            let offset =
-                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
-            let mut pass = render_pass(encoder, "windows blur", to, wgpu::LoadOp::Clear(clear));
-            pass.set_pipeline(blur);
-            pass.set_bind_group(0, from, &[]);
-            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
-        w.made = Some(made);
-        Some((origin, k))
+        None
     }
 
     /// A layer scaled to fit `max_side` pixels (premultiplied). Runs what is queued first, then
@@ -17758,8 +18102,69 @@ impl Canvas {
 
     /// Exports below/above composite caches (skipping empty `above`), or the full flattened
     /// `composite` texture when caches are unused (`alone = true`, e.g., ec4088e7).
+    /// Whether the installed full composite snapshot has remained unmodified since open.
+    pub fn composite_snapshot_clean(&self, doc: &Document) -> bool {
+        if !self.snapshot_clean
+            || self.version != self.snapshot_ver
+            || !self.changed.is_empty()
+            || !self.ops.is_empty()
+            || !self.dirty.is_empty()
+            || self.busy()
+            || self.remake.is_some()
+            || self.dragged.is_some()
+            || self.active.is_some()
+            || self.smudge.is_some()
+            || self.transforming.is_some()
+            || self.liquify.is_some()
+            || self.held.is_some()
+            || self.fill_preview.is_some()
+            || self.play_frame.is_some()
+            || doc.animation.is_some()
+            || self.dim_others > 0.0
+        {
+            return false;
+        }
+        let tops = doc.members(None);
+        !tops.is_empty() && items_key(doc, &tops, true) == self.snapshot_key
+    }
+
+    /// Returns `(snapshot_key, top_items)` when the installed full composite snapshot is still clean.
+    pub fn clean_composite_key(&self, doc: &Document) -> Option<(u64, Vec<LayerId>)> {
+        if !self.composite_snapshot_clean(doc) {
+            return None;
+        }
+        Some((self.snapshot_key, doc.members(None)))
+    }
+
     pub fn export_composite_snapshot(&self, gpu: &Gpu, doc: &Document) -> Option<CompositeSnapshot> {
-        if let Some(caches) = self.caches.as_ref() {
+        let caches_fresh_and_small = if let Some(caches) = self.caches.as_ref()
+            && self.remake.is_none()
+            && let Some((tops, live)) = self.live_items(doc).filter(|_| self.cache_composites)
+        {
+            let below_items = tops.get(..live.start).unwrap_or_default();
+            let above_items = tops.get(live.end..).unwrap_or_default();
+            let live_layers: usize = tops
+                .get(live.clone())
+                .unwrap_or_default()
+                .iter()
+                .map(|&id| {
+                    shown_item_layers(doc, id)
+                        .into_iter()
+                        .filter(|&l| doc.layer(l).is_some_and(|x| x.kind != LayerKind::Group))
+                        .count()
+                })
+                .sum();
+            live_layers <= 4
+                && caches.below_items.as_slice() == below_items
+                && caches.above_items.as_slice() == above_items
+                && caches.below_key == items_key(doc, below_items, true)
+                && caches.above_key == items_key(doc, above_items, false)
+        } else {
+            false
+        };
+        if caches_fresh_and_small
+            && let Some(caches) = self.caches.as_ref()
+        {
             let below_rgba = read_texture(gpu, &caches.below.texture, self.width, self.height).ok()?;
             let below_lz4: std::sync::Arc<[u8]> = std::sync::Arc::from(procraft_engine::applz4::encode(&below_rgba));
             let above_lz4: std::sync::Arc<[u8]> = if caches.above_items.is_empty() {
@@ -17788,6 +18193,8 @@ impl Canvas {
             || self.play_frame.is_some();
         if !self.ops.is_empty()
             || self.busy()
+            || self.remake.is_some()
+            || self.dragged.is_some()
             || !self.dirty.is_empty()
             || editing
             || doc.animation.is_some()
@@ -17851,6 +18258,9 @@ impl Canvas {
             self.caches = None;
             self.remake = None;
             self.dirty = IRect::new(0, 0, 0, 0);
+            self.snapshot_clean = true;
+            self.snapshot_ver = self.version;
+            self.snapshot_key = full_key;
             return true;
         }
         let Some((tops, live)) = self.live_items(doc).filter(|_| self.cache_composites) else {
@@ -18274,8 +18684,8 @@ impl Canvas {
         }
         all.extend(self.undo.iter().chain(&self.redo).flat_map(|s| s.pixels.iter().filter_map(Snapshot::texture)));
         all.extend(self.transforming.iter().chain(&self.transform_more).map(|t| &t.before));
-        all.extend(self.backdrop.iter().flat_map(|b| b.views.iter().map(wgpu::TextureView::texture)));
-        all.extend(self.windows_glass.iter().flat_map(|w| w.small.views.iter().map(wgpu::TextureView::texture)));
+        all.extend(self.backdrop.iter().flat_map(|b| b.mip_views.iter().take(1).map(wgpu::TextureView::texture)));
+        all.extend(self.windows_glass.iter().flat_map(|w| w.small.mip_views.iter().take(1).map(wgpu::TextureView::texture)));
         let mut out: Vec<wgpu::Texture> = Vec::with_capacity(all.len());
         for t in all {
             if !out.contains(t) {
@@ -19396,7 +19806,7 @@ pub fn pyramid_levels(width: u32, height: u32) -> u32 {
     halvings.clamp(1, PYRAMID_LEVELS)
 }
 
-const FILTER_PASSES: [&str; 31] = [
+const FILTER_PASSES: [&str; 36] = [
     "fs_glitch",
     "fs_black_and_white",
     "fs_color_offset",
@@ -19428,6 +19838,11 @@ const FILTER_PASSES: [&str; 31] = [
     "fs_long_shadow",
     "fs_repeater",
     "fs_threshold",
+    "fs_fx_color",
+    "fs_fx_blur",
+    "fs_fx_edge",
+    "fs_fx_matte",
+    "fs_fx_distort",
 ];
 
 /// The map of a canvas `size` pixels onto `target` (its 0..1 to the target's clip space), and the
@@ -24626,7 +25041,7 @@ impl Canvas {
     fn prepare_adjustment_tables(&mut self, gpu: &Gpu, doc: &Document) {
         let mut alive = HashSet::new();
         for layer in doc.layers() {
-            if layer.kind != LayerKind::Adjustment {
+            if layer.adjustment_data.is_none() {
                 continue;
             }
             let Some(live) = layer.live_adjustment() else { continue };
@@ -24737,33 +25152,26 @@ impl Canvas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn composite_adjustment_layer(
-        &self,
+    fn apply_live_adjustment_stack<'a>(
+        &'a self,
         gpu: &Gpu,
-        doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         rect: IRect,
         layer: &Layer,
-        look: Look,
-        role: u32,
-        stack: &Stack<'_>,
-        current: &mut usize,
-    ) {
+        src_view: &wgpu::TextureView,
+        backdrop: Option<&wgpu::TextureView>,
+        full_bounds: bool,
+    ) -> Option<&'a wgpu::TextureView> {
         use procraft_engine::document::LiveFilter;
         let stack_data = layer.live_adjustment_stack();
         let enabled: Vec<_> = stack_data.items.into_iter().filter(|it| it.enabled).collect();
         if enabled.is_empty() {
-            return;
+            return None;
         }
-        let clip = doc.clip_base(layer.id).filter(|_| role == CLIP_NONE);
-        let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
-        let opacity = layer.opacity.clamp(0.0, 1.0) * look.opacity;
-        if !layer.visible || !clip_visible || opacity <= 0.0 || rect.is_empty() {
-            return;
-        }
+        let any_spatial = enabled.iter().any(|it| it.adjustment.filter.is_spatial());
+        let pass_rect = if full_bounds || any_spatial { self.full() } else { rect };
         let device = &gpu.device;
-        let below = if *current == 0 { stack.first.1 } else { stack.second().1 };
         let (_, out_tex) = self.filter_out.get(gpu);
         let (_, keep_tex) = self.filter_keep.get(gpu);
         let (w, h) = (self.width as f32, self.height as f32);
@@ -24895,24 +25303,49 @@ impl Canvas {
                 let burn = (falloff - 1.0).clamp(-0.3, 1.0);
                 ("fs_bloom", values([amount, threshold, soft_knee, burn], [sigma, 0.0, 0.0, 0.0]), Some(sigma))
             }
+            LiveFilter::Fx { kind, params, blur_sigma, colors } => {
+                let pack = |rgb: [f32; 3]| -> f32 {
+                    let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    ((r << 16) | (g << 8) | b) as f32
+                };
+                let mut p = params;
+                if kind == 26 { p[7] = pack(colors[3]); }
+                let pass = if kind <= 28 { "fs_fx_color" } else if kind <= 40 { "fs_fx_blur" } else if kind <= 56 { "fs_fx_edge" } else if kind <= 69 || kind == 88 || kind == 89 { "fs_fx_matte" } else { "fs_fx_distort" };
+                (
+                    pass,
+                    FilterUniform {
+                        a: [p[0], p[1], p[2], p[3]],
+                        b: [p[4], p[5], p[6], p[7]],
+                        size: full,
+                        c: [kind as f32, pack(colors[0]), pack(colors[1]), pack(colors[2])],
+                    },
+                    (blur_sigma > 0.3).then_some(blur_sigma),
+                )
+            }
         }
 
         };
 
         let lut_view = self.adj_tables.get(&layer.id).map_or(&self.table_view, |(_, _, v)| v);
-        let mut cur_src: &wgpu::TextureView = below;
+        let mut cur_src: &wgpu::TextureView = src_view;
         let mut last_out: Option<&wgpu::TextureView> = None;
         let mut next_is_out = true;
         for item in &enabled {
             let (pass_name, uniform, blur_sigma) = filter_spec(&item.adjustment.filter);
             let Some(pipeline) = self.pipelines.filters.get(pass_name) else { continue };
             let dst_view = if next_is_out { out_tex } else { keep_tex };
+            let second_view = match item.adjustment.filter {
+                LiveFilter::Fx { kind: 70 | 71, .. } => backdrop.unwrap_or(lut_view),
+                _ => lut_view,
+            };
             let before_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("live adj before"),
                 layout: &self.pipelines.before_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(cur_src) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lut_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(second_view) },
                 ],
             });
             let raw_source = self.adjustment_bind(device, cur_src, false);
@@ -24922,8 +25355,9 @@ impl Canvas {
             let source_bind = blurred.as_ref().map(|v| self.adjustment_bind(device, v, false));
             let offset = uniforms.push(&uniform);
             {
-                let mut pass = render_pass(encoder, "live adj pass", dst_view, wgpu::LoadOp::Load);
-                scissor(&mut pass, rect);
+                let mut pass =
+                    render_pass(encoder, "live adj pass", dst_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+                scissor(&mut pass, pass_rect);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, source_bind.as_ref().unwrap_or(&raw_source), &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[offset]);
@@ -24934,7 +25368,33 @@ impl Canvas {
             last_out = Some(dst_view);
             next_is_out = !next_is_out;
         }
-        let Some(final_out) = last_out else { return };
+        last_out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_adjustment_layer(
+        &self,
+        gpu: &Gpu,
+        doc: &Document,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rect: IRect,
+        layer: &Layer,
+        look: Look,
+        role: u32,
+        stack: &Stack<'_>,
+        current: &mut usize,
+    ) {
+        let clip = doc.clip_base(layer.id).filter(|_| role == CLIP_NONE);
+        let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
+        let opacity = layer.opacity.clamp(0.0, 1.0) * look.opacity;
+        if !layer.visible || !clip_visible || opacity <= 0.0 || rect.is_empty() {
+            return;
+        }
+        let below = if *current == 0 { stack.first.1 } else { stack.second().1 };
+        let Some(final_out) = self.apply_live_adjustment_stack(gpu, encoder, uniforms, rect, layer, below, Some(below), false) else {
+            return;
+        };
 
         // Blend filtered stack result back onto stack with opacity, blend mode, clipping mask & layer mask
         let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);

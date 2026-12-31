@@ -155,7 +155,8 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
     val morphHost = androidx.compose.runtime.remember { LiquidMorphHost() }
     val holdDragMenu = androidx.compose.runtime.remember { HoldDragMenuController() }
     val adaptiveGlass = rememberAdaptiveGlassController(vm)
-    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer, LocalLiquidMorphHost provides morphHost, LocalHoldDragMenu provides holdDragMenu, LocalAdaptiveGlass provides adaptiveGlass) {
+    val composeBackdrop = rememberComposeBackdropHost()
+    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer, LocalLiquidMorphHost provides morphHost, LocalHoldDragMenu provides holdDragMenu, LocalAdaptiveGlass provides adaptiveGlass, LocalComposeBackdrop provides composeBackdrop) {
         // files dragged in from another app: pictures as layers, brushes into the library
         val activity = androidx.compose.ui.platform.LocalContext.current.activity()
         val dropped = androidx.compose.runtime.remember(vm) {
@@ -226,6 +227,8 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     )
                 }
             }
+            CompositionLocalProvider(LocalInsideHudCapture provides true) {
+            BoxWithConstraints(Modifier.fillMaxSize().recordComposeBackdrop(composeBackdrop)) {
             CanvasCollectionOverlay(vm)
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)
@@ -270,7 +273,10 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         },
                 )
             }
-            if (barsShown > 0f) {
+            val hudRevealed by androidx.compose.runtime.remember {
+                androidx.compose.runtime.derivedStateOf { vm.canvasUiReveal > 0.001f }
+            }
+            if (barsShown > 0f && hudRevealed) {
                 // TopBar & SideBar emerge smoothly outward from behind the artwork (layer-only read: 0 recompositions)
                 val fade = Modifier.graphicsLayer {
                     val uiIntro = vm.canvasUiReveal.coerceIn(0f, 1f)
@@ -538,7 +544,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             if (vm.editingLayout && !vm.barsHidden) EditLayoutHandles(vm)
             // each panel hangs from its button: colour, layers, then the tool that opened the library;
             // it grows out of its arrow as it opens and fades as it closes
-            PanelPresence(if (vm.studioOpen) Panel.NONE else vm.panel, Panel.NONE, fading = vm.panelFading, onFaded = { vm.panelFading = false }) { shown, alpha, scale, origin ->
+            PanelPresence(if (vm.studioOpen) Panel.NONE else (if (vm.panel == Panel.ADJUSTMENTS) Panel.NONE else vm.panel), Panel.NONE, fading = vm.panelFading, onFaded = { vm.panelFading = false }) { shown, alpha, scale, origin ->
                 val (width, button) = when (shown) {
                     Panel.LAYERS -> (if (vm.backgroundPicking) 376.dp else 384.dp) to 1
                     Panel.COLOR -> 376.dp to 0
@@ -623,6 +629,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 }
                 val anchorId = when {
                     Pc.disableLiquidGlass -> null
+                    shown == Panel.ADJUSTMENTS -> null
                     vm.bottomInterface -> when (shown) {
                         Panel.SHAPE_TOOL -> "bottom_top_right"
                         Panel.COLOR, Panel.LAYERS -> "bottom_dock"
@@ -724,27 +731,27 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 }
                 val rawMorph = LocalLiquidMorph.current
                 val morphActive = rawMorph != null && rawMorph.visible && !undocking
+                val curPanelForMorph = if (vm.studioOpen || vm.panel == Panel.ADJUSTMENTS) Panel.NONE else vm.panel
+                val itemFading = vm.panelFading && shown != curPanelForMorph
                 androidx.compose.runtime.SideEffect {
-                    if (morphHostNow != null) {
-                        val pVal = if (vm.panelFading) (rawMorph?.progress ?: 0f) * alpha else (rawMorph?.progress ?: 0f)
-                        val isExp = rawMorph?.expanding == true && !vm.panelFading
-                        morphHostNow.setMorphActive("top_left", pVal, anchorId == "top_left" && morphActive, isExp)
-                        morphHostNow.setMorphActive("top_right", pVal, anchorId == "top_right" && morphActive, isExp)
-                        morphHostNow.setMorphActive("bottom_rail", pVal, anchorId == "bottom_rail" && morphActive, isExp)
-                        morphHostNow.setMorphActive("bottom_dock", pVal, anchorId == "bottom_dock" && morphActive, isExp)
-                        if (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting) {
-                            morphHostNow.setMorphActive("bottom_top_right", pVal, anchorId == "bottom_top_right" && morphActive, isExp)
+                    if (morphHostNow != null && anchorId != null) {
+                        val pVal = if (itemFading) (rawMorph?.progress ?: 0f) * alpha else (rawMorph?.progress ?: 0f)
+                        val isExp = rawMorph?.expanding == true && !itemFading
+                        val curAid = if (curPanelForMorph == Panel.NONE || Pc.disableLiquidGlass) null else if (vm.bottomInterface) when (curPanelForMorph) { Panel.SHAPE_TOOL -> "bottom_top_right"; Panel.COLOR, Panel.LAYERS -> "bottom_dock"; else -> "bottom_rail" } else if (curPanelForMorph == Panel.SHAPE_TOOL || curPanelForMorph == Panel.ACTIONS || curPanelForMorph == Panel.ADJUSTMENTS || curPanelForMorph == Panel.ARTBOARDS) "top_left" else "top_right"
+                        val canTouchAnchor = isExp || curAid != anchorId
+                        if (canTouchAnchor && (anchorId != "bottom_top_right" || (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting))) {
+                            morphHostNow.setMorphActive(anchorId, pVal, morphActive, isExp)
                         }
                     }
                 }
-                DisposableEffect(morphHostNow) {
+                DisposableEffect(morphHostNow, anchorId) {
                     onDispose {
-                        morphHostNow?.setMorphActive("top_left", 0f, false)
-                        morphHostNow?.setMorphActive("top_right", 0f, false)
-                        morphHostNow?.setMorphActive("bottom_rail", 0f, false)
-                        morphHostNow?.setMorphActive("bottom_dock", 0f, false)
-                        if (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting) {
-                            morphHostNow?.setMorphActive("bottom_top_right", 0f, false)
+                        val curP = if (vm.studioOpen || vm.panel == Panel.ADJUSTMENTS) Panel.NONE else vm.panel
+                        val curAid = if (curP == Panel.NONE || Pc.disableLiquidGlass) null else if (vm.bottomInterface) when (curP) { Panel.SHAPE_TOOL -> "bottom_top_right"; Panel.COLOR, Panel.LAYERS -> "bottom_dock"; else -> "bottom_rail" } else if (curP == Panel.SHAPE_TOOL || curP == Panel.ACTIONS || curP == Panel.ADJUSTMENTS || curP == Panel.ARTBOARDS) "top_left" else "top_right"
+                        if (morphHostNow != null && anchorId != null && curAid != anchorId) {
+                            if (anchorId != "bottom_top_right" || (vm.bottomTopPanel == BottomTopPanel.NONE && !vm.guideEditing && !vm.selecting)) {
+                                morphHostNow.setMorphActive(anchorId, 0f, false)
+                            }
                         }
                     }
                 }
@@ -752,7 +759,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     anchorId = anchorId,
                     anchor = morphHostNow?.anchorOf(anchorId),
                     origin = growFrom,
-                    alphaOverride = if (undocking) 0f else if (vm.panelFading) alpha else 1f,
+                    alphaOverride = if (undocking) 0f else if (itemFading) alpha else 1f,
                 )
                 val panelLook = if (panelMorph != null) {
                     PanelLook(
@@ -790,7 +797,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                     else -> "panel_other"
                 }
                 val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.jellySkew(panelGroupId, strength = 1.0f, pivotY = if (isBottomRailPanel) railPivotY else 0f).then(above).then(railAlign).then(morphMod)
-                    .then(if (vm.panel == Panel.NONE) Modifier.takingNoTouches() else Modifier)
+                    
                     .onGloballyPositioned { vm.covers(cover, it.boundsInRoot().translate(-keptClear.corner)) }
                 val room = if (vm.bottomInterface) ((maxHeight - (if (isBottomDockPanel && anchorId != null) 22.dp else 74.dp) - 16.dp).coerceAtLeast(240.dp)) / k + Pc.BarHeight else (hang?.room?.dp ?: (maxHeight - panelTop)) / k + Pc.BarHeight
                 val arrowX = arrowShown / k
@@ -820,7 +827,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         Panel.SPECIAL_PEN -> SpecialPenPanel(vm, arrowX, at)
                         Panel.ARTBOARDS -> ArtboardsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - Pc.PopoverGap))
                             Panel.SHAPE_TOOL -> ShapeToolPanel(vm, arrowX, at.heightIn(max = if (vm.bottomInterface) room - Pc.BarHeight - 25.dp else maxHeight - Pc.barShown - 25.dp))
-                            Panel.ADJUSTMENTS -> AdjustmentsPanel(vm, arrowX, at.heightIn(max = room - Pc.BarHeight - 25.dp))
+                            Panel.ADJUSTMENTS -> Unit
                         Panel.NONE -> Unit
                     }
                 }
@@ -1037,6 +1044,33 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 enter = androidx.compose.animation.fadeIn(Motion.replayFade()),
                 exit = androidx.compose.animation.fadeOut(Motion.replayFade()),
             ) { TimeLapseReplay(vm) }
+            vm.fxEyedropperSlot?.let { slot ->
+                if (vm.adjustment != null) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .pointerInput(slot) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown()
+                                    down.consume()
+                                    val side = (CanvasViewModel.PICK_WINDOW_DP * vm.density).toInt() or 1
+                                    vm.fxColorTarget = slot
+                                    vm.pickAt(down.position.x, down.position.y, side)
+                                    while (true) {
+                                        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!c.pressed) {
+                                            vm.finishPick()
+                                            vm.fxEyedropperSlot = null
+                                            break
+                                        }
+                                        vm.pickAt(c.position.x, c.position.y, side)
+                                        c.consume()
+                                    }
+                                }
+                            },
+                    )
+                }
+            }
             if (vm.adjustment == Adjustment.CLONE) ClonePuck(vm)
             if (vm.adjustment == Adjustment.PERSPECTIVE_BLUR) PerspectivePuck(vm)
             if (vm.recoloring) RecolorReticle(vm)
@@ -1052,7 +1086,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                 AdjustmentMenu(vm, maxWidth, maxHeight)
             }
             // the adjustment's own panel rises from below the screen, and drops away (Liquify's is a piece of its own)
-            val bottomPanel = vm.adjustment?.takeIf { !vm.barsHidden && it in BottomPanels }
+            val bottomPanel = vm.adjustment?.takeIf { !vm.barsHidden && (it in BottomPanels || it.isFx()) }
             val shownPanel = androidx.compose.runtime.remember { arrayOfNulls<Adjustment>(1) }
             if (bottomPanel != null) shownPanel[0] = bottomPanel
             val bottomPiece = if (shownPanel[0] == Adjustment.LIQUIFY) io.github.artcraftandroid.procraft.core.LayoutPiece.LIQUIFY else io.github.artcraftandroid.procraft.core.LayoutPiece.ADJUSTING
@@ -1084,7 +1118,7 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
                         Adjustment.PERSPECTIVE_BLUR -> PerspectivePanel(vm, Modifier)
                         Adjustment.LIQUIFY -> LiquifyPanel(vm, maxWidth, maxHeight, Modifier)
                         Adjustment.PLUGIN -> PluginFilterPanel(vm, Modifier)
-                        else -> Unit
+                        else -> if (it.isFx()) FxPanel(vm, it, Modifier)
                     }
                 }
             }
@@ -1111,8 +1145,14 @@ private fun CanvasScreenContent(vm: CanvasViewModel, keptClear: Clearance) {
             PadMenu(vm, maxWidth)
             // a colour dragged out goes over everything
             DropDot(vm)
+            }
+            }
             // and the panels' menus drawn in the window, as popups would be
             MenuLayerHost(menuLayer)
+            AdjustmentsBrowserDialog(vm = vm, open = vm.panel == Panel.ADJUSTMENTS, onDismiss = { vm.closePanels() })
+            RemoveBackgroundDialog(vm)
+            AiEnhanceStudioOverlay(vm)
+            PngExportStudioOverlay(vm)
         }
     }
 }
@@ -1290,13 +1330,12 @@ private fun NoticeBand(vm: CanvasViewModel) {
         val noticeInk = rememberAdaptiveGlassInk(GlassZone.NOTICE, fallbackGlyph = NoticeInk, fallbackText = NoticeInk)
         val pillMod = if (Pc.disableLiquidGlass) {
             Modifier
-                .shadow(6.dp, RoundedCornerShape(pillCorner))
-                .clip(RoundedCornerShape(pillCorner))
+                .clip(SmoothRoundedCornerShape(pillCorner))
                 .background(NoticeFill)
         } else {
             Modifier
                 .then(rememberFrost(pillCorner, BarGlass(shown = shown.value, moved = androidx.compose.ui.geometry.Offset(0f, dy))))
-                .clip(RoundedCornerShape(pillCorner))
+                .clip(SmoothRoundedCornerShape(pillCorner))
                 .background(if (Pc.light) Color(0x16FFFFFF) else Color(0x1A000000))
         }
         Box(
@@ -1345,7 +1384,7 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                 Modifier
                     .fillMaxWidth()
                     .height(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(SmoothRoundedCornerShape(10.dp))
                     .background(if (isOff) androidx.compose.ui.graphics.Color(0xFFE53935) else Pc.ActionsGroup)
                     .holdDragHighlight("shape_off", "panel_shapes", 10.dp) { vm.disableShapeTool() }
                     .clickable { vm.disableShapeTool() },
@@ -1383,7 +1422,7 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                             Modifier
                                 .weight(1f)
                                 .height(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(SmoothRoundedCornerShape(10.dp))
                                 .background(if (selected) Pc.Accent else Pc.ActionsGroup)
                                 .holdDragHighlight("shape_${kind.name}", "panel_shapes", 10.dp) { vm.selectShapeTool(kind) }
                                 .clickable { vm.selectShapeTool(kind) },
@@ -1415,11 +1454,11 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                     Text("$title:${vm.shapeToolSides}", color = Pc.ActionsRow, fontSize = 14.sp)
                     androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                         Box(
-                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolSides(vm.shapeToolSides - 1) },
+                            Modifier.size(34.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolSides(vm.shapeToolSides - 1) },
                             contentAlignment = Alignment.Center,
                         ) { Text("-", color = Pc.ActionsRow, fontSize = 18.sp) }
                         Box(
-                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolSides(vm.shapeToolSides + 1) },
+                            Modifier.size(34.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolSides(vm.shapeToolSides + 1) },
                             contentAlignment = Alignment.Center,
                         ) { Text("+", color = Pc.ActionsRow, fontSize = 18.sp) }
                     }
@@ -1435,11 +1474,11 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                     Text("Corner: $pct%", color = Pc.ActionsRow, fontSize = 14.sp)
                     androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                         Box(
-                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolCornerRadius(vm.shapeToolCornerRadius - 0.1f) },
+                            Modifier.size(34.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolCornerRadius(vm.shapeToolCornerRadius - 0.1f) },
                             contentAlignment = Alignment.Center,
                         ) { Text("-", color = Pc.ActionsRow, fontSize = 18.sp) }
                         Box(
-                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolCornerRadius(vm.shapeToolCornerRadius + 0.1f) },
+                            Modifier.size(34.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolCornerRadius(vm.shapeToolCornerRadius + 0.1f) },
                             contentAlignment = Alignment.Center,
                         ) { Text("+", color = Pc.ActionsRow, fontSize = 18.sp) }
                     }
@@ -1455,11 +1494,11 @@ fun ShapeToolPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                     Text("Inner: $pct%", color = Pc.ActionsRow, fontSize = 14.sp)
                     androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                         Box(
-                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolInnerRatio(vm.shapeToolInnerRatio - 0.05f) },
+                            Modifier.size(34.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolInnerRatio(vm.shapeToolInnerRatio - 0.05f) },
                             contentAlignment = Alignment.Center,
                         ) { Text("-", color = Pc.ActionsRow, fontSize = 18.sp) }
                         Box(
-                            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolInnerRatio(vm.shapeToolInnerRatio + 0.05f) },
+                            Modifier.size(34.dp).clip(SmoothRoundedCornerShape(8.dp)).background(Pc.ActionsGroup).clickable { vm.changeShapeToolInnerRatio(vm.shapeToolInnerRatio + 0.05f) },
                             contentAlignment = Alignment.Center,
                         ) { Text("+", color = Pc.ActionsRow, fontSize = 18.sp) }
                     }
@@ -1499,7 +1538,7 @@ fun SpecialPenPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier) {
                     Modifier
                         .fillMaxWidth()
                         .height(46.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(SmoothRoundedCornerShape(12.dp))
                         .background(if (selected) Pc.RowSelected else Pc.SetCell)
                         .holdDragHighlight("spen_${mode.name}", "panel_special_pen", 12.dp) { vm.selectSpecialPenMode(mode) }
                         .clickable { vm.selectSpecialPenMode(mode) }

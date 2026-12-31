@@ -301,6 +301,17 @@ pub enum LiveFilter {
         aces_tonemap: bool,
         blend_mode: u32,
     },
+    Fx {
+        kind: u32,
+        params: [f32; 8],
+        blur_sigma: f32,
+        #[serde(default = "default_fx_colors")]
+        colors: [[f32; 3]; 4],
+    },
+}
+
+fn default_fx_colors() -> [[f32; 3]; 4] {
+    [[1.0, 1.0, 1.0]; 4]
 }
 
 impl LiveFilter {
@@ -323,7 +334,7 @@ impl LiveFilter {
                 | Self::LongShadow { .. }
                 | Self::Repeater { .. }
                 | Self::DeepGlow { .. }
-        )
+        ) || matches!(self, Self::Fx { kind, .. } if *kind >= 19)
     }
 }
 
@@ -460,12 +471,24 @@ impl LiveAdjustmentStack {
 }
 
 impl Layer {
-    /// Parses this adjustment layer's ordered live filter stack (legacy single-filter compatible).
+    /// Parses this layer's ordered live filter stack (legacy single-filter compatible).
     pub fn live_adjustment_stack(&self) -> LiveAdjustmentStack {
         self.adjustment_data
             .as_deref()
             .map(LiveAdjustmentStack::parse)
             .unwrap_or_else(LiveAdjustmentStack::empty)
+    }
+
+    pub fn has_live_adjustments(&self) -> bool {
+        self.adjustment_data
+            .as_deref()
+            .is_some_and(|s| !LiveAdjustmentStack::parse(s).items.is_empty())
+    }
+
+    pub fn has_enabled_live_adjustments(&self) -> bool {
+        self.adjustment_data
+            .as_deref()
+            .is_some_and(|s| LiveAdjustmentStack::parse(s).items.iter().any(|it| it.enabled))
     }
 
     /// Parses the primary live filter payload (first enabled, or first item), for compatibility.

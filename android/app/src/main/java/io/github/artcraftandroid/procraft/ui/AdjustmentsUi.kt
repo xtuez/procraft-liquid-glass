@@ -109,10 +109,10 @@ private val HsbValue get() = if (Pc.light) Color(0xFF363636) else Color(0xFFEDED
 
 @Composable
 internal fun Modifier.glassPanelSurface(corner: Dp = 33.dp): Modifier {
-    val shape = RoundedCornerShape(corner)
+    val shape = SmoothRoundedCornerShape(corner)
     return if (Pc.disableLiquidGlass) {
         val solidFill = if (Pc.light) Color(0xFFE6E6E6) else Color(0xFF212121)
-        this.shadow(12.dp, shape).background(solidFill, shape)
+        this.clip(shape).background(solidFill, shape)
     } else {
         val glassTint = if (Pc.light) Color(0x38FFFFFF) else Color(0x45000000)
         this.then(rememberFrost(corner)).clip(shape).background(glassTint)
@@ -414,7 +414,7 @@ fun AdjustmentsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier 
 
 @Composable
 private fun <T> MenuGroup(rows: List<T>, row: @Composable (T) -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(Pc.ActionsGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(Pc.ActionsGroup)) {
         rows.forEachIndexed { i, item ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
             row(item)
@@ -433,9 +433,9 @@ private fun <T> MenuGroup(rows: List<T>, row: @Composable (T) -> Unit) {
 @Composable
 fun AdjustmentBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val a = vm.adjustment ?: return
-    val pillShape = RoundedCornerShape(18.dp)
+    val pillShape = SmoothRoundedCornerShape(18.dp)
     val pillMod = if (Pc.disableLiquidGlass) {
-        Modifier.shadow(6.dp, pillShape).clip(pillShape).background(ModeBar)
+        Modifier.clip(pillShape).background(ModeBar)
     } else {
         Modifier
             .then(rememberFrost(18.dp))
@@ -498,9 +498,9 @@ fun AdjustmentBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 
 @Composable
 fun LayerOpacityBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
-    val pillShape = RoundedCornerShape(18.dp)
+    val pillShape = SmoothRoundedCornerShape(18.dp)
     val pillMod = if (Pc.disableLiquidGlass) {
-        Modifier.shadow(6.dp, pillShape).clip(pillShape).background(ModeBar)
+        Modifier.clip(pillShape).background(ModeBar)
     } else {
         Modifier
             .then(rememberFrost(18.dp))
@@ -558,7 +558,7 @@ private fun OpacityGlyph(ink: Color) {
     }
 }
 
-private fun Adjustment.icon() = when (this) {
+internal fun Adjustment.icon() = when (this) {
     Adjustment.THRESHOLD -> PcIcons.AdjustBlackAndWhite
     Adjustment.REPEATER -> PcIcons.AdjustKnob
     Adjustment.HSB -> PcIcons.AdjustHsb
@@ -589,6 +589,14 @@ private fun Adjustment.icon() = when (this) {
     Adjustment.DEEP_GLOW -> PcIcons.AdjustBloom
     Adjustment.DROP_SHADOW -> PcIcons.AdjustBloom
     Adjustment.LONG_SHADOW -> PcIcons.AdjustBloom
+    else -> when (this.browserCategory()) {
+        AdjustBrowserCategory.COLOR_LIGHT -> PcIcons.AdjustHsb
+        AdjustBrowserCategory.BLUR -> PcIcons.AdjustBlur
+        AdjustBrowserCategory.DRAWING_EDGES -> PcIcons.AdjustSharpen
+        AdjustBrowserCategory.DISTORTION_WARP -> PcIcons.AdjustPerspective
+        AdjustBrowserCategory.MATTE_MASK_KEY -> PcIcons.AdjustCurves
+        else -> PcIcons.Adjustments
+    }
 }
 
 /**
@@ -759,7 +767,7 @@ fun ColorBalancePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             BALANCE_TONES.forEachIndexed { i, name ->
                 val chosen = tone == i
                 Box(
-                    Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseBalanceTone(i) },
+                    Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseBalanceTone(i) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(name, color = if (chosen) Color.White else PanelButtonText, fontSize = 15.sp, maxLines = 1)
@@ -882,7 +890,7 @@ fun CurvesPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 }
             }
         }
-        Column(Modifier.width(111.dp).fillMaxHeight().clip(RoundedCornerShape(13.dp)), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(Modifier.width(111.dp).fillMaxHeight().clip(SmoothRoundedCornerShape(13.dp)), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             // a filter layer's curves have alpha too
             listOf(tr("Gamma"), tr("Red"), tr("Green"), tr("Blue"), tr("Alpha")).take(vm.curveChannels.coerceIn(1, 5)).forEachIndexed { i, name ->
                 val chosen = vm.curveChannel == i
@@ -937,7 +945,7 @@ fun GradientMapPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 private fun GradientCards(vm: CanvasViewModel) {
     var held by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Int?>(null) }
     Row(
-        Modifier.fillMaxWidth().padding(top = 11.dp).height(81.dp).clip(RoundedCornerShape(12.dp)).background(GradientBand)
+        Modifier.fillMaxWidth().padding(top = 11.dp).height(81.dp).clip(SmoothRoundedCornerShape(12.dp)).background(GradientBand)
             .kineticHorizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.Bottom,
@@ -945,7 +953,7 @@ private fun GradientCards(vm: CanvasViewModel) {
         vm.gradients.forEachIndexed { i, g ->
             val chosen = vm.gradientIndex == i
             Column(
-                Modifier.padding(bottom = 5.5.dp).size(108.dp, if (chosen) 69.dp else 65.dp).clip(RoundedCornerShape(9.dp)).background(GradientCard)
+                Modifier.padding(bottom = 5.5.dp).size(108.dp, if (chosen) 69.dp else 65.dp).clip(SmoothRoundedCornerShape(9.dp)).background(GradientCard)
                     .pointerInput(i, chosen) {
                         detectTapGestures(
                             onTap = { if (chosen) vm.editGradient(i) else vm.chooseGradient(i) },
@@ -1004,7 +1012,7 @@ private fun GradientEditor(vm: CanvasViewModel, index: Int) {
     fun xOf(p: Float) = r + p * (barWidth - 2f * r)
     fun positionAt(x: Float) = ((x - r) / (barWidth - 2f * r).coerceAtLeast(1f)).coerceIn(0f, 1f)
     fun stopAt(at: Offset): Int? = stops.indices.filter { kotlin.math.abs(xOf(stops[it].first) - at.x) <= r }.minByOrNull { kotlin.math.abs(xOf(stops[it].first) - at.x) }
-    Column(Modifier.padding(top = 11.dp).fillMaxWidth().height(81.dp).clip(RoundedCornerShape(12.dp)).background(EditorCard)) {
+    Column(Modifier.padding(top = 11.dp).fillMaxWidth().height(81.dp).clip(SmoothRoundedCornerShape(12.dp)).background(EditorCard)) {
         var name by androidx.compose.runtime.remember(index) { androidx.compose.runtime.mutableStateOf(g.name) }
         androidx.compose.foundation.text.BasicTextField(
             name,
@@ -1139,7 +1147,7 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
         tapped.y.coerceIn(reach, maxOf(reach, screenHeight - reach - 25.dp)),
     )
     val items = listOf(
-        Triple(PcIcons.Apply, tr("Apply"), Offset(0f, -1f)) to { vm.applyAdjustment() },
+        Triple(PcIcons.Apply, tr("Apply"), Offset(0f, -1f)) to { vm.endAdjustment(true) },
         Triple(PcIcons.PieUndo, tr("Undo"), Offset(-1f, 0f)) to { vm.undoAdjustment() },
         Triple(PcIcons.Preview, tr("Preview"), Offset(0f, 0f)) to null,
         Triple(PcIcons.CancelAdjust, tr("Cancel"), Offset(1f, 0f)) to { vm.cancelAdjustment() },
@@ -1170,7 +1178,7 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
                 action()
             }
         }
-        val btnShape = RoundedCornerShape(22.dp)
+        val btnShape = SmoothRoundedCornerShape(22.dp)
         val btnSurface = if (Pc.disableLiquidGlass) {
             Modifier.shadow(8.dp, btnShape).clip(btnShape).background(MenuButton)
         } else {
@@ -1234,7 +1242,7 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
             MenuPopover(centre - left, left, buttonsTop) {
                 MenuTitle(tr("Liquify Mode"))
                 Spacer(Modifier.height(10.dp))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup)) {
+                Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(MenuGroup)) {
                     LIQUIFY_NAMES.forEachIndexed { i, (kind, label) ->
                         if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
                         val chosen = vm.liquifyKind == kind
@@ -1256,7 +1264,7 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
             MenuPopover(centre - left, left, buttonsTop) {
                 MenuTitle(tr("Strength"))
                 Spacer(Modifier.height(4.dp))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup).padding(vertical = 8.dp)) {
+                Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(MenuGroup).padding(vertical = 8.dp)) {
                     val amount = if (vm.liquifyAmount >= 1f) tr("Max") else "${(vm.liquifyAmount * 100).roundToInt()}%"
                     SliderRow(tr("Amount"), vm.liquifyAmount, amount, onEnd = vm::letGoLiquifyAmount) { vm.changeLiquifyAmount(it) }
                 }
@@ -1347,12 +1355,12 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val name = LIQUIFY_NAMES.firstOrNull { it.first == vm.liquifyKind }?.second ?: ""
-            Box(Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton).tap { vm.liquifyPopup = if (vm.liquifyPopup == 1) 0 else 1 }, contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(PanelButton).tap { vm.liquifyPopup = if (vm.liquifyPopup == 1) 0 else 1 }, contentAlignment = Alignment.Center) {
                 Text(name, color = MenuText, fontSize = 15.sp, maxLines = 1)
             }
             val canAdjust = vm.liquified
             Row(
-                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
+                Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
                     .then(if (canAdjust) Modifier.tap { vm.liquifyPopup = if (vm.liquifyPopup == 2) 0 else 2 } else Modifier),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1364,7 +1372,7 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
                 Text(tr("Adjust"), color = tint, fontSize = 15.sp, maxLines = 1)
             }
             Row(
-                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
+                Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
                     .then(if (canAdjust) Modifier.tap { vm.resetLiquify() } else Modifier),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1395,7 +1403,7 @@ internal fun modesInk(chosen: Boolean): Color = if (chosen || !Pc.light) Color.W
 @Composable
 fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     if (!vm.adjustModesOpen) return
-    val modesShape = RoundedCornerShape(18.dp)
+    val modesShape = SmoothRoundedCornerShape(18.dp)
     val modesMod = if (Pc.disableLiquidGlass) {
         Modifier.shadow(6.dp, modesShape).clip(modesShape).background(ModesFill)
     } else {
@@ -1413,7 +1421,7 @@ fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             val (icon, label) = item
             val chosen = vm.adjustPencil == pencil
             Row(
-                Modifier.size(110.dp, 32.dp).clip(RoundedCornerShape(16.dp)).background(if (chosen) Pc.Accent else Color.Transparent)
+                Modifier.size(110.dp, 32.dp).clip(SmoothRoundedCornerShape(16.dp)).background(if (chosen) Pc.Accent else Color.Transparent)
                     .tap { vm.chooseAdjustMode(pencil) }.padding(start = 24.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1607,13 +1615,13 @@ internal class Kind(val icon: androidx.compose.ui.graphics.vector.ImageVector, v
 @Composable
 internal fun KindsSwitch(width: Dp, kinds: List<Kind>, chosen: Int, onChoose: (Int) -> Unit) {
     Row(
-        Modifier.size(width, 34.dp).clip(RoundedCornerShape(17.dp)).background(KindsFill).border(1.dp, KindsEdge, RoundedCornerShape(17.dp)).padding(2.dp),
+        Modifier.size(width, 34.dp).clip(SmoothRoundedCornerShape(17.dp)).background(KindsFill).border(1.dp, KindsEdge, SmoothRoundedCornerShape(17.dp)).padding(2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         kinds.forEachIndexed { i, kind ->
             val on = i == chosen
             Row(
-                Modifier.size(kind.width, 30.dp).clip(RoundedCornerShape(15.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { onChoose(i) },
+                Modifier.size(kind.width, 30.dp).clip(SmoothRoundedCornerShape(15.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { onChoose(i) },
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1664,7 +1672,7 @@ internal fun OptionSlider(label: String, value: Float, shown: String, width: Dp,
             Text(label, color = labelColor, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
             if (chip) {
                 val typed = if (onChip != null) Modifier.tap(onChip) else Modifier
-                Box(Modifier.offset(x = 8.dp, y = (-4).dp).clip(RoundedCornerShape(14.dp)).background(ValueChip).then(typed).padding(horizontal = 12.dp, vertical = 3.dp)) {
+                Box(Modifier.offset(x = 8.dp, y = (-4).dp).clip(SmoothRoundedCornerShape(14.dp)).background(ValueChip).then(typed).padding(horizontal = 12.dp, vertical = 3.dp)) {
                     Text(shown, color = HsbValue, fontSize = 16.sp, maxLines = 1)
                 }
             } else {
@@ -1774,7 +1782,7 @@ fun ColorBalancePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             BALANCE_TONES.forEachIndexed { i, name ->
                 val chosen = tone == i
                 Box(
-                    Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseBalanceTone(i) },
+                    Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseBalanceTone(i) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(name, color = if (chosen) Color.White else PanelButtonText, fontSize = 15.sp, maxLines = 1)
@@ -1898,7 +1906,7 @@ fun CurvesPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 }
             }
         }
-        Column(Modifier.width(111.dp).fillMaxHeight().clip(RoundedCornerShape(13.dp)), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(Modifier.width(111.dp).fillMaxHeight().clip(SmoothRoundedCornerShape(13.dp)), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             listOf("Gamma", "Red", "Green", "Blue").forEachIndexed { i, name ->
                 val chosen = vm.curveChannel == i
                 Box(Modifier.fillMaxWidth().weight(1f).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseCurveChannel(i) }, contentAlignment = Alignment.Center) {
@@ -1951,7 +1959,7 @@ fun GradientMapPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 private fun GradientCards(vm: CanvasViewModel) {
     var held by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Int?>(null) }
     Row(
-        Modifier.fillMaxWidth().padding(top = 11.dp).height(81.dp).clip(RoundedCornerShape(12.dp)).background(GradientBand)
+        Modifier.fillMaxWidth().padding(top = 11.dp).height(81.dp).clip(SmoothRoundedCornerShape(12.dp)).background(GradientBand)
             .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.Bottom,
@@ -1959,7 +1967,7 @@ private fun GradientCards(vm: CanvasViewModel) {
         vm.gradients.forEachIndexed { i, g ->
             val chosen = vm.gradientIndex == i
             Column(
-                Modifier.padding(bottom = 5.5.dp).size(108.dp, if (chosen) 69.dp else 65.dp).clip(RoundedCornerShape(9.dp)).background(GradientCard)
+                Modifier.padding(bottom = 5.5.dp).size(108.dp, if (chosen) 69.dp else 65.dp).clip(SmoothRoundedCornerShape(9.dp)).background(GradientCard)
                     .pointerInput(i, chosen) {
                         detectTapGestures(
                             onTap = { if (chosen) vm.editGradient(i) else vm.chooseGradient(i) },
@@ -2018,7 +2026,7 @@ private fun GradientEditor(vm: CanvasViewModel, index: Int) {
     fun xOf(p: Float) = r + p * (barWidth - 2f * r)
     fun positionAt(x: Float) = ((x - r) / (barWidth - 2f * r).coerceAtLeast(1f)).coerceIn(0f, 1f)
     fun stopAt(at: Offset): Int? = stops.indices.filter { kotlin.math.abs(xOf(stops[it].first) - at.x) <= r }.minByOrNull { kotlin.math.abs(xOf(stops[it].first) - at.x) }
-    Column(Modifier.padding(top = 11.dp).fillMaxWidth().height(81.dp).clip(RoundedCornerShape(12.dp)).background(EditorCard)) {
+    Column(Modifier.padding(top = 11.dp).fillMaxWidth().height(81.dp).clip(SmoothRoundedCornerShape(12.dp)).background(EditorCard)) {
         var name by androidx.compose.runtime.remember(index) { androidx.compose.runtime.mutableStateOf(g.name) }
         androidx.compose.foundation.text.BasicTextField(
             name,
@@ -2153,7 +2161,7 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
         tapped.y.coerceIn(reach, maxOf(reach, screenHeight - reach - 25.dp)),
     )
     val items = listOf(
-        Triple(PcIcons.Apply, "Apply", Offset(0f, -1f)) to { vm.applyAdjustment() },
+        Triple(PcIcons.Apply, "Apply", Offset(0f, -1f)) to { vm.endAdjustment(true) },
         Triple(PcIcons.PieUndo, "Undo", Offset(-1f, 0f)) to { vm.undoAdjustment() },
         Triple(PcIcons.Preview, "Preview", Offset(0f, 0f)) to { vm.previewTints() },
         Triple(PcIcons.CancelAdjust, "Cancel", Offset(1f, 0f)) to { vm.cancelAdjustment() },
@@ -2161,9 +2169,9 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     )
     for ((item, action) in items) {
         val (icon, label, place) = item
-        val btnShape = RoundedCornerShape(22.dp)
+        val btnShape = SmoothRoundedCornerShape(22.dp)
         val btnSurface = if (Pc.disableLiquidGlass) {
-            Modifier.shadow(8.dp, btnShape).clip(btnShape).background(MenuButton)
+            Modifier.clip(btnShape).background(MenuButton)
         } else {
             Modifier
                 .then(rememberFrost(22.dp))
@@ -2227,7 +2235,7 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
             MenuPopover(left, buttonsTop) {
                 MenuTitle("Liquify Mode")
                 Spacer(Modifier.height(10.dp))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup)) {
+                Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(MenuGroup)) {
                     LIQUIFY_NAMES.forEachIndexed { i, (kind, label) ->
                         if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
                         val chosen = vm.liquifyKind == kind
@@ -2249,7 +2257,7 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
             MenuPopover(left, buttonsTop) {
                 MenuTitle("Strength")
                 Spacer(Modifier.height(4.dp))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup).padding(vertical = 8.dp)) {
+                Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(MenuGroup).padding(vertical = 8.dp)) {
                     val amount = if (vm.liquifyAmount >= 1f) "Max" else "${(vm.liquifyAmount * 100).roundToInt()}%"
                     SliderRow("Amount", vm.liquifyAmount, amount) { vm.changeLiquifyAmount(it) }
                 }
@@ -2339,12 +2347,12 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val name = LIQUIFY_NAMES.firstOrNull { it.first == vm.liquifyKind }?.second ?: ""
-            Box(Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton).tap { vm.liquifyPopup = if (vm.liquifyPopup == 1) 0 else 1 }, contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(PanelButton).tap { vm.liquifyPopup = if (vm.liquifyPopup == 1) 0 else 1 }, contentAlignment = Alignment.Center) {
                 Text(name, color = MenuText, fontSize = 15.sp, maxLines = 1)
             }
             val canAdjust = vm.liquified
             Row(
-                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
+                Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
                     .then(if (canAdjust) Modifier.tap { vm.liquifyPopup = if (vm.liquifyPopup == 2) 0 else 2 } else Modifier),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -2356,7 +2364,7 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
                 Text("Adjust", color = tint, fontSize = 15.sp, maxLines = 1)
             }
             Row(
-                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
+                Modifier.weight(1f).height(40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
                     .then(if (canAdjust) Modifier.tap { vm.resetLiquify() } else Modifier),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -2379,9 +2387,9 @@ private val ModesFill get() = if (Pc.light) Color(0xFFFFFFFF) else Color(0xFF7B7
 @Composable
 fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     if (!vm.adjustModesOpen) return
-    val modesShape = RoundedCornerShape(18.dp)
+    val modesShape = SmoothRoundedCornerShape(18.dp)
     val modesMod = if (Pc.disableLiquidGlass) {
-        Modifier.shadow(6.dp, modesShape).clip(modesShape).background(ModesFill)
+        Modifier.clip(modesShape).background(ModesFill)
     } else {
         Modifier
             .then(rememberFrost(18.dp))
@@ -2397,7 +2405,7 @@ fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             val (icon, label) = item
             val chosen = vm.adjustPencil == pencil
             Row(
-                Modifier.size(110.dp, 32.dp).clip(RoundedCornerShape(16.dp)).background(if (chosen) Pc.Accent else Color.Transparent)
+                Modifier.size(110.dp, 32.dp).clip(SmoothRoundedCornerShape(16.dp)).background(if (chosen) Pc.Accent else Color.Transparent)
                     .tap { vm.chooseAdjustMode(pencil) }.padding(start = 24.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -2589,13 +2597,13 @@ internal class Kind(val icon: androidx.compose.ui.graphics.vector.ImageVector, v
 @Composable
 internal fun KindsSwitch(width: Dp, kinds: List<Kind>, chosen: Int, onChoose: (Int) -> Unit) {
     Row(
-        Modifier.size(width, 34.dp).clip(RoundedCornerShape(17.dp)).background(KindsFill).border(1.dp, KindsEdge, RoundedCornerShape(17.dp)).padding(2.dp),
+        Modifier.size(width, 34.dp).clip(SmoothRoundedCornerShape(17.dp)).background(KindsFill).border(1.dp, KindsEdge, SmoothRoundedCornerShape(17.dp)).padding(2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         kinds.forEachIndexed { i, kind ->
             val on = i == chosen
             Row(
-                Modifier.size(kind.width, 30.dp).clip(RoundedCornerShape(15.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { onChoose(i) },
+                Modifier.size(kind.width, 30.dp).clip(SmoothRoundedCornerShape(15.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { onChoose(i) },
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -2646,7 +2654,7 @@ internal fun OptionSlider(label: String, value: Float, shown: String, width: Dp,
             Text(label, color = labelColor, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
             if (chip) {
                 val typed = if (onChip != null) Modifier.tap(onChip) else Modifier
-                Box(Modifier.offset(x = 8.dp, y = (-4).dp).clip(RoundedCornerShape(14.dp)).background(ValueChip).then(typed).padding(horizontal = 12.dp, vertical = 3.dp)) {
+                Box(Modifier.offset(x = 8.dp, y = (-4).dp).clip(SmoothRoundedCornerShape(14.dp)).background(ValueChip).then(typed).padding(horizontal = 12.dp, vertical = 3.dp)) {
                     Text(shown, color = HsbValue, fontSize = 16.sp, maxLines = 1)
                 }
             } else {
@@ -2762,7 +2770,7 @@ fun NoisePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             for ((multi, label) in listOf(false to tr("Single"), true to tr("Multi"))) {
                 val on = vm.noiseMulti == multi
                 Box(
-                    Modifier.size(160.dp, 40.dp).clip(RoundedCornerShape(20.dp)).background(if (on) Pc.Accent else NoiseButton).tap { vm.chooseNoiseMulti(multi) },
+                    Modifier.size(160.dp, 40.dp).clip(SmoothRoundedCornerShape(20.dp)).background(if (on) Pc.Accent else NoiseButton).tap { vm.chooseNoiseMulti(multi) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(label, color = if (on) Color.White else ModesText, fontSize = 15.sp, maxLines = 1)
@@ -2892,7 +2900,7 @@ private fun MoreButton(title: String, content:
                 onDismissRequest = { open = false },
                 properties = androidx.compose.ui.window.PopupProperties(focusable = true),
             ) {
-                Column(Modifier.width(260.dp).clip(RoundedCornerShape(26.dp)).background(OptionsMenuFill).padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
+                Column(Modifier.width(260.dp).clip(SmoothRoundedCornerShape(26.dp)).background(OptionsMenuFill).padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                     Text(title, color = MenuText, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 16.dp))
                     content { open = false }
                 }
@@ -2908,7 +2916,7 @@ private fun MoreButton(title: String, content:
 private fun OptionsGroup(rows: 
 
 @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(OptionsGroupFill), content = rows)
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(16.dp)).background(OptionsGroupFill), content = rows)
 }
 
 /** One choice of an options menu: blue with a tick when [chosen], a line above all but the [first]. */
@@ -3011,9 +3019,9 @@ private fun QuickShapeKind.icon() = when (this) {
 @Composable
 fun QuickShapeBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val info = vm.quickShape ?: return
-    val pillShape = RoundedCornerShape(18.dp)
+    val pillShape = SmoothRoundedCornerShape(18.dp)
     val pillMod = if (Pc.disableLiquidGlass) {
-        Modifier.shadow(6.dp, pillShape).clip(pillShape).background(ModeBar)
+        Modifier.clip(pillShape).background(ModeBar)
     } else {
         Modifier
             .then(rememberFrost(18.dp))
@@ -3045,7 +3053,7 @@ fun QuickShapeBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
         if (vm.quickShapeEditing && info.choices.size > 1) {
             val each = if (info.choices.size > 2) 154.dp else 116.dp
             Spacer(Modifier.height(10.dp))
-            val choiceShape = RoundedCornerShape(16.dp)
+            val choiceShape = SmoothRoundedCornerShape(16.dp)
             val choiceMod = if (Pc.disableLiquidGlass) {
                 Modifier.clip(choiceShape).background(ModesFill)
             } else {
@@ -3062,7 +3070,7 @@ fun QuickShapeBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 for (kind in info.choices) {
                     val chosen = kind == info.kind
                     Row(
-                        Modifier.size(each, 28.dp).clip(RoundedCornerShape(14.dp)).background(if (chosen) Pc.Accent else Color.Transparent).tap { vm.chooseQuickShape(kind) },
+                        Modifier.size(each, 28.dp).clip(SmoothRoundedCornerShape(14.dp)).background(if (chosen) Pc.Accent else Color.Transparent).tap { vm.chooseQuickShape(kind) },
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -3193,7 +3201,7 @@ fun DropShadowPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             Row(
                 Modifier
                     .height(30.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(SmoothRoundedCornerShape(8.dp))
                     .background(if (shadowOnly) Pc.Accent else if (Pc.light) Color(0xFFE6E6E6) else Color(0xFF4A4A4A))
                     .clickable { vm.setDropShadow(shadowOnly = !shadowOnly) }
                     .padding(horizontal = 10.dp),
@@ -3203,7 +3211,7 @@ fun DropShadowPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 Box(
                     Modifier
                         .size(16.dp)
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(SmoothRoundedCornerShape(4.dp))
                         .background(if (shadowOnly) Color.White else Color.Transparent)
                         .drawBehind {
                             drawRoundRect(
@@ -3302,7 +3310,7 @@ fun LongShadowPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             Row(
                 Modifier
                     .height(30.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(SmoothRoundedCornerShape(8.dp))
                     .background(if (shadowOnly) Pc.Accent else if (Pc.light) Color(0xFFE6E6E6) else Color(0xFF4A4A4A))
                     .clickable { vm.setLongShadow(shadowOnly = !shadowOnly) }
                     .padding(horizontal = 10.dp),
@@ -3312,7 +3320,7 @@ fun LongShadowPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 Box(
                     Modifier
                         .size(16.dp)
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(SmoothRoundedCornerShape(4.dp))
                         .background(if (shadowOnly) Color.White else Color.Transparent)
                         .drawBehind {
                             drawRoundRect(
@@ -3775,10 +3783,10 @@ fun RepeaterNumericUi(vm: CanvasViewModel) {
         ) {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                 Text(target.label, color = numericTitleInk, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp))
-                Row(Modifier.fillMaxWidth().height(41.dp).clip(RoundedCornerShape(10.dp)).background(fieldIdle), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().height(41.dp).clip(SmoothRoundedCornerShape(10.dp)).background(fieldIdle), verticalAlignment = Alignment.CenterVertically) {
                     Text("Value", color = numericTitleInk, fontSize = 15.sp, modifier = Modifier.weight(1f).padding(start = 12.dp))
                     Box(
-                        Modifier.size(96.dp, 41.dp).clip(RoundedCornerShape(10.dp)).background(Pc.Accent).clickable { typed = "" },
+                        Modifier.size(96.dp, 41.dp).clip(SmoothRoundedCornerShape(10.dp)).background(Pc.Accent).clickable { typed = "" },
                         contentAlignment = Alignment.Center,
                     ) {
                         val currentValue = vm.repeaterAdjust[target.index]
@@ -3793,7 +3801,7 @@ fun RepeaterNumericUi(vm: CanvasViewModel) {
                     for (row in listOf(listOf("AC", "±", "⌫"), listOf("7", "8", "9"), listOf("4", "5", "6"), listOf("1", "2", "3"))) {
                         Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             for (k in row) {
-                                Box(Modifier.size(71.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(if (row.first() == "AC") topKey else digitKey).clickable { key(k) }, contentAlignment = Alignment.Center) {
+                                Box(Modifier.size(71.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(if (row.first() == "AC") topKey else digitKey).clickable { key(k) }, contentAlignment = Alignment.Center) {
                                     if (k == "⌫") {
                                         Icon(PcIcons.Backspace, contentDescription = "Back space", tint = numericInk, modifier = Modifier.size(22.dp))
                                     } else {
@@ -3804,10 +3812,10 @@ fun RepeaterNumericUi(vm: CanvasViewModel) {
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Box(Modifier.size(150.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(digitKey).clickable { key("0") }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(150.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(digitKey).clickable { key("0") }, contentAlignment = Alignment.Center) {
                             Text("0", color = numericInk, fontSize = 22.sp)
                         }
-                        Box(Modifier.size(71.dp, 48.dp).clip(RoundedCornerShape(9.dp)).background(digitKey).clickable { key(".") }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(71.dp, 48.dp).clip(SmoothRoundedCornerShape(9.dp)).background(digitKey).clickable { key(".") }, contentAlignment = Alignment.Center) {
                             Text(".", color = numericInk, fontSize = 22.sp)
                         }
                     }

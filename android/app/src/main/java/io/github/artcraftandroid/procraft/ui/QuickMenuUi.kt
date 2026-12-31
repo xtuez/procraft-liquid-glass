@@ -344,8 +344,8 @@ private fun MenusPopover(
         drawPath(path, PickerFill)
     }
     Box(
-        Modifier.offset(x = px, y = py).size(PickerWidth, MenusHeight).shadow(24.dp, RoundedCornerShape(PickerCorner))
-            .clip(RoundedCornerShape(PickerCorner)).background(PickerFill).pointerInput(Unit) { detectTapGestures { } },
+        Modifier.offset(x = px, y = py).size(PickerWidth, MenusHeight)
+            .clip(SmoothRoundedCornerShape(PickerCorner)).background(PickerFill).pointerInput(Unit) { detectTapGestures { } },
     ) {
         Text(
             tr("QuickMenu"), color = PickerTitleInk, fontSize = 19.3.sp, fontWeight = FontWeight.Bold, maxLines = 1,
@@ -550,8 +550,8 @@ private fun ActionPicker(
         PickerPage.BRUSHES -> brush?.takeIf { it.set.toInt() == set }?.index?.toInt() ?: 0
     }
     Column(
-        Modifier.offset(x = left, y = top).size(PickerWidth, PickerHeight).shadow(24.dp, RoundedCornerShape(PickerCorner))
-            .clip(RoundedCornerShape(PickerCorner)).background(PickerFill).pointerInput(Unit) { detectTapGestures { } },
+        Modifier.offset(x = left, y = top).size(PickerWidth, PickerHeight)
+            .clip(SmoothRoundedCornerShape(PickerCorner)).background(PickerFill).pointerInput(Unit) { detectTapGestures { } },
     ) {
         // the title; in a list of its own a way back
         Row(
@@ -635,7 +635,7 @@ fun BoxScope.LayerChoice(vm: CanvasViewModel) {
         val x = with(density) { at.x.toDp() }.within(8.dp, maxWidth - 208.dp)
         val y = with(density) { at.y.toDp() + 24.dp }.within(8.dp, maxHeight - tall - 8.dp)
         androidx.compose.foundation.layout.Column(
-            Modifier.offset(x = x, y = y).size(200.dp, tall).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            Modifier.offset(x = x, y = y).size(200.dp, tall).clip(SmoothRoundedCornerShape(16.dp))
                 .background(Pc.PopoverFill).kineticVerticalScroll(rememberScrollState()).padding(vertical = 8.dp),
         ) {
             for (id in ids) {
@@ -774,7 +774,7 @@ fun QuickMenuPopoverPanel(
                                     Modifier
                                         .weight(1f)
                                         .height(48.dp)
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .clip(SmoothRoundedCornerShape(13.dp))
                                         .background(Pc.ActionsGroup)
                                         .clickable {
                                             vm.closePanels()
@@ -817,7 +817,7 @@ fun QuickMenuPopoverPanel(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(SmoothRoundedCornerShape(13.dp))
                         .background(Pc.ActionsGroup),
                 ) {
                     Row(
@@ -928,7 +928,7 @@ fun QuickMenuPopoverPanel(
                             Modifier
                                 .fillMaxWidth()
                                 .height(42.dp)
-                                .clip(RoundedCornerShape(11.dp))
+                                .clip(SmoothRoundedCornerShape(11.dp))
                                 .background(if (on) Pc.Accent else Pc.ActionsGroup)
                                 .clickable { row.tap() }
                                 .padding(horizontal = 14.dp),

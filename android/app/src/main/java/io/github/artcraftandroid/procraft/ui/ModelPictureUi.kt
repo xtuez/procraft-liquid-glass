@@ -51,7 +51,7 @@ fun ModelPicture(vm: CanvasViewModel) {
             corners.chunked(2).forEach { (x, y) -> drawCircle(Color.White, 6.dp.toPx(), Offset(x, y)) }
         }
         Row(
-            Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp).clip(RoundedCornerShape(12.dp))
+            Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp).clip(SmoothRoundedCornerShape(12.dp))
                 .background(Pc.Panel).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,

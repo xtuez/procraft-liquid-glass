@@ -1,4 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.runtime.LaunchedEffect
 
 import androidx.compose.animation.core.Spring
@@ -560,7 +562,7 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                         Modifier
                             .offset { IntOffset(tagX, tagY) }
                             .graphicsLayer { alpha = frameAlpha }
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(SmoothRoundedCornerShape(8.dp))
                             .background(if (fl.name == "Flow 1") Pc.Accent else if (isLight) Color(0xD8282B33) else Color(0xD8383C48))
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -688,6 +690,8 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                 Modifier
                     .offset { IntOffset(hx.roundToInt(), hy.roundToInt()) }
                     .size(pillW, pillH)
+                    .registerMorphAnchor("artboard_more", 13.dp)
+                    .maskMorphAnchorContent("artboard_more")
                     .graphicsLayer {
                         alpha = frameAlpha
                         rotationZ = handleRotDeg
@@ -804,7 +808,13 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                 if (t != null) runShareFormat(t, quality.jpeg)
             }
 
-            if (vm.collectionMenuOpen) {
+            MenuPresence(
+                open = vm.collectionMenuOpen,
+                origin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
+                anchorId = "artboard_more",
+                corner = 20.dp,
+                clampToTarget = false,
+            ) { menuLook ->
                 val mainW = 232.dp
                 val flyW = 216.dp
                 val gapDp = 8.dp
@@ -846,7 +856,7 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                     onDismissRequest = dismissMenu,
                     properties = PopupProperties(focusable = true, clippingEnabled = false),
                 ) {
-                    val shape = RoundedCornerShape(20.dp)
+                    val shape = SmoothRoundedCornerShape(20.dp)
                     val menuInk = if (isLight) Color(0xFF181A1F) else Color(0xFFF3F4F7)
                     val subInk = if (isLight) Color(0xFF646872) else Color(0xFF9EA3AE)
                     val sep = if (isLight) Color(0x1A000000) else Color(0x20FFFFFF)
@@ -856,18 +866,19 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                         Modifier
                             .width(totalW)
                             .heightIn(max = 460.dp)
-                            .pointerInput(Unit) { detectTapGestures { dismissMenu() } },
+                            .then(if (vm.collectionMenuOpen) Modifier.pointerInput(Unit) { detectTapGestures { dismissMenu() } } else Modifier),
                     ) {
                         val mainAlign = if (flyOnLeft) Alignment.TopEnd else Alignment.TopStart
                         val flyAlign = if (flyOnLeft) Alignment.TopStart else Alignment.TopEnd
 
-                        // Main `•••` menu
+                        // Main `•••` menu morphing directly out of the `•••` handle pill
                         Column(
                             Modifier
                                 .align(mainAlign)
                                 .width(mainW)
-                                .shadow(18.dp, shape, ambientColor = Color(0x30000000), spotColor = Color(0x40000000))
-                                .liquidGlassMenu(corner = 20.dp, overPanel = true)
+                                .then(menuLook)
+                                .outerGlassShadow(20.dp)
+                                .liquidGlassMenu(corner = 20.dp, overPanel = false)
                                 .clickable(interactionSource = null, indication = null) {}
                                 .padding(vertical = 8.dp),
                         ) {
@@ -966,8 +977,8 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                                     flyLook
                                         .width(flyW)
                                         .heightIn(max = 446.dp)
-                                        .shadow(18.dp, shape, ambientColor = Color(0x30000000), spotColor = Color(0x40000000))
-                                        .liquidGlassMenu(corner = 20.dp, overPanel = true)
+                                        .outerGlassShadow(20.dp)
+                                        .liquidGlassMenu(corner = 20.dp, overPanel = false)
                                         .clickable(interactionSource = null, indication = null) {}
                                         .verticalScroll(flyScroll)
                                         .padding(vertical = 8.dp),
@@ -1042,14 +1053,14 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                         .pointerInput(Unit) { detectTapGestures { renamingBoard = null } },
                     contentAlignment = Alignment.Center,
                 ) {
-                    val dialogShape = RoundedCornerShape(24.dp)
+                    val dialogShape = SmoothRoundedCornerShape(24.dp)
                     val ink = if (isLight) Color(0xFF16181D) else Color(0xFFF2F3F6)
                     val fieldBg = if (isLight) Color(0x99FFFFFF) else Color(0x38FFFFFF)
                     Column(
                         Modifier
                             .width(310.dp)
-                            .shadow(20.dp, dialogShape)
-                            .liquidGlassMenu(24.dp, overPanel = true)
+                            .outerGlassShadow(24.dp)
+                            .liquidGlassMenu(24.dp, overPanel = false)
                             .pointerInput(Unit) { detectTapGestures { } }
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1059,7 +1070,7 @@ fun CanvasCollectionOverlay(vm: CanvasViewModel) {
                             Modifier
                                 .fillMaxWidth()
                                 .height(42.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(SmoothRoundedCornerShape(12.dp))
                                 .background(fieldBg)
                                 .padding(horizontal = 12.dp),
                             contentAlignment = Alignment.CenterStart,
@@ -1131,5 +1142,25 @@ private fun CollectionMenuRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+private fun Modifier.outerGlassShadow(corner: Dp): Modifier = drawBehind {
+    val rPx = corner.toPx()
+    val outline = Path().apply {
+        addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(rPx, rPx)))
+    }
+    drawIntoCanvas { canvas ->
+        val shadowPaint = androidx.compose.ui.graphics.Paint().apply {
+            color = Pc.PopoverShadow
+            asFrameworkPaint().maskFilter = android.graphics.BlurMaskFilter(
+                (18.dp).toPx(),
+                android.graphics.BlurMaskFilter.Blur.NORMAL,
+            )
+        }
+        canvas.save()
+        canvas.clipPath(outline, ClipOp.Difference)
+        canvas.drawPath(outline, shadowPaint)
+        canvas.restore()
     }
 }

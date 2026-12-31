@@ -185,7 +185,7 @@ private fun BoxScope.SizeReadout(vm: CanvasViewModel) {
         enter = EnterTransition.None,
         exit = fadeOut(tween(300)),
     ) {
-        Box(Modifier.size(148.dp, 54.dp).clip(RoundedCornerShape(8.dp)).background(PopoverFill)) {
+        Box(Modifier.size(148.dp, 54.dp).clip(SmoothRoundedCornerShape(8.dp)).background(PopoverFill)) {
             // each row's name from its left half, its value to the right; 8 either side of the middle
             ReadoutRow(tr("Width"), shown.width, Modifier.align(Alignment.TopStart).padding(top = 3.dp))
             ReadoutRow(tr("Height"), shown.height, Modifier.align(Alignment.TopStart).padding(top = 35.dp))
@@ -217,7 +217,7 @@ private fun CropSettings(vm: CanvasViewModel, modifier: Modifier) {
                 }
                 NumberField(h.toString(), "px", Modifier.width(137.dp)) { it.toIntOrNull()?.let { v -> vm.changeCropSize(null, v) } }
             }
-            Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
+            Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(SmoothRoundedCornerShape(14.dp)).background(GroupFill)) {
                 Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("DPI"), color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
                     NumberField(cropDpiText(vm.cropDpi), null, Modifier.width(80.dp).height(36.dp)) { it.toFloatOrNull()?.let(vm::changeCropDpi) }
@@ -227,7 +227,7 @@ private fun CropSettings(vm: CanvasViewModel, modifier: Modifier) {
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
                 SwitchRow(tr("Snapping"), vm.cropSnapping, vm::changeCropSnapping)
             }
-            Box(Modifier.padding(top = 10.dp).fillMaxWidth().height(64.dp).clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
+            Box(Modifier.padding(top = 10.dp).fillMaxWidth().height(64.dp).clip(SmoothRoundedCornerShape(14.dp)).background(GroupFill)) {
                 RotationSlider(vm.cropAngle) { vm.changeCropAngle(it) }
             }
         }

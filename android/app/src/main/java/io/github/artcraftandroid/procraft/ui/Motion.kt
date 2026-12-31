@@ -1,4 +1,5 @@
 package io.github.artcraftandroid.procraft.ui
+import androidx.compose.ui.layout.onPlaced
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
@@ -387,42 +388,54 @@ fun <T> PanelPresence(
     content: @Composable (shown: T, alpha: Float, scale: Float, origin: Offset) -> Unit,
 ) {
     var origin by remember { mutableStateOf(Offset.Zero) }
-    val last = remember { arrayOfNulls<Any>(1) }
-    val fade = remember { Animatable(1f) }
-    if (target != hidden) last[0] = target
-    LaunchedEffect(target, fading) {
-        if (target == hidden && fading) {
-            fade.snapTo(1f)
-            fade.animateTo(0f, Motion.panelFade())
-            onFaded()
-        } else {
-            fade.snapTo(1f)
-        }
+    val activeSlots = remember { androidx.compose.runtime.mutableStateListOf<T>() }
+    if (target != hidden && target !in activeSlots) {
+        activeSlots.add(target)
     }
-    val open = target != hidden
-    val morph = rememberLiquidMorph(
-        expanded = open,
-        triggerKey = if (open) target else null,
-        preset = LiquidMorphPreset.PANEL,
-        skipClose = fading,
-    )
-    @Suppress("UNCHECKED_CAST")
-    val shown = when {
-        open -> target
-        fading -> last[0] as T? ?: return
-        morph.visible -> last[0] as T? ?: return
-        else -> return
+    if (activeSlots.isEmpty()) {
+        if (fading) androidx.compose.runtime.SideEffect { onFaded() }
+        return
     }
     val corner = LocalClearance.current.corner
     val backdrops = LocalBackdrops.current
-    val effectiveMorph = if (!open && fading) {
-        morph.copy(visible = true, expanding = true, isAnimating = false, progress = 1f, posProgress = 1f, alphaOverride = fade.value)
-    } else {
-        morph
-    }
     Box(Modifier.fillMaxSize().onGloballyPositioned { origin = backdrops?.onCanvas(it.positionOnScreen()) ?: (it.positionOnScreen() - corner) }) {
-        CompositionLocalProvider(LocalLiquidMorph provides effectiveMorph) {
-            content(shown, if (!open && fading) fade.value else effectiveMorph.glassAlpha, 1f, origin)
+        for (item in activeSlots.toList()) {
+            androidx.compose.runtime.key(item) {
+                val isCurrent = target == item
+                val isFadingOut = !isCurrent && fading
+                val fade = remember { Animatable(1f) }
+                LaunchedEffect(isFadingOut) {
+                    if (isFadingOut) {
+                        fade.snapTo(1f)
+                        fade.animateTo(0f, Motion.panelFade())
+                        activeSlots.remove(item)
+                        onFaded()
+                    } else {
+                        fade.snapTo(1f)
+                    }
+                }
+                val morph = rememberLiquidMorph(
+                    expanded = isCurrent,
+                    triggerKey = item,
+                    preset = LiquidMorphPreset.PANEL,
+                    skipClose = isFadingOut,
+                )
+                LaunchedEffect(isCurrent, isFadingOut, morph.visible) {
+                    if (!isCurrent && !isFadingOut && !morph.visible) {
+                        activeSlots.remove(item)
+                    }
+                }
+                val effectiveMorph = if (isFadingOut) {
+                    morph.copy(visible = true, expanding = true, isAnimating = false, progress = 1f, posProgress = 1f, alphaOverride = fade.value)
+                } else {
+                    morph
+                }
+                if (isCurrent || isFadingOut || morph.visible) {
+                    CompositionLocalProvider(LocalLiquidMorph provides effectiveMorph) {
+                        content(item, if (isFadingOut) fade.value else effectiveMorph.glassAlpha, 1f, origin)
+                    }
+                }
+            }
         }
     }
 }
@@ -523,7 +536,7 @@ fun MenuPresence(
     val active = morph.visible
     androidx.compose.runtime.SideEffect {
         if (host != null && anchorId != null) {
-            host.setMorphActive(anchorId, morph.progress, active)
+            host.setMorphActive(anchorId, morph.progress, active, morph.expanding)
         }
     }
     androidx.compose.runtime.DisposableEffect(host, anchorId) {
@@ -537,7 +550,7 @@ fun MenuPresence(
         anchorId = anchorId,
         anchor = host?.anchorOf(anchorId),
         origin = origin,
-        clampToTarget = clampToTarget && anchorId == null,
+        clampToTarget = false,
     )
     val look = Modifier
         .liquidGlassMorph(
@@ -546,7 +559,7 @@ fun MenuPresence(
             solidFallbackFill = solidFill,
             selfDrawsBackdrop = solidFill == null,
         )
-        .then(if (!open) Modifier.takingNoTouches() else Modifier)
+        
     val panelLook = PanelLook(
         alpha = anchored.glassAlpha,
         scale = 1f,
@@ -604,23 +617,62 @@ fun Modifier.flyIn(from: androidx.compose.ui.geometry.Rect?, spec: AnimationSpec
     if (from == null) return@composed this
     val shouldFly = remember(from) { enabled }
     if (!shouldFly) return@composed this
-    val shift = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
-    var placed by remember { mutableStateOf(false) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var delta by remember(from) { mutableStateOf<Offset?>(null) }
+    var elapsedSec by remember(from) { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var done by remember(from) { mutableStateOf(false) }
+
+    LaunchedEffect(from) {
+        val pace = coroutineContext[androidx.compose.ui.MotionDurationScale]?.scaleFactor ?: 1f
+        if (pace <= 0.01f) {
+            done = true
+            return@LaunchedEffect
+        }
+        val paceDiv = pace.coerceIn(0.25f, 4f)
+        val firstNs = androidx.compose.runtime.withFrameNanos { it }
+        var startNs = firstNs
+        var prevNs = firstNs
+        var shiftedNs = 0L
+        var curElapsed = 0f
+        while (true) {
+            val nowNs = androidx.compose.runtime.withFrameNanos { it }
+            val gapNs = (nowNs - prevNs).coerceAtLeast(0L)
+            prevNs = nowNs
+            if (gapNs > 24_000_000L && curElapsed < 0.36f && shiftedNs < 300_000_000L) {
+                val shift = (gapNs - 8_333_333L).coerceAtMost(300_000_000L - shiftedNs)
+                startNs += shift
+                shiftedNs += shift
+            }
+            curElapsed = ((nowNs - startNs).coerceAtLeast(0L) / 1_000_000_000f) / paceDiv
+            elapsedSec = curElapsed
+            if (curElapsed >= 0.42f) {
+                done = true
+                break
+            }
+        }
+    }
+
     this
-        .onGloballyPositioned { c ->
-            if (placed) return@onGloballyPositioned
-            placed = true
-            val at = c.positionInWindow()
-            scope.launch {
-                shift.snapTo(Offset(from.left - at.x, from.top - at.y))
-                shift.animateTo(Offset.Zero, spec)
+        .onPlaced { c ->
+            if (delta == null) {
+                val at = c.positionInWindow()
+                delta = Offset(from.left - at.x, from.top - at.y)
             }
         }
         .graphicsLayer {
-            alpha = if (placed) 1f else 0f
-            translationX = shift.value.x
-            translationY = shift.value.y
+            val t = elapsedSec
+            if (done) return@graphicsLayer
+            val d = delta
+            if (d == null) {
+                alpha = 0f
+                return@graphicsLayer
+            }
+            val f = io.github.artcraftandroid.procraft.core.rustStackPushEval(t, d.x, d.y)
+            translationX = f.tx
+            translationY = f.ty
+            scaleX = f.scale
+            scaleY = f.scale
+            alpha = f.alpha
+            transformOrigin = androidx.compose.ui.graphics.TransformOrigin.Center
         }
 }
 
@@ -651,25 +703,26 @@ fun Modifier.flyOutProgress(
     canMeasure: Boolean,
     progress: () -> Float,
 ): Modifier = composed {
-    var from by remember { mutableStateOf<Offset?>(null) }
+    val fromRef = remember { arrayOfNulls<Offset>(1) }
     this
         .onGloballyPositioned { coords ->
-            if (canMeasure || from == null) {
-                from = coords.positionInWindow()
+            if (canMeasure || fromRef[0] == null) {
+                fromRef[0] = coords.positionInWindow()
             }
         }
         .graphicsLayer {
             val p = progress().coerceIn(0f, 1f)
             if (p <= 0.001f) return@graphicsLayer
-            val f = from
-            if (to != null && f != null) {
-                translationX = (to.left - f.x) * p
-                translationY = (to.top - f.y) * p
-            }
-            val s = 1f - 0.14f * p
-            scaleX = s
-            scaleY = s
-            alpha = 1f - ((p - 0.68f) / 0.32f).coerceIn(0f, 1f)
+            val from = fromRef[0]
+            val dx = if (to != null && from != null) to.left - from.x else 0f
+            val dy = if (to != null && from != null) to.top - from.y else 0f
+            val f = io.github.artcraftandroid.procraft.core.rustStackPopEval(p, dx, dy)
+            translationX = f.tx
+            translationY = f.ty
+            scaleX = f.scale
+            scaleY = f.scale
+            alpha = f.alpha
+            transformOrigin = androidx.compose.ui.graphics.TransformOrigin.Center
         }
 }
 

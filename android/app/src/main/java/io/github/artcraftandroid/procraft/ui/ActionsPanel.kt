@@ -230,7 +230,14 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
     }
     fun share(jpeg: Boolean) {
         vm.viewModelScope.launch {
-            vm.exportImage(jpeg)?.let { offerToShare(vm, context, listOf(it), if (jpeg) "image/jpeg" else "image/png") }
+            vm.exportImage(jpeg)?.let { file ->
+                if (!jpeg) {
+                    vm.closePanels()
+                    vm.pngExportStudioFile = file
+                } else {
+                    offerToShare(vm, context, listOf(file), "image/jpeg")
+                }
+            }
         }
     }
     // a file a plugin makes of the artwork's layers of a kind it adds
@@ -553,7 +560,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                             Column(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(20.dp))
+                                    .clip(SmoothRoundedCornerShape(20.dp))
                                     .background(Pc.ActionsGroup),
                             ) {
                                 guideChoices.forEachIndexed { idx, (kind, label) ->
@@ -647,7 +654,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                         Column(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(22.dp))
+                                .clip(SmoothRoundedCornerShape(22.dp))
                                 .background(Pc.ActionsGroup)
                                 .padding(horizontal = 18.dp, vertical = 14.dp),
                             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
@@ -754,12 +761,52 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
         pdfAsking = null
     }
     dialog?.let { (title, text) ->
-        AlertDialog(
+        val glassOn = !Pc.disableLiquidGlass
+        val titleInk = if (glassOn) (if (Pc.light) Color(0xFF111216) else Color.White) else Pc.PanelTitle
+        val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC1E2026) else Color(0xD8E8EAF0)) else Pc.ActionsRow
+        PcPopup(
+            textScale = MATCHED_POPUP_TEXT,
+            alignment = Alignment.Center,
             onDismissRequest = { dialog = null },
-            title = { Text(title) },
-            text = { Text(text, modifier = Modifier.heightIn(max = 420.dp).kineticVerticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton(onClick = { dialog = null }) { Text(tr("Done")) } },
-        )
+            properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = if (glassOn) (if (Pc.light) 0.22f else 0.42f) else 0.65f))
+                    .pointerInput(Unit) { detectTapGestures { dialog = null } },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    Modifier
+                        .width(420.dp)
+                        .liquidGlassMenu(28.dp, overPanel = true)
+                        .pointerInput(Unit) { detectTapGestures { } }
+                        .padding(horizontal = 22.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(title, color = titleInk, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text,
+                        color = bodyInk,
+                        fontSize = 15.sp,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).kineticVerticalScroll(rememberScrollState()),
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .clip(CircleShape)
+                            .background(if (glassOn) Pc.Accent.copy(alpha = 0.88f) else Pc.Accent)
+                            .then(if (glassOn) Modifier.border(0.75.dp, Color(0x4DFFFFFF), CircleShape) else Modifier)
+                            .clickable { dialog = null },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(tr("Done"), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -836,7 +883,7 @@ private fun ChoiceMenu(modifier: Modifier, choices: List<String>, chosen: Int, o
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.PopupProperties(focusable = true),
     ) {
-        val shape = RoundedCornerShape(26.dp)
+        val shape = SmoothRoundedCornerShape(26.dp)
         Column(modifier.width(254.dp).liquidGlassMenu(24.dp, overPanel = true).padding(vertical = 8.dp)) {
             choices.forEachIndexed { i, label ->
                 Row(
@@ -1033,7 +1080,7 @@ private fun PluginsPage(vm: CanvasViewModel, onRemove: (PluginInfo) -> Unit, onB
             Box(
                 Modifier.offset { androidx.compose.ui.unit.IntOffset(at.x.roundToInt(), at.y.roundToInt()) }
                     .size(with(density) { width.toDp() }, with(density) { (headHeights[id] ?: 0).toDp() })
-                    .clip(RoundedCornerShape(22.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
+                    .clip(SmoothRoundedCornerShape(22.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
             ) {
                 PluginHead(plugin, lifted = true)
             }
@@ -1044,7 +1091,7 @@ private fun PluginsPage(vm: CanvasViewModel, onRemove: (PluginInfo) -> Unit, onB
 /** Restricted mode at the top of the Plugins page: while it's on, plugins from outside the app don't run. Turning it off asks first. */
 @Composable
 private fun RestrictedModeCard(vm: CanvasViewModel) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         Row(
             Modifier.fillMaxWidth().clickable { vm.changePluginsRestricted(!vm.pluginsRestricted) }.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1093,7 +1140,7 @@ private fun PluginHead(plugin: PluginInfo, modifier: Modifier = Modifier, lifted
  */
 @Composable
 private fun PluginCard(plugin: PluginInfo, vm: CanvasViewModel, modifier: Modifier, head: Modifier, onRemove: () -> Unit) {
-    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+    Column(modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         PluginHead(plugin, modifier = head, reach = vm.pluginReachWords(plugin))
         if (plugin.on && plugin.problem == null && plugin.features.isNotEmpty()) {
             // its own, under none of its features (a folder of the whole plugin's)
@@ -1179,7 +1226,7 @@ private fun PluginCanvasRows(vm: CanvasViewModel) {
     val edits = vm.layoutLook.edit
     if (controls.isEmpty() && actions.isEmpty() && !edits) return
     Spacer(Modifier.height(20.dp))
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         controls.forEachIndexed { i, control ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
             PluginControlRow(control, vm)
@@ -1257,7 +1304,7 @@ fun PluginPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             Text(tr("Done"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.closePluginPanel() })
         }
         Column(Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp)) {
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(Pc.ActionsGroup)) {
+            Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(13.dp)).background(Pc.ActionsGroup)) {
                 panel.rows.forEachIndexed { i, row ->
                     if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
                     when (row) {
@@ -1567,7 +1614,7 @@ private const val RELEASES_PAGE = "https://github.com/bearcraft-studios/procraft
 /** Choices as rows of a rounded group, the chosen one a full blue row. */
 @Composable
 private fun ChoiceGroup(choices: List<String>, chosen: Int, onPick: (Int) -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
         choices.forEachIndexed { i, label ->
             if (i > 0 && i != chosen && i - 1 != chosen) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
             Box(
@@ -1583,7 +1630,7 @@ private fun ChoiceGroup(choices: List<String>, chosen: Int, onPick: (Int) -> Uni
 /** Rows in a rounded group, a line between them (not between sliders). */
 @Composable
 private fun Group(rows: List<ActionRow>) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         rows.forEachIndexed { i, row ->
             if (i > 0 && !(row is Slide && rows[i - 1] is Slide)) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
             if (row is Slide) SlideRow(row) else ActionRowView(row)
@@ -1712,7 +1759,7 @@ internal fun PrivateSwipe(label: String, onPrivate: (() -> Unit)?, content: @Com
             Box(
                 Modifier.align(Alignment.CenterEnd).width(PrivateWidth).fillMaxHeight()
                     .graphicsLayer { translationX = full - slide.value }
-                    .clip(RoundedCornerShape(13.dp)).background(PrivateFill)
+                    .clip(SmoothRoundedCornerShape(13.dp)).background(PrivateFill)
                     .then(
                         onPrivate?.let { act ->
                             Modifier.clickable {
@@ -1807,7 +1854,6 @@ internal fun Switch(checked: Boolean, enabled: Boolean, fixedTrack: Color = Pc.S
     var flipped by remember { mutableStateOf(false) }
     var pressed by remember { mutableStateOf(false) }
     LaunchedEffect(checked) {
-        // not when it is first shown
         if (!flipped) {
             flipped = true
             return@LaunchedEffect
@@ -1820,7 +1866,7 @@ internal fun Switch(checked: Boolean, enabled: Boolean, fixedTrack: Color = Pc.S
     val g = maxOf(lens.value, pressG).coerceIn(0f, 1.15f)
     val track = if (!enabled) fixedTrack else androidx.compose.ui.graphics.lerp(offTrack, Pc.Accent, on)
     val knobIdle = if (enabled) Color.White else fixedKnob
-    // Unclipped so the swollen iOS 26 Liquid Glass lens spills cleanly beyond the 63 x 28 track
+    val travelStretch = kotlin.math.sin(on * kotlin.math.PI).toFloat() * 0.13f * g.coerceIn(0f, 1f)
     Box(
         Modifier
             .size(63.dp, 28.dp)
@@ -1832,8 +1878,8 @@ internal fun Switch(checked: Boolean, enabled: Boolean, fixedTrack: Color = Pc.S
                 val cx = 2.dp.toPx() + 22.dp.toPx() * on + kw * 0.5f
                 val cy = size.height * 0.5f
                 if (g > 0.01f && !Pc.disableLiquidGlass && enabled) {
-                    val ls = ios26LensSize(kw, kh, g, density, isSwitch = true)
-                    val inset = 0.8f
+                    val ls = ios26LensSize(kw, kh, g, density, isSwitch = true, stretchX = travelStretch)
+                    val inset = 1.0f
                     val lw = (ls.width - inset * 2f).coerceAtLeast(2f)
                     val lh = (ls.height - inset * 2f).coerceAtLeast(2f)
                     val hole = androidx.compose.ui.graphics.Path().apply {
@@ -1861,7 +1907,7 @@ internal fun Switch(checked: Boolean, enabled: Boolean, fixedTrack: Color = Pc.S
                     baseWidth = kw,
                     baseHeight = kh,
                     glass = g,
-                    accentColor = if (on >= 0.15f) Pc.Accent else track,
+                    accentColor = Pc.Accent,
                     trackColor = track,
                     idleKnobColor = knobIdle,
                     trackHeight = size.height,
@@ -1869,6 +1915,8 @@ internal fun Switch(checked: Boolean, enabled: Boolean, fixedTrack: Color = Pc.S
                     fillRight = on < 0.5f,
                     enabled = enabled,
                     isSwitch = true,
+                    switchProgress = on,
+                    stretchX = travelStretch,
                 )
             },
     )
@@ -1981,7 +2029,7 @@ fun GuidesPopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifie
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(SmoothRoundedCornerShape(14.dp))
                     .background(Pc.ActionsGroup),
             ) {
                 items.forEachIndexed { i, (kind, label, icon) ->
@@ -2089,7 +2137,7 @@ fun PressurePopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modif
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(start = 10.dp).height(19.dp),
             )
-            Box(Modifier.padding(horizontal = 4.dp).fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(CurveFill)) {
+            Box(Modifier.padding(horizontal = 4.dp).fillMaxWidth().aspectRatio(1f).clip(SmoothRoundedCornerShape(12.dp)).background(CurveFill)) {
                 PressureCurve(vm.inputCurve, Modifier.fillMaxSize(), grid = CurveGrid, edge = CurveEdge, line = CurveLine) { vm.changeInput(curve = it) }
             }
             Spacer(Modifier.height(18.dp))

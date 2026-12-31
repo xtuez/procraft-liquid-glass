@@ -212,7 +212,7 @@ private fun ExportScreen(
             // upright, a tap outside the panel closes it
             if (!wide) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { settingsOpen = false } })
             Column(
-                Modifier.padding(10.dp).width(PanelWidth).fillMaxHeight().clip(RoundedCornerShape(20.dp)).background(PanelFill).border(1.dp, PanelEdge, RoundedCornerShape(20.dp))
+                Modifier.padding(10.dp).width(PanelWidth).fillMaxHeight().clip(SmoothRoundedCornerShape(20.dp)).background(PanelFill).border(1.dp, PanelEdge, SmoothRoundedCornerShape(20.dp))
                     .pointerInput(Unit) { detectTapGestures { } },
             ) {
                 Text(title, color = TitleInk, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp).height(36.dp))
@@ -274,7 +274,7 @@ fun ModelAnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
         val t = vm.turntable
         Segments(listOf("720p", "1080p", "4K", tr("Square")), vm.turntableSize) { vm.turntableSize = it }
         Spacer(Modifier.height(14.5.dp))
-        Column(Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(14.dp)).background(ChoiceFill)) {
+        Column(Modifier.padding(horizontal = 16.dp).clip(SmoothRoundedCornerShape(14.dp)).background(ChoiceFill)) {
             ChoiceRow(tr("Animated rotate"), !t.swing) { vm.turntable = t.copy(swing = false) }
             ChoiceRow(tr("Animated swing"), t.swing) { vm.turntable = t.copy(swing = true) }
         }

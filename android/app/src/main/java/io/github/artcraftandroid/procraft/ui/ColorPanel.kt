@@ -315,15 +315,15 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
                         Spacer(Modifier.width(8.dp))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        val swatch = Modifier.size(43.dp, 25.dp).clip(RoundedCornerShape(6.dp))
+                        val swatch = Modifier.size(43.dp, 25.dp).clip(SmoothRoundedCornerShape(6.dp))
                         if (Pc.colourBefore) {
                             // a plugin's: the colour before (a tap goes back to it) beside the colour now
-                            Row(swatch.border(1.dp, Pc.SwatchEdge, RoundedCornerShape(6.dp))) {
+                            Row(swatch.border(1.dp, Pc.SwatchEdge, SmoothRoundedCornerShape(6.dp))) {
                                 Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(opened)).clickable { c.setRgb(opened) })
                                 Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(vm.colorRgb())))
                             }
                         } else {
-                            Box(swatch.background(rgbColor(vm.colorRgb())).border(1.dp, Pc.SwatchEdge, RoundedCornerShape(6.dp)))
+                            Box(swatch.background(rgbColor(vm.colorRgb())).border(1.dp, Pc.SwatchEdge, SmoothRoundedCornerShape(6.dp)))
                         }
                         Box(swatch.background(rgbColor(vm.secondaryRgb)).clickable { vm.swapColors() })
                     }
@@ -607,11 +607,11 @@ internal fun FloatingClose(modifier: Modifier, onClose: () -> Unit) {
 /** Palettes floating: Compact or Cards, then each palette as a card of swatches six to a row, or as named tiles two to a row. */
 @Composable
 private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
-    Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 4.dp).fillMaxWidth().height(36.dp).clip(RoundedCornerShape(9.dp)).background(FloatingGroup)) {
+    Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 4.dp).fillMaxWidth().height(36.dp).clip(SmoothRoundedCornerShape(9.dp)).background(FloatingGroup)) {
         for ((i, label) in listOf(tr("Compact"), "Cards").withIndex()) {
             val on = vm.paletteCards == (i == 1)
             Box(
-                Modifier.weight(1f).fillMaxSize().clip(RoundedCornerShape(9.dp)).background(if (on) Pc.Accent else Color.Transparent).clickable { vm.changePaletteCards(i == 1) },
+                Modifier.weight(1f).fillMaxSize().clip(SmoothRoundedCornerShape(9.dp)).background(if (on) Pc.Accent else Color.Transparent).clickable { vm.changePaletteCards(i == 1) },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(label, color = if (on) Color.White else Pc.PanelTitle, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
@@ -626,7 +626,7 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
         overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { i, p ->
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(FloatingGroup)) {
+            Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(10.dp)).background(FloatingGroup)) {
                 Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (i == vm.defaultPalette) {
                         Box(Modifier.padding(start = 8.5.dp).size(21.dp).clip(CircleShape).background(Pc.Accent), contentAlignment = Alignment.Center) {
@@ -645,7 +645,7 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
                 }
                 if (vm.paletteCards) {
                     // as measured: the tiles' block with its top corners rounded
-                    PaletteTiles(vm, c, i, p, across = 2, modifier = Modifier.clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)))
+                    PaletteTiles(vm, c, i, p, across = 2, modifier = Modifier.clip(SmoothRoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)))
                 } else for (row in 0 until (p.colors.size + 5) / 6) {
                     Row {
                         for (col in 0 until 6) {
@@ -720,7 +720,7 @@ private fun CompactPalettes(vm: CanvasViewModel, c: ColorPick) {
         overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { _, p ->
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
+            Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(8.dp))) {
                 for (row in 0 until 3) {
                     Row {
                         for (col in 0 until 10) {
@@ -791,7 +791,7 @@ private fun ClassicMenuButton(menu: ClassicMenu, modifier: Modifier) {
                     for (choice in menu.choices) {
                         val icon = remember(choice.icon) { choiceIcon(choice.icon) }
                         Box(
-                            Modifier.size(48.dp, 44.dp).clip(RoundedCornerShape(11.dp))
+                            Modifier.size(48.dp, 44.dp).clip(SmoothRoundedCornerShape(11.dp))
                                 .background(if (choice.chosen) Pc.Accent.copy(alpha = 0.18f) else Color.Transparent)
                                 .clickable {
                                     open = false
@@ -882,7 +882,7 @@ private fun ModelSquare(m: ModelColor, coords: FloatArray, compact: Boolean, hei
         },
     ) {
         Box(
-            Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp))
+            Modifier.fillMaxSize().clip(SmoothRoundedCornerShape(10.dp))
                 .pointerInput(model) { track { x, y -> pick.set(floatArrayOf(now[0], x, 1f - y)) } }
                 .drawBehind {
                     // read, so a new picture draws
@@ -1281,8 +1281,8 @@ private fun LumaSliders(m: ModelColor, coords: FloatArray) {
 private fun DrawScope.knob(c: Offset, r: Float, fill: Color, alpha: Float = 1f) {
     drawIntoCanvas { canvas ->
         val shadow = Paint().apply {
-            color = Color.Black.copy(alpha = 0x59 / 255f * alpha)
-            asFrameworkPaint().maskFilter = BlurMaskFilter(4.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+            color = Color.Transparent
+            asFrameworkPaint().maskFilter = null
         }
         canvas.drawCircle(c + Offset(0f, 2.dp.toPx()), r, shadow)
     }
@@ -1309,7 +1309,7 @@ private fun SaturationBrightness(c: ColorPick, compact: Boolean, height: Dp = 34
         },
     ) {
         Box(
-            Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp))
+            Modifier.fillMaxSize().clip(SmoothRoundedCornerShape(10.dp))
                 .pointerInput(Unit) { track { x, y -> pick.setHsv(hue, x, 1f - y) } }
                 .drawBehind {
                     drawRect(Brush.horizontalGradient(oneSpace(listOf(Color.White, pure))))
@@ -1451,7 +1451,7 @@ private val ModelMenuWidth = 160.dp
 private fun ColourModelButton(vm: CanvasViewModel) {
     var open by remember { mutableStateOf(false) }
     Box(
-        Modifier.size(ModelButtonSize).clip(RoundedCornerShape(6.dp)).background(Pc.ModelButton).clickable { open = true }.drawBehind {
+        Modifier.size(ModelButtonSize).clip(SmoothRoundedCornerShape(6.dp)).background(Pc.ModelButton).clickable { open = true }.drawBehind {
             // a small downward chevron, 9 in from the right
             val c = Offset(size.width - 9.dp.toPx(), size.height / 2f)
             val (w, h) = 3.5.dp.toPx() to 1.8.dp.toPx()
@@ -1574,10 +1574,10 @@ private fun Harmony(vm: CanvasViewModel, c: ColorPick, compact: Boolean = false,
 private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
     var renaming by remember { mutableStateOf<Int?>(null) }
     val cards = vm.paletteCards
-    Row(Modifier.padding(horizontal = 8.5.dp).fillMaxWidth().height(36.dp).clip(RoundedCornerShape(9.dp)).background(Pc.SetCell).padding(2.dp)) {
+    Row(Modifier.padding(horizontal = 8.5.dp).fillMaxWidth().height(36.dp).clip(SmoothRoundedCornerShape(9.dp)).background(Pc.SetCell).padding(2.dp)) {
         for ((on, icon, label) in listOf(Triple(!cards, PcIcons.CardCompact, "Compact"), Triple(cards, PcIcons.CardStack, "Cards"))) {
             Row(
-                Modifier.weight(1f).fillMaxSize().clip(RoundedCornerShape(7.dp)).background(if (on) Pc.Accent else Color.Transparent)
+                Modifier.weight(1f).fillMaxSize().clip(SmoothRoundedCornerShape(7.dp)).background(if (on) Pc.Accent else Color.Transparent)
                     .clickable { vm.changePaletteCards(label == "Cards") },
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1597,7 +1597,7 @@ private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
         overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { i, p ->
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Pc.SetCell)) {
+            Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(12.dp)).background(Pc.SetCell)) {
                 Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (i == vm.defaultPalette) {
                         Box(Modifier.padding(start = 11.5.dp).size(20.dp).clip(CircleShape).background(Pc.Accent), contentAlignment = Alignment.Center) {
@@ -1721,7 +1721,7 @@ private fun NewPaletteButton(vm: CanvasViewModel) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette, modifier: Modifier, droppable: Boolean = true) {
-    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
+    Column(modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(8.dp))) {
         for (row in 0 until 3) {
             Row {
                 for (col in 0 until 10) {
@@ -1893,11 +1893,11 @@ private fun CompactValue(c: ColorPick, group: Color = CompactGroup, field: Color
     val g = (rgb shr 8) and 0xFF
     val b = rgb and 0xFF
     Column(Modifier.padding(horizontal = 10.dp)) {
-        Row(Modifier.fillMaxWidth().height(36.dp).clip(RoundedCornerShape(9.dp)).background(group)) {
+        Row(Modifier.fillMaxWidth().height(36.dp).clip(SmoothRoundedCornerShape(9.dp)).background(group)) {
             for ((i, label) in listOf("HSB", "RGB").withIndex()) {
                 val on = rgbShown == (i == 1)
                 Box(
-                    Modifier.weight(1f).fillMaxSize().clip(RoundedCornerShape(9.dp)).background(if (on) Pc.Accent else Color.Transparent).clickable { rgbShown = i == 1 },
+                    Modifier.weight(1f).fillMaxSize().clip(SmoothRoundedCornerShape(9.dp)).background(if (on) Pc.Accent else Color.Transparent).clickable { rgbShown = i == 1 },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(label, color = if (on) Color.White else Pc.PanelTitle, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
@@ -1905,7 +1905,7 @@ private fun CompactValue(c: ColorPick, group: Color = CompactGroup, field: Color
             }
         }
         Column(
-            Modifier.padding(top = 6.dp).fillMaxWidth().height(188.dp).clip(RoundedCornerShape(10.dp)).background(group).padding(start = 12.dp, end = 12.dp, top = 10.dp),
+            Modifier.padding(top = 6.dp).fillMaxWidth().height(188.dp).clip(SmoothRoundedCornerShape(10.dp)).background(group).padding(start = 12.dp, end = 12.dp, top = 10.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             if (rgbShown) {
@@ -1949,7 +1949,7 @@ private fun ValueGroup(modifier: Modifier = Modifier, short: Boolean = false, ro
 @Composable
 private fun ValueGroup(modifier: Modifier = Modifier, height: Dp, gap: Dp, top: Dp, rows: @Composable () -> Unit) {
     Column(
-        modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(10.dp)).background(Pc.ValueGroup).padding(top = top),
+        modifier.fillMaxWidth().height(height).clip(SmoothRoundedCornerShape(10.dp)).background(Pc.ValueGroup).padding(top = top),
         verticalArrangement = Arrangement.spacedBy(gap),
     ) { rows() }
 }
@@ -1976,12 +1976,12 @@ private fun ValueRow(letter: String, value: Float, colours: List<Color>, shown: 
 private fun HexRow(rgb: Int, fill: Color = Pc.HexRow, field: Color = Pc.HexField, top: Dp = 6.dp, height: Dp = 44.dp, onSet: (Int) -> Unit) {
     // the digits typed since the keypad opened; null while it is shut
     var typed by remember { mutableStateOf<String?>(null) }
-    Box(Modifier.padding(top = top).fillMaxWidth().height(height).clip(RoundedCornerShape(10.dp)).background(fill)) {
+    Box(Modifier.padding(top = top).fillMaxWidth().height(height).clip(SmoothRoundedCornerShape(10.dp)).background(fill)) {
         Text(tr("Hexadecimal"), color = Pc.PanelTitle, fontSize = 16.sp, modifier = Modifier.align(Alignment.CenterStart).padding(start = 13.dp))
         val editing = typed != null
         Box(
-            Modifier.align(Alignment.CenterEnd).padding(end = 8.dp).size(84.5.dp, 28.dp).clip(RoundedCornerShape(7.dp)).background(field)
-                .then(if (editing) Modifier.border(1.dp, Pc.Accent, RoundedCornerShape(7.dp)) else Modifier)
+            Modifier.align(Alignment.CenterEnd).padding(end = 8.dp).size(84.5.dp, 28.dp).clip(SmoothRoundedCornerShape(7.dp)).background(field)
+                .then(if (editing) Modifier.border(1.dp, Pc.Accent, SmoothRoundedCornerShape(7.dp)) else Modifier)
                 .clickable { typed = "" },
             contentAlignment = Alignment.Center,
         ) {
@@ -2027,7 +2027,7 @@ private class BesidePanel(private val gap: Int) : androidx.compose.ui.window.Pop
 private fun HexPad(onKey: (Char) -> Unit, onBack: () -> Unit) {
     val rows = listOf("DEF", "ABC", "789", "456", "123")
     Column(
-        Modifier.size(259.dp, 340.dp).clip(RoundedCornerShape(30.dp)).background(HexPadFill).border(1.dp, HexPadEdge, RoundedCornerShape(30.dp))
+        Modifier.size(259.dp, 340.dp).clip(SmoothRoundedCornerShape(30.dp)).background(HexPadFill).border(1.dp, HexPadEdge, SmoothRoundedCornerShape(30.dp))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -2051,7 +2051,7 @@ private fun HexKey(modifier: Modifier, onClick: () -> Unit, label: @Composable (
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val held by press.collectIsPressedAsState()
     Box(
-        modifier.height(50.dp).clip(RoundedCornerShape(21.dp)).background(if (held) HexKeyHeld else HexKeyFill)
+        modifier.height(50.dp).clip(SmoothRoundedCornerShape(21.dp)).background(if (held) HexKeyHeld else HexKeyFill)
             .clickable(interactionSource = press, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) { label() }
@@ -2076,7 +2076,7 @@ private fun History(vm: CanvasViewModel, c: ColorPick) {
     Box(Modifier.fillMaxWidth().height(44.dp)) {
         Text(tr("History"), color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 21.dp, top = 13.dp))
         Box(
-            Modifier.align(Alignment.TopEnd).padding(top = 11.dp, end = 16.dp).size(86.dp, 22.5.dp).clip(RoundedCornerShape(7.dp))
+            Modifier.align(Alignment.TopEnd).padding(top = 11.dp, end = 16.dp).size(86.dp, 22.5.dp).clip(SmoothRoundedCornerShape(7.dp))
                 .background(Pc.SetCell).clickable { vm.clearHistory() },
             contentAlignment = Alignment.Center,
         ) {
@@ -2089,7 +2089,7 @@ private fun History(vm: CanvasViewModel, c: ColorPick) {
 /** The last colours painted with, ten 36 swatches; a tap takes one. */
 @Composable
 private fun HistoryStrip(vm: CanvasViewModel, c: ColorPick) {
-    Row(Modifier.padding(horizontal = 8.dp).fillMaxWidth().height(36.dp).clip(RoundedCornerShape(8.dp))) {
+    Row(Modifier.padding(horizontal = 8.dp).fillMaxWidth().height(36.dp).clip(SmoothRoundedCornerShape(8.dp))) {
         for (i in 0 until CanvasViewModel.HISTORY_SIZE) {
             val rgb = vm.history.getOrNull(i)
             Box(

@@ -169,7 +169,7 @@ fun BoxScope.AnimationBar(vm: CanvasViewModel) {
                 DownPopover(260.dp, 130.dp, Modifier.offset(x = barWidth / 2 - 130.dp)) { FrameOptionsPage(vm) }
             }
             // the whole bar takes its touches: none reach the canvas under it (a swipe would paint)
-            Box(Modifier.padding(bottom = BarGap).size(barWidth, BarHeight).clip(RoundedCornerShape(30.dp)).background(BarFill).pointerInput(Unit) { detectTapGestures { } }) {
+            Box(Modifier.padding(bottom = BarGap).size(barWidth, BarHeight).clip(SmoothRoundedCornerShape(30.dp)).background(BarFill).pointerInput(Unit) { detectTapGestures { } }) {
                 val pages = vm.animation?.pages == true
                 Row(Modifier.fillMaxWidth().padding(start = BarInset, end = BarInset, top = 8.dp).height(30.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -242,7 +242,7 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
         scrubTo(scrollDrag(at * pitch.value, -delta / density, 0f, end, width.value) / pitch.value)
     }
     Box(
-        modifier.size(width, 44.dp).clip(RoundedCornerShape(18.dp)).background(TrackFill).border(1.dp, TrackEdge, RoundedCornerShape(18.dp))
+        modifier.size(width, 44.dp).clip(SmoothRoundedCornerShape(18.dp)).background(TrackFill).border(1.dp, TrackEdge, SmoothRoundedCornerShape(18.dp))
             .draggable(
                 drag,
                 Orientation.Horizontal,
@@ -278,15 +278,15 @@ private fun Timeline(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
             val x = width / 2 - frameWidth / 2 + pitch * (i - at)
             if (x > -frameWidth && x < width) {
                 Box(
-                    Modifier.offset(x = x, y = 2.dp).size(frameWidth, FrameHeight).clip(RoundedCornerShape(6.dp)).background(if (held) HeldFrame else Color.White)
-                        .border(1.dp, Color(0xFF9A9A9A), RoundedCornerShape(6.dp)).clickable { vm.tapFrame(i) },
+                    Modifier.offset(x = x, y = 2.dp).size(frameWidth, FrameHeight).clip(SmoothRoundedCornerShape(6.dp)).background(if (held) HeldFrame else Color.White)
+                        .border(1.dp, Color(0xFF9A9A9A), SmoothRoundedCornerShape(6.dp)).clickable { vm.tapFrame(i) },
                 ) {
                     if (!held) vm.animationFrames.getOrNull(frame)?.let { vm.frameThumbnails[it] }?.let { Image(it, contentDescription = frameLabel(vm, i, frame), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(2.dp)) }
                 }
             }
         }
     }
-    Box(Modifier.offset(x = 12.dp + width / 2 - 12.dp, y = 42.dp + 44.dp + 3.dp).size(24.dp, 3.dp).clip(RoundedCornerShape(1.5.dp)).background(Pc.Accent))
+    Box(Modifier.offset(x = 12.dp + width / 2 - 12.dp, y = 42.dp + 44.dp + 3.dp).size(24.dp, 3.dp).clip(SmoothRoundedCornerShape(1.5.dp)).background(Pc.Accent))
 }
 
 /** Timeline place [slot]'s name: "Frame N", counting only the frames that play, else "Background" or "Foreground". */
@@ -390,8 +390,8 @@ private fun ColumnScope.OnionColorsPage(vm: CanvasViewModel, onBack: () -> Unit)
     Row(Modifier.padding(start = 13.dp, top = 7.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         for ((i, v) in listOf(a.before, a.after).withIndex()) {
             Box(
-                Modifier.size(44.dp, 26.dp).clip(RoundedCornerShape(7.dp)).background(SwatchRim).padding(1.dp)
-                    .clip(RoundedCornerShape(6.dp)).background(Color(0xFF000000.toInt() or rgbOf(v))).clickable {
+                Modifier.size(44.dp, 26.dp).clip(SmoothRoundedCornerShape(7.dp)).background(SwatchRim).padding(1.dp)
+                    .clip(SmoothRoundedCornerShape(6.dp)).background(Color(0xFF000000.toInt() or rgbOf(v))).clickable {
                         after = i == 1
                         c.edit(rgbOf(v), into(after))
                     },
@@ -494,14 +494,14 @@ private fun RowLine() {
 
 @Composable
 private fun Group(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup), content = content)
+    Column(Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(18.dp)).background(Pc.ActionsGroup), content = content)
 }
 
 /** A group of sliders: [top] above the first, 11.5 between. */
 @Composable
 private fun SliderGroup(top: Dp = 8.dp, content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup).padding(top = top),
+        Modifier.fillMaxWidth().clip(SmoothRoundedCornerShape(18.dp)).background(Pc.ActionsGroup).padding(top = top),
         verticalArrangement = Arrangement.spacedBy(11.5.dp),
         content = content,
     )

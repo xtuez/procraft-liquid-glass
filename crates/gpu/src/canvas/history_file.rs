@@ -281,14 +281,35 @@ impl Canvas {
         let t_hist = std::time::Instant::now();
         let total_hist = history.layers.len();
         let mut skipped = 0usize;
-        let mut to_park = Vec::new();
+        let mut jobs: Vec<(procraft_engine::document::LayerId, file::Pixels, Option<ReadyToPark>)> = Vec::new();
         for (id, p) in history.layers {
             if self.layers.contains_key(&id) || self.parked.contains_key(&id) {
                 skipped += 1;
                 continue;
             }
-            let pixels = p.unpack(area * 4).ok_or_else(invalid)?;
-            to_park.push((id, ReadyToPark::of(&pixels, self.width, self.height)));
+            jobs.push((id, p, None));
+        }
+        let (w, h) = (self.width, self.height);
+        let raw_len = area * 4;
+        if jobs.len() > 1 {
+            procraft_engine::par::each_part(&mut jobs, 1, |part| {
+                for (_, p, slot) in part {
+                    if let Some(pixels) = p.unpack(raw_len) {
+                        *slot = Some(ReadyToPark::of(&pixels, w, h));
+                    }
+                }
+            });
+        } else {
+            for (_, p, slot) in &mut jobs {
+                if let Some(pixels) = p.unpack(raw_len) {
+                    *slot = Some(ReadyToPark::of(&pixels, w, h));
+                }
+            }
+        }
+        let mut to_park = Vec::with_capacity(jobs.len());
+        for (id, _, slot) in jobs {
+            let ready = slot.ok_or_else(invalid)?;
+            to_park.push((id, ready));
         }
         let parked_count = to_park.len();
         for (id, ready) in to_park {
@@ -308,7 +329,20 @@ impl Canvas {
         self.steps_made = history.steps_made;
         self.next_plane = history.next_plane;
         self.stores = stores;
+        let was_clean = self.snapshot_clean;
+        let clean_ver = self.snapshot_ver;
+        let clean_key = self.snapshot_key;
+        let prev_dirty = self.dirty;
+        let had_sel = selection.is_some();
         self.set_selection(gpu, selection.as_deref());
+        if was_clean && self.version == clean_ver {
+            self.snapshot_clean = true;
+            self.snapshot_ver = clean_ver;
+            self.snapshot_key = clean_key;
+            if !had_sel {
+                self.dirty = prev_dirty;
+            }
+        }
         Ok(())
     }
 }

@@ -1914,6 +1914,12 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private set
     var repeaterAdjust by mutableStateOf(floatArrayOf(3f, 40f, 0f, 0f, 0f, 0f))
         private set
+    var fxAdjust by mutableStateOf(FloatArray(8) { 0.5f })
+        private set
+    var fxColors by mutableStateOf(FloatArray(12) { 1f })
+        private set
+    var fxColorTarget by mutableIntStateOf(-1)
+    var fxEyedropperSlot by mutableStateOf<Int?>(null)
     var thresholdColorTarget by mutableIntStateOf(1)
         private set
 
@@ -1956,6 +1962,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private set
 
     var partsSeparationLayerId by mutableStateOf<ULong?>(null)
+    var removeBgLayerId by mutableStateOf<ULong?>(null)
+    var pngExportStudioFile by mutableStateOf<File?>(null)
+    var aiUpscaleTarget by mutableStateOf<AiUpscaleTarget?>(null)
     var partsSeparationBusy by mutableStateOf(false)
     var partsPreviewBitmap by mutableStateOf<android.graphics.Bitmap?>(null)
     var partsPreviewRect by mutableStateOf<android.graphics.RectF?>(null)
@@ -2073,8 +2082,14 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     private var moveStartBoardPos: Pair<Float, Float>? = null
     private var moveRawBoardPos: Pair<Float, Float>? = null
     private var lastSnapLock: Pair<Float?, Float?> = null to null
+    private data class CollectionUndoScope(
+        val boardId: String,
+        val sessionRef: java.lang.ref.WeakReference<CanvasSession>,
+        val boardEdits: ULong,
+    )
     private val collectionUndoStack = mutableListOf<ArtboardUndoNode>()
     private val collectionRedoStack = mutableListOf<ArtboardUndoNode>()
+    private val collectionUndoScopes = java.util.IdentityHashMap<ArtboardUndoNode, CollectionUndoScope>()
     private var sessionCanUndo = false
     private var sessionCanRedo = false
     private var inCollectionUndoOrRedo = false
@@ -4197,7 +4212,13 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 val dir = importFolder()
                 val read = runCatching { zipFile.inputStream().use { io.github.artcraftandroid.procraft.gallery.ArtworkFile.read(it, dir) } }
                 failure = read.exceptionOrNull()
-                (read.getOrNull() == true || importPackage(zipFile, dir)).also { if (!it) dir.deleteRecursively() }
+                val imported = read.getOrNull() == true || importPackage(zipFile, dir)
+                if (imported) {
+                    runCatching { extractArtboardsFromZip(zipFile, dir) }
+                } else {
+                    dir.deleteRecursively()
+                }
+                imported
             }
             if (!ok) logRefused(from, uri, zipFile, name, listOf("artworks of ours", "layered packages"), if (noRoom(fullBefore, failure)) "no room to keep it" else "neither read it${failure?.let { " ($it)" } ?: ""}")
             if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
@@ -4212,6 +4233,30 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * at the bottom), drawn on white at [PDF_DPI] (the long side kept within [PDF_MOST_SIDE]) and
      * fitted to the first page's size, with Page Assist on; a message says why if it can't be.
      */
+    /** Extracts `collection.json` and `boards/` from an imported `.procraft` / backup ZIP into [destDir]. */
+    private fun extractArtboardsFromZip(zipFile: File, destDir: File) {
+        val destCanon = destDir.canonicalFile
+        val buf = ByteArray(64 * 1024)
+        java.util.zip.ZipInputStream(java.io.BufferedInputStream(zipFile.inputStream(), 64 * 1024)).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                val name = entry.name.replace('\\', '/')
+                if (entry.isDirectory || name.contains("..") || name.startsWith("__MACOSX/")) continue
+                if (name != "collection.json" && !name.startsWith("boards/")) continue
+                val target = File(destCanon, name).canonicalFile
+                if (!target.path.startsWith(destCanon.path + File.separator)) continue
+                target.parentFile?.mkdirs()
+                java.io.BufferedOutputStream(target.outputStream(), buf.size).use { out ->
+                    while (true) {
+                        val n = zis.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun importPdf(uri: android.net.Uri, name: String?) {
         val app = getApplication<Application>()
         val fullBefore = io.github.artcraftandroid.procraft.core.storageFullWrites()
@@ -4545,6 +4590,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     private val openGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private var openingFolder: String? = null
     private val closingTidyLatches = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    private val attachedSessions = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+    private val sessionDetachLatches = java.util.concurrent.ConcurrentHashMap<Int, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    private val urgentTidyKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private var diskCacheConfigured = false
     val galleryFlights = androidx.compose.runtime.mutableStateListOf<GalleryZoom>()
@@ -4719,6 +4767,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         galleryFlights.remove(z)
         if (activeOpeningFlight == null) {
             canvasUiReveal = 1f
+            runCatching { io.github.artcraftandroid.procraft.core.setOpeningFlightActive(false) }
         }
         if (galleryFlights.isEmpty() && screen == Screen.GALLERY) {
             wideColorWindow = false
@@ -4789,6 +4838,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         }
 
         canvasUiReveal = 1f
+        if (activeOpeningFlight == null) {
+            runCatching { io.github.artcraftandroid.procraft.core.setOpeningFlightActive(false) }
+        }
 
         val s = session
         val dir = artworkDir
@@ -4797,6 +4849,12 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             s.detachProjection()
             closePluginPanel()
             val lapse = timeLapse
+            val sid = System.identityHashCode(s)
+            val detachLatch = if (sid in attachedSessions) {
+                kotlinx.coroutines.CompletableDeferred<Unit>().also { sessionDetachLatches[sid] = it }
+            } else {
+                null
+            }
             session = null
             artworkDir = null
             clearCollectionState()
@@ -4806,14 +4864,21 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             val key = dir?.path
             val latch = kotlinx.coroutines.CompletableDeferred<Unit>()
             if (key != null) closingTidyLatches[key] = latch
-            viewModelScope.launch(Dispatchers.IO) {
+            viewModelScope.launch {
                 try {
-                    // Tunggu beberapa frame agar backdrop solid galeri menutup hole SurfaceView sebelum Vulkan dilepas
-                    kotlinx.coroutines.delay(80L)
-                    runCatching { s.stopAutosave() }
-                    runCatching { s.releaseCanvas() }
-                    runCatching { lapse?.close() }
+                    if (detachLatch != null) {
+                        kotlinx.coroutines.withTimeoutOrNull(250L) { detachLatch.await() }
+                    } else {
+                        kotlinx.coroutines.delay(80L)
+                    }
+                    withContext(Dispatchers.IO) {
+                        runCatching { s.stopAutosave() }
+                        runCatching { s.releaseCanvas() }
+                        runCatching { lapse?.close() }
+                    }
                 } finally {
+                    if (detachLatch != null) sessionDetachLatches.remove(sid, detachLatch)
+                    if (key != null) urgentTidyKeys.remove(key)
                     latch.complete(Unit)
                     if (key != null) closingTidyLatches.remove(key, latch)
                 }
@@ -4945,6 +5010,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         galleryRefreshJob?.cancel()
         val myGen = openGeneration.incrementAndGet()
         val cell = thumbAt[a.dir.name]
+        if (cell != null) {
+            runCatching { io.github.artcraftandroid.procraft.core.setOpeningFlightActive(true) }
+        }
         opening = true
         openingFolder = a.dir.name
         openingTitle = a.name
@@ -5031,7 +5099,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
         viewModelScope.launch {
             // 75ms head-start debounce: 3D opening flight starts at 0ms, while instant spam-cancels never hit Rust/disk
-            kotlinx.coroutines.delay(50L)
+            kotlinx.coroutines.delay(16L)
             if (openGeneration.get() != myGen) return@launch
             if (!anyway && withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.openingEndedApp(a.dir.path) }) {
                 if (openGeneration.get() != myGen) return@launch
@@ -5043,7 +5111,10 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             }
             val opened = withContext(Dispatchers.IO) {
                 // Only wait if this exact same folder is still releasing its prior session
-                closingTidyLatches[a.dir.path]?.await()
+                if (closingTidyLatches.containsKey(a.dir.path)) {
+                    urgentTidyKeys.add(a.dir.path)
+                    closingTidyLatches[a.dir.path]?.await()
+                }
                 if (openGeneration.get() != myGen) return@withContext null
                 openIoMutex.withLock {
                     if (openGeneration.get() != myGen) {
@@ -5054,6 +5125,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                             val manifest = CanvasCollectionStore.load(a.dir, a.width, a.height)
                             val targetBoard = manifest.boards.firstOrNull { it.id == manifest.activeId } ?: manifest.boards.first()
                             val openTargetDir = targetBoard.resolveDir(a.dir)
+                            val tOpen0 = android.os.SystemClock.elapsedRealtime()
                             val sess = CanvasSession.open(openTargetDir.path)
                             if (openGeneration.get() != myGen) {
                                 runCatching { sess.stopAutosave() }
@@ -5061,7 +5133,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                                 return@runCatching null
                             }
                             val tOpenDone = android.os.SystemClock.elapsedRealtime()
-                            AppLog.w("open_perf", "session open ok: ${a.dir.name} at +${tOpenDone}ms")
+                            AppLog.w("open_perf", "session open ok: ${a.dir.name} in ${tOpenDone - tOpen0}ms at +${tOpenDone}ms")
                             // Run preloadCanvas in parallel with loadBrushes, then join on IO so attachWindow() NEVER stalls the 120Hz flight!
                             val preloadJob = viewModelScope.launch(Dispatchers.IO) {
                                 if (openGeneration.get() == myGen) {
@@ -5525,11 +5597,13 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         leaving = true
         closingSaves.incrementAndGet()
         viewModelScope.launch {
-            val (outcome, capturedPic) = try {
+            val tClose0 = android.os.SystemClock.elapsedRealtime()
+            val (outcome, capturedPic, savedOnTidy) = try {
                 withContext(Dispatchers.IO) {
-                    val out = s.saveToLeave(dir.path)
-                    val pic = if (out is io.github.artcraftandroid.procraft.core.Leaving.Left || out is io.github.artcraftandroid.procraft.core.Leaving.Lost) {
-                        runCatching {
+                    val dirty = runCatching { s.hasUnsavedEdits(dir.path) }.getOrDefault(true)
+                    val tChk = android.os.SystemClock.elapsedRealtime()
+                    if (!dirty) {
+                        val pic = runCatching {
                             s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
                                 val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(
                                     Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888),
@@ -5538,10 +5612,30 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                                 bitmap.asImageBitmap()
                             }
                         }.getOrNull()
+                        val tDone = android.os.SystemClock.elapsedRealtime()
+                        AppLog.w("open_perf", "close_prep clean chk=${tChk - tClose0}ms thumb=${tDone - tChk}ms total=${tDone - tClose0}ms")
+                        val leftOut: io.github.artcraftandroid.procraft.core.Leaving = io.github.artcraftandroid.procraft.core.Leaving.Left
+                        Triple(leftOut, pic, true)
                     } else {
-                        null
+                        val out = s.saveToLeave(dir.path)
+                        val tSave = android.os.SystemClock.elapsedRealtime()
+                        val pic = if (out is io.github.artcraftandroid.procraft.core.Leaving.Left || out is io.github.artcraftandroid.procraft.core.Leaving.Lost) {
+                            runCatching {
+                                s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
+                                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(
+                                        Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888),
+                                    )
+                                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                                    bitmap.asImageBitmap()
+                                }
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        val tDone = android.os.SystemClock.elapsedRealtime()
+                        AppLog.w("open_perf", "close_prep dirty chk=${tChk - tClose0}ms save=${tSave - tChk}ms thumb=${tDone - tSave}ms total=${tDone - tClose0}ms")
+                        Triple(out, pic, false)
                     }
-                    out to pic
                 }
             } finally {
                 closingSaves.decrementAndGet()
@@ -5552,7 +5646,14 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 is io.github.artcraftandroid.procraft.core.Leaving.Left -> {
                     told(Result.success(true))
                     val galleryLeaveDir = collectionRootDir ?: dir
-                    leave(s, galleryLeaveDir, saved = true, then, preCapturedPicture = capturedPic)
+                    leave(
+                        s,
+                        galleryLeaveDir,
+                        saved = true,
+                        then,
+                        preCapturedPicture = capturedPic,
+                        saveDirOnTidy = if (savedOnTidy) dir else null,
+                    )
                 }
                 is io.github.artcraftandroid.procraft.core.Leaving.Stays -> {
                     // still open: its time counts again, and the person chooses
@@ -5594,6 +5695,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         saved: Boolean,
         then: (() -> Unit)?,
         preCapturedPicture: ImageBitmap? = null,
+        saveDirOnTidy: File? = null,
     ) {
         strokeSound.follow(null, false)
         s.detachProjection()
@@ -5685,6 +5787,12 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             // a plugin's panel goes with the artwork it was open over
             closePluginPanel()
             val lapse = timeLapse
+            val sid = System.identityHashCode(s)
+            val detachLatch = if (sid in attachedSessions) {
+                kotlinx.coroutines.CompletableDeferred<Unit>().also { sessionDetachLatches[sid] = it }
+            } else {
+                null
+            }
             session = null
             if (closeZoom == null) wideColorWindow = false
             artworkDir = null
@@ -5709,23 +5817,49 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                             val key = dir?.path
                             val latch = kotlinx.coroutines.CompletableDeferred<Unit>()
                             if (key != null) closingTidyLatches[key] = latch
-                            withContext(Dispatchers.IO) {
-                                try {
+                            try {
+                                // Pastikan surfaceDestroyed() -> detachWindow() di main thread selesai dulu
+                                // sebelum tidy mengambil shared.lock() (hindari freeze 400-500ms di Frame 0 close).
+                                if (detachLatch != null) {
+                                    kotlinx.coroutines.withTimeoutOrNull(250L) { detachLatch.await() }
+                                }
+                                // Tunda kerjaan GPU/IO berat (saveToLeave / ensure_caches / releaseCanvas) sampai
+                                // animasi tutup selesai agar tidak berebut GPU, kecuali project ini langsung dibuka lagi.
+                                if (closeZoom != null) {
+                                    val waitStart = android.os.SystemClock.elapsedRealtime()
+                                    while (
+                                        closeZoom in galleryFlights &&
+                                        (key == null || key !in urgentTidyKeys) &&
+                                        android.os.SystemClock.elapsedRealtime() - waitStart < 850L
+                                    ) {
+                                        kotlinx.coroutines.delay(20L)
+                                    }
+                                }
+                                withContext(Dispatchers.IO) {
+                                    val reopenedImmediately = key != null && key in urgentTidyKeys
+                                    if (saveDirOnTidy != null && !reopenedImmediately) {
+                                        runCatching { s.saveToLeave(saveDirOnTidy.path) }
+                                    }
                                     // (saved: its autosave ended already; left without saving: it ends now)
                                     s.stopAutosave()
                                     // its memory free at once, not when the object is collected
                                     s.releaseCanvas()
+                                    // Bebaskan reopen latch segera setelah sesi lama dilepas, sebelum proses video time-lapse
+                                    latch.complete(Unit)
+                                    if (key != null) closingTidyLatches.remove(key, latch)
                                     // the frames it recorded made into one more video, their pictures then gone, as
                                     // the artwork file keeps a time-lapse
                                     lapse?.let {
                                         if (saved) runCatching { it.forPackage() }
                                         it.close()
                                     }
-                                } finally {
-                                    latch.complete(Unit)
-                                    if (key != null) closingTidyLatches.remove(key, latch)
+                                    // Preview cache sudah ditulis langsung saat save_into(); hindari offscreen Vulkan canvas ganda (OOM)
                                 }
-                                // Preview cache sudah ditulis langsung saat save_into(); hindari offscreen Vulkan canvas ganda (OOM)
+                            } finally {
+                                if (detachLatch != null) sessionDetachLatches.remove(sid, detachLatch)
+                                if (key != null) urgentTidyKeys.remove(key)
+                                latch.complete(Unit)
+                                if (key != null) closingTidyLatches.remove(key, latch)
                             }
                         },
                     )
@@ -8171,14 +8305,39 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
      * The eyedropper over a window's [picture] at its point ([px], [py]) (a window pixel spanning
      * [per] of its pixels), the finger (or the [pen]) at window point [at]: the colour there and what is around it.
      */
-    fun pickReference(picture: ImageBitmap, px: Float, py: Float, per: Float, at: Offset, pen: Boolean = false) {
+    fun pickReference(
+        picture: ImageBitmap,
+        px: Float,
+        py: Float,
+        per: Float,
+        at: Offset,
+        pen: Boolean = false,
+        rotationRad: Float = 0f,
+    ) {
         val bitmap = picture.asAndroidBitmap()
         val x = px.toInt().coerceIn(0, bitmap.width - 1)
         val y = py.toInt().coerceIn(0, bitmap.height - 1)
         val rgb = bitmap[x, y] and 0xFFFFFF
-        // as much of the picture as the loupe's window shows, around the point
-        val n = (PICK_WINDOW_DP * density * per).roundToInt().coerceIn(1, minOf(bitmap.width, bitmap.height))
-        val around = Bitmap.createBitmap(bitmap, (x - n / 2).coerceIn(0, bitmap.width - n), (y - n / 2).coerceIn(0, bitmap.height - n), n, n)
+        // Render rotated & exact-centered neighborhood around (px, py) so the loupe matches screen orientation
+        val span = (PICK_WINDOW_DP * density * per).coerceAtLeast(1f)
+        val outSide = (PICK_WINDOW_DP * density * 2.4f).roundToInt().coerceIn(96, 224)
+        val around = Bitmap.createBitmap(outSide, outSide, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(around)
+        canvas.drawColor(if (io.github.artcraftandroid.procraft.ui.Pc.light) 0xFFF0F0F0.toInt() else 0xFF333333.toInt())
+        val matrix = android.graphics.Matrix().apply {
+            postTranslate(-px, -py)
+            val scale = outSide.toFloat() / span
+            postScale(scale, scale)
+            if (rotationRad != 0f) {
+                postRotate(Math.toDegrees(rotationRad.toDouble()).toFloat())
+            }
+            postTranslate(outSide * 0.5f, outSide * 0.5f)
+        }
+        val paint = android.graphics.Paint().apply {
+            isFilterBitmap = span >= outSide
+            isAntiAlias = false
+        }
+        canvas.drawBitmap(bitmap, matrix, paint)
         picking = PickState(at.x, at.y, around.asImageBitmap(), rgb, fromReference = true, lift = loupeLift(pen))
     }
 
@@ -8516,26 +8675,94 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (textInfo == null) return
         val generation = ++textGeneration
         val before = textJob
-        textJob = viewModelScope.launch(Dispatchers.Main.immediate) {
+        textJob = viewModelScope.launch(Dispatchers.Default) {
             before?.join()
-            if (generation == textGeneration) {
+            if (generation == textGeneration && session === s) {
                 val info = s.info()
                 TextRenderer.drawInto(s, info.width.toInt(), info.height.toInt())
             }
         }
     }
 
+    /** True while the user is actively dragging the text box (rendered at 120Hz in Compose, baked on lift). */
+    var textDragging by mutableStateOf(false)
+        private set
+    var textCanvasSize by mutableStateOf(0 to 0)
+        private set
+    private var textDragToken = 0
+
+    fun beginTextDrag() {
+        val s = session ?: return
+        val info = textInfo ?: return
+        textDragToken++
+        val dim = s.info()
+        val cw = dim.width.toInt().coerceAtLeast(1)
+        val ch = dim.height.toInt().coerceAtLeast(1)
+        textCanvasSize = cw to ch
+        TextRenderer.previewBitmapFor(info)
+        textDragging = true
+        val generation = ++textGeneration
+        val before = textJob
+        textJob = viewModelScope.launch(Dispatchers.Default) {
+            before?.join()
+            if (generation == textGeneration && session === s) {
+                TextRenderer.clearInSession(s, cw, ch, info)
+            }
+        }
+    }
+
+    fun endTextDrag() {
+        if (!textDragging) return
+        val s = session ?: run {
+            textDragging = false
+            return
+        }
+        val cur = textInfo ?: run {
+            textDragging = false
+            return
+        }
+        val myToken = textDragToken
+        val synced = s.setText(cur) ?: cur
+        textInfo = synced
+        val generation = ++textGeneration
+        val before = textJob
+        textJob = viewModelScope.launch(Dispatchers.Default) {
+            before?.join()
+            if (generation == textGeneration && session === s) {
+                val info = s.info()
+                TextRenderer.drawInto(s, info.width.toInt(), info.height.toInt())
+                kotlinx.coroutines.delay(20L)
+            }
+            withContext(Dispatchers.Main) {
+                if (textDragToken == myToken) {
+                    textDragging = false
+                }
+            }
+        }
+    }
+
     /** Ends editing text: [keep] makes it one undo step, otherwise it goes back. */
     fun endText(keep: Boolean) {
-        TextRenderer.resetCache()
         val s = session ?: return
-        if (textInfo == null) return
+        val cur = textInfo ?: return
+        val wasDragging = textDragging
+        textDragToken++
+        textDragging = false
         val job = textJob
         textInfo = null
         textStyleOpen = true
         viewModelScope.launch {
-            // the last drawing lands first
-            job?.join()
+            if (keep && wasDragging) {
+                s.setText(cur)
+                withContext(Dispatchers.Default) {
+                    job?.join()
+                    val dim = s.info()
+                    TextRenderer.drawInto(s, dim.width.toInt(), dim.height.toInt())
+                }
+            } else {
+                job?.join()
+            }
+            TextRenderer.resetCache()
             s.textEnd(keep)
             refresh()
             if (layersShown) refreshThumbnails()
@@ -8546,6 +8773,11 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     fun moveText(from: Offset, to: Offset) {
         val a = windowToCanvas(from) ?: return
         val b = windowToCanvas(to) ?: return
+        if (textDragging) {
+            val cur = textInfo ?: return
+            textInfo = cur.copy(x = cur.x + b.x - a.x, y = cur.y + b.y - a.y)
+            return
+        }
         changeText { it.copy(x = it.x + b.x - a.x, y = it.y + b.y - a.y) }
     }
 
@@ -8624,6 +8856,16 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             adjustment != null -> session?.whyNotAdjusted(adjustment)
             copy || cut -> session?.whyNotCopied(cut)
             else -> session?.whyBlocked()
+        }
+        if (asked == io.github.artcraftandroid.procraft.core.Blocked.GROUP
+            && adjustment != null
+            && adjustment != Adjustment.LIQUIFY
+            && adjustment != Adjustment.CLONE
+            && adjustment != Adjustment.PLUGIN
+            && current.kind == LayerType.GROUP
+            && layers.none { it.picked }
+        ) {
+            return true
         }
         // Liquify's alert is about the layer chosen whose alpha is locked
         val l = if (asked == io.github.artcraftandroid.procraft.core.Blocked.ALPHA_LOCKED) {
@@ -9772,9 +10014,15 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         private set
 
     private fun readStudioAbout() {
-        val a = session?.studioAbout() ?: return
-        val picture = { png: ByteArray? -> png?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-        studioAbout = BrushAbout(a.author, picture(a.picture), picture(a.signature), a.resetMade)
+        val s = session ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val a = runCatching { s.studioAbout() }.getOrNull() ?: return@launch
+            val picture = { png: ByteArray? -> png?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
+            val built = BrushAbout(a.author, picture(a.picture), picture(a.signature), a.resetMade)
+            withContext(Dispatchers.Main) {
+                if (session === s) studioAbout = built
+            }
+        }
     }
 
     /** Sets the studio's brush aside as it is now, for resetting it to go back to. */
@@ -10914,7 +11162,11 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 if (thresholdColorTarget == 1) setThreshold(c1r = r, c1g = g, c1b = b)
                 else setThreshold(c2r = r, c2g = g, c2b = b)
             }
-            else -> Unit
+            else -> {
+                if (fxColorTarget in 0..3 && adjustment != null) {
+                    setFxColor(fxColorTarget, r, g, b)
+                }
+            }
         }
         if (colorNames) nameColorSoon()
         // recoloring, the area under the reticle takes the new colour
@@ -10980,6 +11232,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             panel = Panel.NONE
         }
         bottomTopPanel = BottomTopPanel.NONE
+        panelFading = false
         panel = if (panel == p) Panel.NONE else p
         if (layersShown) refreshThumbnails()
         if (p == Panel.BRUSHES && panel == Panel.BRUSHES) libraryOpens()
@@ -11027,6 +11280,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     }
 
     fun closePanels() {
+        panelFading = false
         panel = Panel.NONE
         bottomTopPanel = BottomTopPanel.NONE
         swipedBrush = null
@@ -11039,7 +11293,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     /** Closes the open panel by fading it away, as picking something that takes the screen does. */
     fun fadePanels() {
-        if (panel != Panel.NONE) panelFading = true
+        if (panel != Panel.NONE && panel != Panel.ADJUSTMENTS) panelFading = true else panelFading = false
         panel = Panel.NONE
     }
 
@@ -11062,7 +11316,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         }
         if (!recoloring && tryUndoCollectionAction()) return
         // recoloring, the core takes the fill under the reticle back first (after the fills queued)
-        val could = sessionCanUndo
+        val could = session?.let { runCatching { it.info().canUndo }.getOrDefault(false) } == true || sessionCanUndo
         inCollectionUndoOrRedo = true
         val name = try {
             session?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
@@ -11074,9 +11328,6 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (syncActiveBoardSizeFromSession(persist = true)) {
                 refreshActiveBoardThumb()
             }
-        } else if (!recoloring && collectionUndoStack.isNotEmpty()) {
-            forceUndoCollectionAction()
-            return
         }
         if (could || name != null) session?.stepNotice(true, name)?.let { showNotice(it) }
         // a freehand selection being drawn: the core took its last stretch or point back; a kept
@@ -11160,7 +11411,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         textInfo = null
         textStyleOpen = true
         if (!editing && !recoloring && tryRedoCollectionAction()) return
-        val could = sessionCanRedo
+        val could = session?.let { runCatching { it.info().canRedo }.getOrDefault(false) } == true || sessionCanRedo
         // a text edit redone is edited again
         val text = if (!editing) session?.textRedoLayer() else null
         // recoloring, the core steps the open fill aside and makes it again over what comes back
@@ -11175,11 +11426,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             if (syncActiveBoardSizeFromSession(persist = true)) {
                 refreshActiveBoardThumb()
             }
-        } else if (!editing && !recoloring && collectionRedoStack.isNotEmpty()) {
-            forceRedoCollectionAction()
-            return
         }
-        if (could) session?.stepNotice(false, name)?.let { showNotice(it) }
+        if (could || name != null) session?.stepNotice(false, name)?.let { showNotice(it) }
         if (selecting) freehandChanged()
         followSavedSelections()
         followQuickShape()
@@ -11222,6 +11470,12 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         cameraLensBlurAdjust = a.cameraLensBlur.let { if (it.size >= 4) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f) }
         tritoneAdjust = a.tritone.let { if (it.size >= 9) it.toFloatArray() else floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f) }
         vibranceAdjust = a.vibrance
+        fxAdjust = a.fxParams.let { if (it.size >= 8) it.toFloatArray() else FloatArray(8) { 0.5f } }
+        fxColors = a.fxColors.let { if (it.size >= 12) it.toFloatArray() else FloatArray(12) { 1f } }
+        if (a.adjustment == null) {
+            fxColorTarget = -1
+            fxEyedropperSlot = null
+        }
         balanceTone = a.balanceTone.toInt()
         balance = a.balance
         curveChannel = a.curveChannel.toInt()
@@ -11267,11 +11521,13 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (!currentTakesChanges(adjustment = a)) return
         switchModes(ModeButton.Adjustment)
         // the list fades away rather than going at once
-        if (panel == Panel.ADJUSTMENTS) panelFading = true
+        if (panel == Panel.ADJUSTMENTS) panelFading = false
         panel = Panel.NONE
         if (!s.adjustmentStart(a)) return
         adjustModesOpen = false
         liquifyPopup = 0
+        fxColorTarget = -1
+        fxEyedropperSlot = null
         readAdjust()
         // cloning paints with the brush: its sliders show
         if (a == Adjustment.CLONE) readSliders()
@@ -11285,7 +11541,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val s = session ?: return
         if (!currentTakesChanges()) return
         switchModes(ModeButton.Adjustment)
-        if (panel == Panel.ADJUSTMENTS) panelFading = true
+        if (panel == Panel.ADJUSTMENTS) panelFading = false
         panel = Panel.NONE
         val dir = artworkDir?.path
         viewModelScope.launch {
@@ -11338,6 +11594,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         session?.adjustmentEnd(commit)
         if (commit) showDone(tr("Adjustment applied"))
         adjustModesOpen = false
+        fxColorTarget = -1
+        fxEyedropperSlot = null
+        panelFading = false
         if (panel == Panel.COLOR) {
             panel = Panel.NONE
         }
@@ -11558,15 +11817,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     // the menu a tap on the canvas opens during an adjustment
 
     /** Keeps what the adjustment did as one undo step and starts it again from there. */
-    fun applyAdjustment() {
-        if (adjustment == null) return
-        adjustMenuAt = null
-        session?.adjustmentApply()
-        showDone(tr("Adjustment applied"))
-        readAdjust()
-        refresh()
-        if (layersShown) refreshThumbnails()
-    }
+    fun applyAdjustment() = endAdjustment(true)
 
     /** Takes back the adjustment's changes, or with none, the last one kept. */
     fun undoAdjustment() {
@@ -11810,6 +12061,36 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         session?.adjustmentVibrance(amount)
         readAdjust()
     }
+    fun setFxParam(index: Int, value: Float) {
+        val i = index.coerceIn(0, 7)
+        val v = value.coerceIn(0f, 1f)
+        val next = fxAdjust.copyOf()
+        next[i] = v
+        fxAdjust = next
+        dispatchAdjustSlider { it.adjustmentFxParam(i.toUInt(), v) }
+    }
+    fun setFxColor(slot: Int, r: Float, g: Float, b: Float) {
+        val s = slot.coerceIn(0, 3)
+        val rr = r.coerceIn(0f, 1f)
+        val gg = g.coerceIn(0f, 1f)
+        val bb = b.coerceIn(0f, 1f)
+        val next = fxColors.copyOf()
+        next[s * 3] = rr
+        next[s * 3 + 1] = gg
+        next[s * 3 + 2] = bb
+        fxColors = next
+        dispatchAdjustSlider { it.adjustmentFxColor(s.toUInt(), rr, gg, bb) }
+    }
+    fun toggleFxEyedropper(slot: Int) {
+        if (fxEyedropperSlot == slot) {
+            fxEyedropperSlot = null
+            cancelPick()
+        } else {
+            fxColorTarget = slot
+            fxEyedropperSlot = slot
+            showNotice(tr("Touch canvas to pick color"))
+        }
+    }
 
 
 
@@ -11853,6 +12134,219 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         closePanels()
         partsSeparationLayerId = layerId
         updatePartsPreview(0.25f, 16)
+    }
+
+    fun readLayerBitmapForAi(layerId: ULong): Pair<android.graphics.Bitmap, IntArray>? {
+        val s = session ?: return null
+        val data = s.readLayerPixels(layerId) ?: return null
+        val w = data.width.toInt()
+        val h = data.height.toInt()
+        if (w <= 0 || h <= 0 || data.rgba.size < w * h * 4) return null
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(data.rgba))
+        return bmp to intArrayOf(data.x, data.y, w, h)
+    }
+
+    fun applyRemoveBackgroundCutout(layerId: ULong, x: Int, y: Int, cutout: android.graphics.Bitmap) {
+        val s = session ?: return
+        val w = cutout.width
+        val h = cutout.height
+        val buf = java.nio.ByteBuffer.allocate(w * h * 4)
+        cutout.copyPixelsToBuffer(buf)
+        val ok = s.applyLayerCutout(layerId, x, y, w.toUInt(), h.toUInt(), buf.array())
+        if (ok) {
+            refresh()
+            refreshThumbnails()
+            showDone(tr("Background removed"))
+        } else {
+            showNotice(tr("Could not apply cutout"), warning = true)
+        }
+    }
+
+    fun openCanvasAiUpscale() {
+        closePanels()
+        aiUpscaleTarget = AiUpscaleTarget.NewArtboard
+    }
+
+    fun openLayerAiEnhance(layerId: ULong) {
+        closePanels()
+        aiUpscaleTarget = AiUpscaleTarget.SingleLayer(layerId)
+    }
+
+    suspend fun readCompositeBitmapForAi(): android.graphics.Bitmap? {
+        val png = exportImage(jpeg = false) ?: return null
+        return withContext(Dispatchers.IO) {
+            android.graphics.BitmapFactory.decodeFile(png.absolutePath)
+        }
+    }
+
+    fun canvasDimensions(): Pair<Int, Int> {
+        val info = session?.info() ?: return 0 to 0
+        return info.width.toInt().coerceAtLeast(1) to info.height.toInt().coerceAtLeast(1)
+    }
+
+    /** Creates a brand-new Artboard beside the active board with the exact upscaled canvas size & raised DPI. */
+    fun createArtboardFromUpscaledBitmap(upscaled: android.graphics.Bitmap, tag: String) {
+        val root = collectionRootDir ?: artworkDir ?: return
+        val s = session ?: return
+        if (collectionSwitching) return
+        val info = s.info()
+        val origW = info.width.toInt().coerceAtLeast(1)
+        val origH = info.height.toInt().coerceAtLeast(1)
+        val origDpi = canvasDpi()
+        val upW = upscaled.width.coerceAtLeast(1)
+        val upH = upscaled.height.coerceAtLeast(1)
+        val scaleRatio = (upW.toFloat() / origW.toFloat()).coerceAtLeast(1f)
+        val upDpi = (origDpi * scaleRatio).coerceAtLeast(origDpi)
+
+        if (collectionBoards.isEmpty()) {
+            collectionRootDir = root
+            collectionBoards = listOf(CollectionBoard("main", "Canvas 1", "", 0f, 0f, origW, origH))
+            activeBoardId = "main"
+        }
+        val active = collectionBoards.firstOrNull { it.id == activeBoardId } ?: collectionBoards.first()
+        val (nx, ny) = CanvasCollectionStore.placeNextTo(active, collectionBoards, upW, upH)
+        val newId = "board_${System.currentTimeMillis()}"
+        val newRel = "boards/$newId"
+        val newBoard = CollectionBoard(
+            id = newId,
+            name = "${active.name} ($tag)",
+            relDir = newRel,
+            x = nx,
+            y = ny,
+            width = upW,
+            height = upH,
+        )
+        collectionSwitching = true
+        val activeDir = active.resolveDir(root)
+        val rgba = java.nio.ByteBuffer.allocate(upW * upH * 4).also { upscaled.copyPixelsToBuffer(it) }.array()
+        viewModelScope.launch {
+            try {
+                val (activePic, newPic, ok) = withContext(Dispatchers.IO) {
+                    val curPic = captureSessionThumb(s)
+                    runCatching { s.save(activeDir.path) }
+                    val newDir = newBoard.resolveDir(root)
+                    newDir.mkdirs()
+                    val made = CanvasSession(upW.toUInt(), upH.toUInt()).also {
+                        it.madeWithScreenTurned(screenTurns().toUInt())
+                        it.setNewProfile(io.github.artcraftandroid.procraft.gallery.CanvasPreset.P3)
+                        it.setDpi(upDpi)
+                        loadBrushes(it)
+                    }
+                    val written = made.replaceFirstLayerPixels(upW.toUInt(), upH.toUInt(), rgba)
+                    runCatching { made.save(newDir.path) }
+                    val np = captureSessionThumb(made)
+                    runCatching { made.releaseCanvas() }
+                    Triple(curPic, np, written)
+                }
+                if (session !== s) return@launch
+                if (!ok) {
+                    showNotice(tr("Could not create upscaled artboard"), warning = true)
+                    return@launch
+                }
+                if (activePic != null) collectionThumbs[active.id] = activePic
+                if (newPic != null) collectionThumbs[newBoard.id] = newPic
+                val updated = collectionBoards + newBoard
+                collectionBoards = updated
+                pushCollectionUndo(ArtboardOp.Add(newBoard, trashDirName = "ai_${newBoard.id}", label = tr("AI Upscale Artboard")))
+                withContext(Dispatchers.IO) { CanvasCollectionStore.save(root, updated, active.id, collectionFlows) }
+                fitAllCollectionBoards()
+                showDone(tr("Created ${newBoard.name} (${upW}×${upH})"))
+            } finally {
+                collectionSwitching = false
+                syncCollectionUndoFlags()
+            }
+        }
+    }
+
+    /** Places an enhanced single-layer bitmap onto a brand-new Artboard at its exact relative position. */
+    fun createArtboardFromLayerBitmap(
+        origX: Int,
+        origY: Int,
+        scaleFactor: Float,
+        enhanced: android.graphics.Bitmap,
+        tag: String,
+    ) {
+        val s = session ?: return
+        val info = s.info()
+        val origW = info.width.toInt().coerceAtLeast(1)
+        val origH = info.height.toInt().coerceAtLeast(1)
+        val effScale = scaleFactor.coerceAtLeast(1f)
+        val dstW = (origW * effScale).roundToInt().coerceAtLeast(enhanced.width)
+        val dstH = (origH * effScale).roundToInt().coerceAtLeast(enhanced.height)
+        val dx = (origX * effScale).roundToInt()
+        val dy = (origY * effScale).roundToInt()
+        if (dx == 0 && dy == 0 && enhanced.width == dstW && enhanced.height == dstH) {
+            createArtboardFromUpscaledBitmap(enhanced, tag)
+            return
+        }
+        val composed = android.graphics.Bitmap.createBitmap(dstW, dstH, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(composed).drawBitmap(enhanced, dx.toFloat(), dy.toFloat(), null)
+        createArtboardFromUpscaledBitmap(composed, tag)
+        composed.recycle()
+    }
+
+    /** Applies an enhanced full-canvas bitmap as a new top layer on the active artboard. */
+    fun applyCanvasAiEnhance(
+        scaleFactor: Float,
+        enhanced: android.graphics.Bitmap,
+        tag: String,
+    ): Boolean {
+        val topId = layers.firstOrNull { it.kind != LayerType.MASK }?.id ?: layers.firstOrNull()?.id ?: return false
+        return applyLayerAiEnhance(topId, 0, 0, scaleFactor, enhanced, tag)
+    }
+
+    /**
+     * Per-layer AI Enhance: raises canvas pixel grid & DPI proportionally (keeping physical size & all layers
+     * aligned) and inserts the enhanced bitmap as a new layer right above the original layer.
+     */
+    fun applyLayerAiEnhance(
+        layerId: ULong,
+        origX: Int,
+        origY: Int,
+        scaleFactor: Float,
+        enhanced: android.graphics.Bitmap,
+        tag: String,
+    ): Boolean {
+        val s = session ?: return false
+        val info = s.info()
+        val origW = info.width.toInt().coerceAtLeast(1)
+        val origH = info.height.toInt().coerceAtLeast(1)
+        val origDpi = canvasDpi()
+
+        var effScaleX = 1f
+        var effScaleY = 1f
+        if (scaleFactor > 1.01f) {
+            val newW = (origW * scaleFactor).roundToInt().coerceAtLeast(origW)
+            val newH = (origH * scaleFactor).roundToInt().coerceAtLeast(origH)
+            val resized = s.cropCanvas(0f, 0f, origW.toFloat(), origH.toFloat(), 0f, true, newW.toUInt(), newH.toUInt())
+            if (!resized) {
+                showNotice(s.takeFailure() ?: tr("Could not increase canvas DPI for AI Enhance"), warning = true)
+                return false
+            }
+            effScaleX = newW.toFloat() / origW.toFloat()
+            effScaleY = newH.toFloat() / origH.toFloat()
+            s.setDpi(origDpi * effScaleX)
+            syncActiveBoardSizeFromSession(s, persist = true)
+        }
+
+        val nx = (origX * effScaleX).roundToInt()
+        val ny = (origY * effScaleY).roundToInt()
+        val bw = enhanced.width.coerceAtLeast(1)
+        val bh = enhanced.height.coerceAtLeast(1)
+        val rgba = java.nio.ByteBuffer.allocate(bw * bh * 4).also { enhanced.copyPixelsToBuffer(it) }.array()
+        val ok = s.addEnhancedLayerAbove(layerId, nx, ny, bw.toUInt(), bh.toUInt(), rgba, tag)
+        if (ok) {
+            thumbnails.clear()
+            thumbnailVersions.clear()
+            refresh()
+            refreshView()
+            refreshThumbnails()
+            showDone(tr("AI Enhanced layer added ($tag)"))
+        } else {
+            showNotice(tr("Could not add enhanced layer"), warning = true)
+        }
+        return ok
     }
 
     fun closePartsSeparation() {
@@ -12224,9 +12718,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             val info = s.info()
             withContext(Dispatchers.Main) {
                 sessionCanUndo = info.canUndo
-                canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
                 sessionCanRedo = info.canRedo
-                canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+                canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
                 refreshReference()
                 recordFrame()
             }
@@ -12796,6 +13290,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         lastSnapLock = null to null
         collectionUndoStack.clear()
         collectionRedoStack.clear()
+        collectionUndoScopes.clear()
         pendingBoardView = null
         pendingFitAllOnAttach = false
         syncCollectionUndoFlags()
@@ -12824,6 +13319,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         lastSnapLock = null to null
         collectionUndoStack.clear()
         collectionRedoStack.clear()
+        collectionUndoScopes.clear()
         pendingBoardView = null
         pendingFitAllOnAttach = false
         syncCollectionUndoFlags()
@@ -12878,16 +13374,52 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         return true
     }
 
+    private fun anchorCollectionNode(
+        node: ArtboardUndoNode,
+        boardId: String = activeBoardId,
+        s: CanvasSession? = session,
+    ) {
+        if (s == null) {
+            collectionUndoScopes.remove(node)
+            return
+        }
+        val edits = runCatching { s.edits() }.getOrNull() ?: return
+        collectionUndoScopes[node] = CollectionUndoScope(
+            boardId = boardId,
+            sessionRef = java.lang.ref.WeakReference(s),
+            boardEdits = edits,
+        )
+    }
+
+    private fun topCollectionUndoAppliesToFocus(): Boolean {
+        val s = session ?: return false
+        val top = collectionUndoStack.lastOrNull() ?: return false
+        val scope = collectionUndoScopes[top] ?: return false
+        if (scope.boardId != activeBoardId || scope.sessionRef.get() !== s) return false
+        return runCatching { s.edits() }.getOrNull() == scope.boardEdits
+    }
+
+    private fun topCollectionRedoAppliesToFocus(): Boolean {
+        val s = session ?: return false
+        val top = collectionRedoStack.lastOrNull() ?: return false
+        val scope = collectionUndoScopes[top] ?: return false
+        if (scope.boardId != activeBoardId || scope.sessionRef.get() !== s) return false
+        return runCatching { s.edits() }.getOrNull() == scope.boardEdits
+    }
+
     private fun syncCollectionUndoFlags() {
-        canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
-        canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+        canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
+        canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
     }
 
     private fun pushCollectionUndo(op: ArtboardOp) {
         discardCollectionRedoStack()
-        collectionUndoStack.add(ArtboardUndoNode(op = op, canvasEditsAfter = 0, canvasEditsBefore = 0))
+        val node = ArtboardUndoNode(op = op, canvasEditsAfter = 0, canvasEditsBefore = 0)
+        collectionUndoStack.add(node)
+        anchorCollectionNode(node)
         if (collectionUndoStack.size > 40) {
             val dropped = collectionUndoStack.removeAt(0)
+            collectionUndoScopes.remove(dropped)
             cleanupOpTrash(dropped.op)
         }
         syncCollectionUndoFlags()
@@ -12897,6 +13429,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (collectionRedoStack.isEmpty()) return
         val dropped = collectionRedoStack.toList()
         collectionRedoStack.clear()
+        for (node in dropped) collectionUndoScopes.remove(node)
         val root = collectionRootDir
         if (root != null) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -12917,39 +13450,23 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     private fun trackCanvasEditForCollectionUndo(visualChanged: Boolean) {
         if (collectionSwitching || inCollectionUndoOrRedo || session == null) return
-        if (visualChanged) {
-            if (collectionRedoStack.isNotEmpty()) {
-                discardCollectionRedoStack()
-            }
-            collectionUndoStack.lastOrNull()?.let { it.canvasEditsAfter++ }
+        if (visualChanged && topCollectionRedoAppliesToFocus()) {
+            discardCollectionRedoStack()
         }
         syncCollectionUndoFlags()
     }
 
     private fun onRustStepUndone() {
-        val topUndo = collectionUndoStack.lastOrNull()
-        if (topUndo != null && topUndo.canvasEditsAfter > 0) {
-            topUndo.canvasEditsAfter--
-        } else {
-            collectionRedoStack.lastOrNull()?.let { it.canvasEditsBefore++ }
-        }
         syncCollectionUndoFlags()
     }
 
     private fun onRustStepRedone() {
-        val topRedo = collectionRedoStack.lastOrNull()
-        if (topRedo != null && topRedo.canvasEditsBefore > 0) {
-            topRedo.canvasEditsBefore--
-        } else {
-            collectionUndoStack.lastOrNull()?.let { it.canvasEditsAfter++ }
-        }
         syncCollectionUndoFlags()
     }
 
     private fun tryUndoCollectionAction(): Boolean {
         if (collectionSwitching) return true
-        val top = collectionUndoStack.lastOrNull() ?: return false
-        if (top.canvasEditsAfter > 0 && sessionCanUndo) return false
+        if (!topCollectionUndoAppliesToFocus()) return false
         forceUndoCollectionAction()
         return true
     }
@@ -12959,14 +13476,14 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         node.canvasEditsAfter = 0
         node.canvasEditsBefore = 0
         collectionRedoStack.add(node)
+        anchorCollectionNode(node)
         syncCollectionUndoFlags()
         applyCollectionUndo(node.op)
     }
 
     private fun tryRedoCollectionAction(): Boolean {
         if (collectionSwitching) return true
-        val top = collectionRedoStack.lastOrNull() ?: return false
-        if (top.canvasEditsBefore > 0 && sessionCanRedo) return false
+        if (!topCollectionRedoAppliesToFocus()) return false
         forceRedoCollectionAction()
         return true
     }
@@ -12976,6 +13493,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         node.canvasEditsAfter = 0
         node.canvasEditsBefore = 0
         collectionUndoStack.add(node)
+        anchorCollectionNode(node)
         syncCollectionUndoFlags()
         applyCollectionRedo(node.op)
     }
@@ -13237,10 +13755,14 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     }.getOrNull()
 
     fun onSessionDetached(old: CanvasSession) {
+        val sid = System.identityHashCode(old)
+        attachedSessions.remove(sid)
+        sessionDetachLatches.remove(sid)?.complete(Unit)
         sessionDetachLatch?.complete(Unit)
     }
 
     fun onSessionAttached(s: CanvasSession) {
+        attachedSessions.add(System.identityHashCode(s))
         val pending = pendingBoardView
         pendingBoardView = null
         if (pending != null) {
@@ -13919,6 +14441,20 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 preOpened = null
                 start(newS, newDir, brushesLoaded = true, isBoardSwitch = true)
                 syncActiveBoardSizeFromSession(newS, persist = false)
+                if (deleteBoardAfter != null && stashBoardToTrash != null) {
+                    collectionUndoStack.lastOrNull()?.let { node ->
+                        val op = node.op
+                        if (op is ArtboardOp.Delete && op.board.id == deleteBoardAfter.id) {
+                            anchorCollectionNode(node, newBoard.id, newS)
+                        }
+                    }
+                    collectionRedoStack.lastOrNull()?.let { node ->
+                        val op = node.op
+                        if (op is ArtboardOp.Add && op.board.id == deleteBoardAfter.id) {
+                            anchorCollectionNode(node, newBoard.id, newS)
+                        }
+                    }
+                }
                 val updatedBoards = collectionBoards
                 attachSwitchedSession(newS)
                 offCanvasPreview = nextOffPreview
@@ -14680,6 +15216,44 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     fun addAdjustmentLayerWith(a: io.github.artcraftandroid.procraft.core.Adjustment) = addEmptyLayer(adjustment = true) { startAdjustment(a) }
 
+    fun addLayerFromCanvas() {
+        val s = session ?: return
+        viewModelScope.launch {
+            layerMutex.withLock {
+                val newId = withContext(Dispatchers.Default) {
+                    runCatching { s.addLayerFromCanvas() }.getOrDefault(0uL)
+                }
+                if (session !== s) return@withLock
+                if (newId != 0uL) {
+                    refresh()
+                    refreshThumbnails()
+                    showDone(tr("Layer added from canvas"))
+                } else {
+                    showNotice(tr("Could not capture canvas"), warning = true)
+                }
+            }
+        }
+    }
+
+    fun addSolidColorLayer(r: Float, g: Float, b: Float) {
+        val s = session ?: return
+        viewModelScope.launch {
+            layerMutex.withLock {
+                val newId = withContext(Dispatchers.Default) {
+                    runCatching { s.addSolidLayer(r, g, b) }.getOrDefault(0uL)
+                }
+                if (session !== s) return@withLock
+                if (newId != 0uL) {
+                    refresh()
+                    refreshThumbnails()
+                    showDone(tr("Solid layer added"))
+                } else {
+                    showNotice(tr("Could not create solid layer"), warning = true)
+                }
+            }
+        }
+    }
+
     private fun addEmptyLayer(adjustment: Boolean, onAdded: (() -> Unit)? = null) {
         val s = session ?: return
         viewModelScope.launch {
@@ -14715,9 +15289,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 followMaskColour()
                 if (res.nextGuide != null) guide = res.nextGuide
                 sessionCanUndo = res.canUndo
-                canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
                 sessionCanRedo = res.canRedo
-                canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+                canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
                 hasSelection = res.hasSelection
                 if (animation != null) refreshAnimation()
 
@@ -14746,11 +15320,24 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     }
 
     /** The current filter layer's settings ([l]'s, made current, if given) in its filter's panel, as an adjustment is open. */
+    fun bakeFilter(l: LayerInfo) {
+        val s = session ?: return
+        if (l.locked) return
+        if (adjustment != null) endAdjustment(true)
+        if (s.bakeFilter(l.id)) {
+            thumbnails.remove(l.id)
+            thumbnailVersions.remove(l.id)
+            showDone(tr("Filter baked"))
+            refresh()
+            if (layersShown) refreshThumbnails()
+        }
+    }
+
     fun startFilterLayerSettings(l: LayerInfo? = null) {
         val s = session ?: return
         if (l != null) s.selectLayer(l.id)
         switchModes(ModeButton.Adjustment)
-        if (panel == Panel.ADJUSTMENTS) panelFading = true
+        if (panel == Panel.ADJUSTMENTS) panelFading = false
         panel = Panel.NONE
         if (!s.filterLayerSettings()) {
             val cur = l ?: layers.firstOrNull { it.current }
@@ -14769,7 +15356,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         val s = session ?: return
         if (l.locked) return
         switchModes(ModeButton.Adjustment)
-        if (panel == Panel.ADJUSTMENTS) panelFading = true
+        if (panel == Panel.ADJUSTMENTS) panelFading = false
         panel = Panel.NONE
         if (!s.adjustmentEditItem(l.id, itemId)) return
         adjustModesOpen = false
@@ -14811,9 +15398,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             failureWatch.poke()
             updateLayersState(res.second)
             sessionCanUndo = res.third.canUndo
-            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
             sessionCanRedo = res.third.canRedo
-            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
             if (res.first) {
                 refreshReference()
                 recordFrame()
@@ -14829,7 +15416,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 if (row.id == l.id) {
                     val nextItems = row.adjustmentItems.filterNot { it.id == itemId }
                     val nextFilter = when (nextItems.size) {
-                        0 -> "Adjustment"
+                        0 -> if (row.kind == LayerType.ADJUSTMENT) "Adjustment" else null
                         1 -> nextItems[0].label
                         else -> "${nextItems.size} Adjustments"
                     }
@@ -14850,9 +15437,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             failureWatch.poke()
             updateLayersState(res.second)
             sessionCanUndo = res.third.canUndo
-            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
             sessionCanRedo = res.third.canRedo
-            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
             if (res.first) {
                 refreshReference()
                 recordFrame()
@@ -14893,9 +15480,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             failureWatch.poke()
             updateLayersState(res.second)
             sessionCanUndo = res.third.canUndo
-            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
             sessionCanRedo = res.third.canRedo
-            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
             if (res.first) {
                 refreshReference()
                 recordFrame()
@@ -14930,9 +15517,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             followMaskColour()
             if (res.second != null) guide = res.second
             sessionCanUndo = res.third.canUndo
-            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
             sessionCanRedo = res.third.canRedo
-            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
         }
     }
 
@@ -14986,9 +15573,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             failureWatch.poke()
             updateLayersState(res.second)
             sessionCanUndo = res.third.canUndo
-            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
             sessionCanRedo = res.third.canRedo
-            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
             res.first?.let { showDone(it) }
             visSideEffectJob?.cancel()
             visSideEffectJob = viewModelScope.launch {
@@ -15020,9 +15607,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                         val info = s.info()
                         withContext(Dispatchers.Main) {
                             sessionCanUndo = info.canUndo
-                            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
                             sessionCanRedo = info.canRedo
-                            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+                            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
                             refreshReference()
                             recordFrame()
                         }
@@ -15050,9 +15637,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             }
             if (session !== s) return@launch
             sessionCanUndo = info.canUndo
-            canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+            canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
             sessionCanRedo = info.canRedo
-            canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+            canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
             visSideEffectJob?.cancel()
             visSideEffectJob = viewModelScope.launch {
                 kotlinx.coroutines.delay(350)
@@ -15093,9 +15680,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             }
             if (res != null && session === owner) {
                 sessionCanUndo = res.canUndo
-                canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+                canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
                 sessionCanRedo = res.canRedo
-                canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+                canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
                 visSideEffectJob?.cancel()
                 visSideEffectJob = viewModelScope.launch {
                     kotlinx.coroutines.delay(350)
@@ -15520,9 +16107,9 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     private fun refreshFlags() {
         val info = session?.info() ?: return
         sessionCanUndo = info.canUndo
-        canUndo = sessionCanUndo || collectionUndoStack.isNotEmpty()
+        canUndo = sessionCanUndo || topCollectionUndoAppliesToFocus()
         sessionCanRedo = info.canRedo
-        canRedo = sessionCanRedo || collectionRedoStack.isNotEmpty()
+        canRedo = sessionCanRedo || topCollectionRedoAppliesToFocus()
         hasSelection = session?.hasSelection() ?: false
         refreshTakenBox()
     }
@@ -16073,3 +16660,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
 /** The curves channel a tap on row [row] of [channels] chooses: Gamma, Red, Green, Blue, and Alpha when there are five. */
 internal fun curveChannelChosen(row: Int, channels: Int): Int = row.coerceIn(0, (channels - 1).coerceAtLeast(0))
+
+sealed interface AiUpscaleTarget {
+    data object NewArtboard : AiUpscaleTarget
+    data class SingleLayer(val layerId: ULong) : AiUpscaleTarget
+}

@@ -1,5 +1,13 @@
 package io.github.artcraftandroid.procraft.ui
 
+import kotlin.math.abs
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.ClipOp
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.draw.drawWithContent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -72,7 +80,7 @@ fun MenuLayerHost(layer: MenuLayer) {
                 val locals = entry.locals
                 if (content != null && locals != null) {
                     CompositionLocalProvider(locals) {
-                        CompositionLocalProvider(LocalInMenuLayer provides true, content = content)
+                        CompositionLocalProvider(LocalInMenuLayer provides true, LocalInsideHudCapture provides false, content = content)
                     }
                 }
             }
@@ -217,3 +225,121 @@ internal fun WindowMenu(
         }
     }
 }
+/**
+ * Pure-GPU Compose backdrop host for stacked Liquid Glass (menus/dialogs over Compose panels).
+ * Zero overhead when no `overPanel` glass is open (activeConsumers == 0); when active, records
+ * the HUD/panels tree into a hardware GraphicsLayer and punches out active overlay rects with
+ * ClipOp.Difference so underlying sharp Compose UI never bleeds through stacked blurred menus.
+ */
+internal data class ComposeGlassCutout(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val cornerPx: Float,
+)
+
+@Stable
+class ComposeBackdropHost(
+    val hudLayer: androidx.compose.ui.graphics.layer.GraphicsLayer,
+) {
+    var activeConsumers by mutableIntStateOf(0)
+        private set
+    var cutoutVersion by mutableIntStateOf(0)
+        private set
+    var rootOffsetInWindow by mutableStateOf(androidx.compose.ui.geometry.Offset.Zero)
+    var hudWidth by mutableIntStateOf(0)
+    var hudHeight by mutableIntStateOf(0)
+
+    private val cutouts = LinkedHashMap<Any, ComposeGlassCutout>()
+
+    fun acquire() {
+        activeConsumers++
+    }
+
+    fun release() {
+        activeConsumers = (activeConsumers - 1).coerceAtLeast(0)
+    }
+
+    fun putCutout(key: Any, left: Float, top: Float, right: Float, bottom: Float, cornerPx: Float) {
+        if (right - left < 2f || bottom - top < 2f) {
+            removeCutout(key)
+            return
+        }
+        val prev = cutouts[key]
+        if (prev != null &&
+            abs(prev.left - left) < 0.25f &&
+            abs(prev.top - top) < 0.25f &&
+            abs(prev.right - right) < 0.25f &&
+            abs(prev.bottom - bottom) < 0.25f &&
+            abs(prev.cornerPx - cornerPx) < 0.25f
+        ) {
+            return
+        }
+        cutouts[key] = ComposeGlassCutout(left, top, right, bottom, cornerPx)
+        cutoutVersion++
+    }
+
+    fun removeCutout(key: Any) {
+        if (cutouts.remove(key) != null) {
+            cutoutVersion++
+        }
+    }
+
+    internal fun snapshotCutouts(): List<ComposeGlassCutout> =
+        if (cutouts.isEmpty()) emptyList() else cutouts.values.toList()
+}
+
+val LocalComposeBackdrop = staticCompositionLocalOf<ComposeBackdropHost?> { null }
+internal val LocalInsideHudCapture = staticCompositionLocalOf { false }
+
+@Composable
+fun rememberComposeBackdropHost(): ComposeBackdropHost {
+    val layer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+    return remember(layer) { ComposeBackdropHost(layer) }
+}
+
+fun Modifier.recordComposeBackdrop(host: ComposeBackdropHost): Modifier = this
+    .onGloballyPositioned { c ->
+        if (c.isAttached) {
+            host.rootOffsetInWindow = c.positionInWindow()
+            host.hudWidth = c.size.width
+            host.hudHeight = c.size.height
+        }
+    }
+    .then(
+        Modifier.drawWithContent {
+            val ver = host.cutoutVersion
+            if (host.activeConsumers > 0 && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && size.width > 1f && size.height > 1f) {
+                val layer = host.hudLayer
+                layer.record {
+                    this@drawWithContent.drawContent()
+                }
+                val cuts = if (ver >= 0) host.snapshotCutouts() else emptyList()
+                if (cuts.isEmpty()) {
+                    drawLayer(layer)
+                } else {
+                    val ox = host.rootOffsetInWindow.x
+                    val oy = host.rootOffsetInWindow.y
+                    val cutPath = Path()
+                    for (c in cuts) {
+                        val cr = CornerRadius(c.cornerPx, c.cornerPx)
+                        cutPath.addRoundRect(
+                            RoundRect(
+                                left = c.left - ox,
+                                top = c.top - oy,
+                                right = c.right - ox,
+                                bottom = c.bottom - oy,
+                                cornerRadius = cr,
+                            ),
+                        )
+                    }
+                    clipPath(path = cutPath, clipOp = ClipOp.Difference) {
+                        drawLayer(layer)
+                    }
+                }
+            } else {
+                drawContent()
+            }
+        },
+    )

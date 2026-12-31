@@ -121,6 +121,10 @@ fun exportArtwork(
                         val lapse = videos.made(io.github.artcraftandroid.procraft.canvas.TimeLapse(dir), going) ?: return@use STOPPED
                         step = "writing it"
                         s.exportPackage(out.path, System.nanoTime().toULong(), lapse)
+                        if (format == CanvasViewModel.OWN_LABEL && File(dir, "collection.json").isFile) {
+                            step = "packing artboards"
+                            appendArtboardsToZip(dir, out)
+                        }
                     }
                     "PDF" -> s.exportPdf(out.path, false, pdfQuality.toUByte())
                     "PSD" -> s.exportPsd(out.path)
@@ -144,6 +148,88 @@ fun exportArtwork(
         else -> io.github.artcraftandroid.procraft.AppLog.w("ProCraft", "an artwork couldn't be written as $format from the gallery (after $ms ms, $step): $why")
     }
     return why
+}
+
+/**
+ * Appends `collection.json` and `boards/` from [artworkDir] into the exported `.procraft` ZIP [zipFile]
+ * while preserving all existing package entries untouched.
+ */
+private fun appendArtboardsToZip(artworkDir: File, zipFile: File) {
+    val manifest = File(artworkDir, "collection.json")
+    if (!manifest.isFile || !zipFile.isFile) return
+    val tmp = File(zipFile.parentFile, "${zipFile.name}.boards.tmp")
+    val buf = ByteArray(64 * 1024)
+    val skipFiles = setOf("unsaved.new", "making.run", "import.run", "unreadable.txt")
+    val already = HashSet<String>()
+    try {
+        java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(tmp.outputStream(), 64 * 1024)).use { zos ->
+            java.util.zip.ZipInputStream(java.io.BufferedInputStream(zipFile.inputStream(), 64 * 1024)).use { zis ->
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    val norm = e.name.replace('\\', '/')
+                    if (norm == "collection.json" || norm.startsWith("boards/")) continue
+                    if (!already.add(norm)) continue
+                    val copy = java.util.zip.ZipEntry(e.name).apply {
+                        if (e.time > 0L) time = e.time
+                    }
+                    zos.putNextEntry(copy)
+                    if (!e.isDirectory) {
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            zos.write(buf, 0, n)
+                        }
+                    }
+                    zos.closeEntry()
+                }
+            }
+            fun writeEntry(file: File, entryName: String) {
+                if (!file.isFile || !already.add(entryName)) return
+                val ext = file.extension.lowercase(java.util.Locale.US)
+                val noComp = ext in setOf("png", "jpg", "jpeg", "webp", "mp4", "m4v", "mov", "zip", "gz")
+                zos.setLevel(if (noComp) java.util.zip.Deflater.NO_COMPRESSION else java.util.zip.Deflater.DEFAULT_COMPRESSION)
+                val ze = java.util.zip.ZipEntry(entryName).apply {
+                    time = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                }
+                zos.putNextEntry(ze)
+                java.io.BufferedInputStream(file.inputStream(), buf.size).use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        zos.write(buf, 0, n)
+                    }
+                }
+                zos.closeEntry()
+            }
+            writeEntry(manifest, "collection.json")
+            val boardsDir = File(artworkDir, "boards")
+            if (boardsDir.isDirectory) {
+                fun walk(cur: File, rel: String) {
+                    val items = cur.listFiles() ?: return
+                    for (f in items) {
+                        if (f.isDirectory) {
+                            if (f.name.startsWith(".") || f.name.endsWith(".gone")) continue
+                            walk(f, "$rel${f.name}/")
+                        } else if (f.isFile) {
+                            if (f.name in skipFiles || f.name.endsWith(".tmp") || f.name.endsWith(".copying")) continue
+                            writeEntry(f, "$rel${f.name}")
+                        }
+                    }
+                }
+                walk(boardsDir, "boards/")
+            }
+        }
+        if (!tmp.renameTo(zipFile)) {
+            zipFile.delete()
+            if (!tmp.renameTo(zipFile)) {
+                tmp.copyTo(zipFile, overwrite = true)
+                tmp.delete()
+            }
+        }
+    } catch (t: Throwable) {
+        tmp.delete()
+        throw t
+    }
 }
 
 /** What [exportArtwork] says when Cancel stopped it. */

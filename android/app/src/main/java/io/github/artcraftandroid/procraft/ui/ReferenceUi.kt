@@ -308,14 +308,14 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
     }
     val margin = HandleSide / 2 - 12.dp
     val below = HandleSide / 2 - 15.dp
-    val windowShape = RoundedCornerShape(ReferenceCorner)
+    val windowShape = SmoothRoundedCornerShape(ReferenceCorner)
     var winOrigin by remember { mutableStateOf(Offset.Zero) }
     var winSize by remember { mutableStateOf(IntSize.Zero) }
 
     Box(Modifier.offset { IntOffset(at.x.roundToInt() - margin.roundToPx(), at.y.roundToInt()) }) {
         val windowMod = if (Pc.disableLiquidGlass) {
             Modifier.padding(start = margin, end = margin, bottom = below).size(picture.width, tall)
-                .shadow(18.dp, windowShape).clip(windowShape).background(PictureFill)
+                .clip(windowShape).background(PictureFill)
         } else {
             Modifier.padding(start = margin, end = margin, bottom = below).size(picture.width, tall)
                 .then(rememberFrost(ReferenceCorner)).clip(windowShape)
@@ -350,7 +350,7 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                 contentAlignment: Alignment = Alignment.Center,
                 content: @Composable BoxScope.() -> Unit,
             ) {
-                val shape = RoundedCornerShape(pillCorner)
+                val shape = SmoothRoundedCornerShape(pillCorner)
                 var chipOrigin by remember { mutableStateOf(Offset.Zero) }
                 val runtimeShader = remember {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(LIQUID_GLASS_AGSL) else null
@@ -464,7 +464,7 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                 }
             }
 
-            // Always-visible floating Liquid Glass top controls
+            // Always-visible floating Liquid Glass top controls (without "Reference" title pill)
             Row(
                 Modifier
                     .align(Alignment.TopCenter)
@@ -474,19 +474,6 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                GlassControl(
-                    pillCorner = 16.dp,
-                    modifier = Modifier.height(32.dp),
-                ) {
-                    Text(
-                        tr("Reference"),
-                        color = TitleInk,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -521,6 +508,11 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                             )
                         }
                     }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (vm.referenceWindows.size < vm.referenceWindowsAllowed) {
                         GlassControl(
                             pillCorner = 16.dp,
@@ -646,7 +638,7 @@ private suspend fun PointerInputScope.pictureGestures(vm: CanvasViewModel, w: Ca
             fun pickAt(p: Offset) {
                 val view = if (w.mode == CanvasViewModel.ReferenceMode.IMAGE) w.imageView else w.canvasView
                 val at = io.github.artcraftandroid.procraft.core.referencePicturePoint(view, sizes, p.x, p.y) ?: return
-                vm.pickReference(picture, at[0], at[1], at[2], toScreen(p), pen = first.type == androidx.compose.ui.input.pointer.PointerType.Stylus)
+                vm.pickReference(picture, at[0], at[1], at[2], toScreen(p), pen = first.type == androidx.compose.ui.input.pointer.PointerType.Stylus, rotationRad = view.rotation)
             }
             pickAt(first.position)
             while (true) {

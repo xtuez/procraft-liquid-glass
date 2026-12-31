@@ -250,6 +250,9 @@ android {
     buildFeatures {
         compose = true
     }
+    androidResources {
+        noCompress += "onnx"
+    }
     // Robolectric's Android for the Compose touch tests
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -376,6 +379,7 @@ dependencies {
     implementation(libs.androidx.input.motionprediction)
     implementation(libs.androidx.webkit)
     implementation(libs.jna) { artifact { type = "aar" } }
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     testImplementation(libs.junit)
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)

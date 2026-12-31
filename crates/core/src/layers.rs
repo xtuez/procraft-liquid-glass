@@ -140,6 +140,8 @@ pub enum LayerOption {
     Rasterize,
     /// A filter layer: its filter's values, in its panel.
     FilterSettings,
+    /// Bakes all enabled live adjustments/filters on the layer into permanent pixels.
+    BakeFilter,
     /// A plugin's layer: the strokes the selection takes (every one with nothing selected) given
     /// the paint colour.
     Recolour,
@@ -323,8 +325,8 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
                 row(O::Invert, crate::message!("Invert"), None);
             }
         }
-        // a filter layer: its settings; it has no paint to select, copy, fill or invert
-        LayerType::Paint if l.filter.is_some() => {
+        // a plugin filter layer: its settings; it has no paint to select, copy, fill or invert
+        LayerType::Paint if l.filter.is_some() && l.adjustment_items.is_empty() => {
             if unlocked {
                 row(O::FilterSettings, crate::message!("Filter Settings"), None);
             }
@@ -337,7 +339,11 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
         }
         LayerType::Adjustment => {
             if unlocked {
-                row(O::FilterSettings, crate::message!("Add Adjustment"), None);
+                if !l.adjustment_items.is_empty() {
+                    row(O::BakeFilter, crate::message!("Bake Filter"), None);
+                } else {
+                    row(O::FilterSettings, crate::message!("Add Adjustment"), None);
+                }
             }
             if !masked {
                 row(O::Mask, crate::message!("Mask"), None);
@@ -348,6 +354,9 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
         }
         LayerType::Text => {}
         LayerType::Paint => {
+            if unlocked && !l.adjustment_items.is_empty() {
+                row(O::BakeFilter, crate::message!("Bake Filter"), None);
+            }
             row(O::Select, crate::message!("Select"), None);
             row(O::Copy, crate::message!("Copy"), None);
             // a text layer's pixels come from its text, a plugin's layer's from its items: nothing to
@@ -753,16 +762,28 @@ impl CanvasSession {
                 can_combine: l.kind != procraft_engine::document::LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !is_locked_fn(b)),
                 can_clip: st.doc.can_clip(l.id),
                 filter: l.filter.as_ref().map(|f| st.filter_label(f)).or_else(|| {
-                    (l.kind == procraft_engine::document::LayerKind::Adjustment).then(|| {
+                    if l.kind == procraft_engine::document::LayerKind::Adjustment {
                         let stack = l.live_adjustment_stack();
-                        match stack.items.len() {
+                        Some(match stack.items.len() {
                             0 => "Adjustment".to_owned(),
                             1 => stack.items[0].adjustment.label.clone(),
                             n => format!("{n} Adjustments"),
+                        })
+                    } else if l.kind != procraft_engine::document::LayerKind::Mask && l.adjustment_data.is_some() {
+                        let stack = l.live_adjustment_stack();
+                        match stack.items.len() {
+                            0 => None,
+                            1 => Some(stack.items[0].adjustment.label.clone()),
+                            n => Some(format!("{n} Adjustments")),
                         }
-                    })
+                    } else {
+                        None
+                    }
                 }),
-                adjustment_items: if l.kind == procraft_engine::document::LayerKind::Adjustment {
+                adjustment_items: if l.kind != procraft_engine::document::LayerKind::Mask
+                    && l.filter.is_none()
+                    && l.adjustment_data.is_some()
+                {
                     l.live_adjustment_stack()
                         .items
                         .into_iter()
@@ -946,7 +967,8 @@ self.change_clean(crate::message!("select all layers"), |d| d.pick_all().then_so
                 if clean {
                     canvas.record_document_clean(before);
                 } else {
-                    canvas.record_document_dirty(before);
+                    let next_split = next_split_after_delete(&before, &st.doc, &gone);
+                    canvas.record_document_dirty_of(before, next_split);
                 }
             }
             st.revision += 1;
@@ -1014,7 +1036,8 @@ self.change_clean(crate::message!("select all layers"), |d| d.pick_all().then_so
                 if clean {
                     canvas.record_document_clean(before);
                 } else {
-                    canvas.record_document(before);
+                    let next_split = next_split_after_delete(&before, &st.doc, &gone);
+                    canvas.record_document_dirty_of(before, next_split);
                 }
             }
             st.revision += 1;
@@ -1282,6 +1305,45 @@ self.change_clean(crate::message!("select all layers"), |d| d.pick_all().then_so
     pub fn merge_mask(&self, id: u64) -> bool {
         let mask = self.layers().into_iter().find(|m| m.kind == LayerType::Mask && m.parent == Some(id));
         mask.is_some_and(|m| self.merge_between(m.id, id))
+    }
+
+    /// Bakes all enabled live adjustments/filters on layer `id` into permanent pixels and clears its filter stack.
+    pub fn bake_filter(&self, id: u64) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        if st.pixels_waiting() {
+            return false;
+        }
+        let lid = LayerId(id);
+        if st.doc.is_locked(lid) {
+            return false;
+        }
+        let can_bake = st.doc.layer(lid).is_some_and(|l| {
+            l.kind != LayerKind::Mask
+                && l.kind != LayerKind::Group
+                && l.filter.is_none()
+                && l.adjustment_data.is_some()
+                && !l.live_adjustment_stack().items.is_empty()
+        });
+        if !can_bake {
+            return false;
+        }
+        let before = st.doc.clone();
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("Bake Filter"));
+            canvas.bake_filter(lid, before);
+        }
+        if let Some(l) = st.doc.layer_mut(lid) {
+            l.adjustment_data = None;
+            if l.kind == LayerKind::Adjustment {
+                l.kind = LayerKind::Paint;
+            }
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+        true
     }
 
     /// Blends layer or group `id` into the layer below and removes it.
@@ -1943,7 +2005,7 @@ impl CanvasSession {
             if only_chosen(&before, &st.doc) {
                 canvas.record_chosen(before);
             } else {
-                canvas.record_document(before);
+                canvas.record_document_dirty(before);
             }
         }
         st.revision += 1;
@@ -2594,4 +2656,33 @@ mod tests {
         assert_eq!(place_drop(&rows, 40.0, true, None), Stays, "over its own rows, past the others");
         assert_eq!(place_drop(&[], 40.0, false, None), Bottom);
     }
+}
+
+/// Picks the lowest surviving non-mask, non-clipped top-level layer at or above any deleted item
+/// so `ensure_caches` keeps the untouched `below` composite cache warm across deletions.
+fn next_split_after_delete(before: &Document, after: &Document, gone: &[LayerId]) -> Option<LayerId> {
+    let tops_before = before.members(None);
+    let mut min_pos: Option<usize> = None;
+    for &id in gone {
+        let mut top = before
+            .layer(id)
+            .and_then(|l| (l.kind == LayerKind::Mask).then_some(l.parent).flatten())
+            .unwrap_or(id);
+        for _ in 0..before.layers().len() {
+            match before.group_of(top) {
+                Some(g) => top = g,
+                None => break,
+            }
+        }
+        if let Some(pos) = tops_before.iter().position(|&t| t == top) {
+            min_pos = Some(min_pos.map_or(pos, |m| m.min(pos)));
+        }
+    }
+    let start = min_pos?;
+    tops_before
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .find(|&nid| after.layer(nid).is_some_and(|l| l.kind != LayerKind::Mask && !l.clipped))
 }

@@ -19,3 +19,8 @@ crates/core/src/ibis_native/ibis_assets.bin
 /dump_*.py
 /diag_*.py
 /inspect_*.py
+android/app/src/main/assets/ai_models/
+# Local patch & audit scripts
+_audit_*.py
+fix_*.py
+revert_*.py

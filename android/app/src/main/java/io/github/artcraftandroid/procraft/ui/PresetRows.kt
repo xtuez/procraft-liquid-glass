@@ -105,7 +105,7 @@ internal fun PresetSwipeRow(
 
 @Composable
 private fun SwipeButton(label: String, fill: Color, ink: Color, onClick: () -> Unit) {
-    Box(Modifier.size(69.dp, 33.dp).clip(RoundedCornerShape(7.dp)).background(fill).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(69.dp, 33.dp).clip(SmoothRoundedCornerShape(7.dp)).background(fill).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
         Text(label, color = ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     }
 }
