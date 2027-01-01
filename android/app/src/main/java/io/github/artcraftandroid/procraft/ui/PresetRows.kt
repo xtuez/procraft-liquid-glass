@@ -67,7 +67,7 @@ internal fun PresetSwipeRow(
     val x by animateFloatAsState(if (dragging) dragX else if (open) -reveal else 0f, if (dragging) snap() else Motion.swipeSettle(), label = "swipe")
     val glassOn = !Pc.disableLiquidGlass
     val rowBg = if (!glassOn) Pc.LightRow else Color.Transparent
-    val swipeBg = if (!glassOn) SwipeBehind else if (Pc.light) Color(0x55D6D6D6) else Color(0x66222228)
+    val swipeBg = if (!glassOn) SwipeBehind else if (Pc.light) Color(0x55D6D6D6) else Color(0x66222222)
     Box(modifier.fillMaxWidth()) {
         if (dragging || open || x < -0.5f) {
             Row(
@@ -113,7 +113,7 @@ private fun SwipeButton(label: String, fill: Color, ink: Color, onClick: () -> U
 /** A row of the new canvas menu: its [name], its size [label] and its profile's [chip]; a tap does [onClick]. */
 @Composable
 internal fun PresetRow(name: String, label: String, chip: String, modifier: Modifier, onClick: () -> Unit) {
-    val ink = if (Pc.disableLiquidGlass) Pc.LightText else Pc.GalleryText
+    val ink = if (Pc.light) Color(0xFF1C1C1C) else Color.White
     Row(modifier.fillMaxWidth().clickable(onClick = onClick).padding(start = 17.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(name, color = ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         Chip(chip)
@@ -123,8 +123,8 @@ internal fun PresetRow(name: String, label: String, chip: String, modifier: Modi
 
 @Composable
 private fun Chip(text: String, modifier: Modifier = Modifier) {
-    val ink = if (Pc.disableLiquidGlass) Pc.LightText else Pc.GalleryText
-    val chipBg = if (Pc.disableLiquidGlass) Pc.LightChip else if (Pc.light) Color(0x1E000000) else Color(0x28FFFFFF)
+    val ink = if (Pc.light) Color(0xFF2B2B2B) else Color.White
+    val chipBg = if (Pc.disableLiquidGlass) Pc.LightChip else if (Pc.light) Color(0x1E000000) else Color(0x24FFFFFF)
     Box(modifier.height(18.dp).clip(CircleShape).background(chipBg).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
         Text(text, color = ink, fontSize = 13.sp, maxLines = 1)
     }

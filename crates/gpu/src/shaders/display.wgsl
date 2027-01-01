@@ -21,6 +21,10 @@ struct DisplayUniform {
     // a target pixel's step in the canvas's 0..1, across (xy) and down (zw), where the edge is
     // smoothed (zoomed far out, where the average's taps go)
     pixel: vec4<f32>,
+    // transient 3D flip animation: flip0 = (pivot_clip_x, pivot_clip_y, axis_x, axis_y)
+    // flip1 = (cos_theta, sin_theta, aspect_w_over_h, persp_strength); all 0 when inactive
+    flip_pivot: vec2<f32>,
+    flip_packed: vec2<u32>,
 }
 
 @group(0) @binding(0) var composite: texture_2d<f32>;
@@ -45,8 +49,37 @@ fn vs_display(@builtin(vertex_index) vi: u32) -> Out {
     );
     // pushed out past each side as far as the edge is smoothed (not at all for a quad drawn exactly)
     let uv = corners[vi % 6u] * (1.0 + 2.0 * du.edge.xy) - du.edge.xy;
+    let clip = vec2<f32>(
+        du.m0.x * uv.x + du.m0.z * uv.y + du.m1.x,
+        du.m0.y * uv.x + du.m0.w * uv.y + du.m1.y,
+    );
     var o: Out;
-    o.pos = vec4<f32>(du.m0.x * uv.x + du.m0.z * uv.y + du.m1.x, du.m0.y * uv.x + du.m0.w * uv.y + du.m1.y, 0.0, 1.0);
+    let persp_u = du.flip_packed.y >> 16u;
+    if (persp_u > 0u) {
+        let tau = 6.28318530718;
+        let phi = f32(du.flip_packed.x & 0xFFFFu) / 65535.0 * tau;
+        let theta = f32(du.flip_packed.x >> 16u) / 65535.0 * tau;
+        let aspect = max(f32(du.flip_packed.y & 0xFFFFu) / 65535.0 * 8.0, 0.001);
+        let persp = f32(persp_u) / 65535.0;
+        let pivot = du.flip_pivot;
+        let u = vec2<f32>(cos(phi), sin(phi));
+        let c = cos(theta);
+        let s = sin(theta);
+        let rel = vec2<f32>((clip.x - pivot.x) * aspect, clip.y - pivot.y);
+        let proj = dot(rel, u);
+        let perp = rel - u * proj;
+        let rel_rot = perp + u * (proj * c);
+        let z_depth = proj * s;
+        let w_persp = max(1.0 + z_depth * persp, 0.25);
+        o.pos = vec4<f32>(
+            pivot.x * w_persp + rel_rot.x / aspect,
+            pivot.y * w_persp + rel_rot.y,
+            0.0,
+            w_persp,
+        );
+    } else {
+        o.pos = vec4<f32>(clip.x, clip.y, 0.0, 1.0);
+    }
     o.uv = uv;
     return o;
 }

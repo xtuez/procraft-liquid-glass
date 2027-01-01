@@ -338,7 +338,10 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
             ),
         )
         1 -> listOf(
-            listOf(Act(tr("Crop & Resize")) { vm.beginCrop() }),
+            listOf(
+                Act(tr("Crop & Resize")) { vm.beginCrop() },
+                Toggle(tr("Adaptive flip anchor"), vm.adaptiveFlipAnchor) { vm.changeAdaptiveFlipAnchor(it) },
+            ),
             listOf(
                 Toggle(tr("Animation Assist"), vm.animation?.pages == false) { vm.changeAnimationAssist(it) },
                 Toggle(tr("Page Assist"), vm.animation?.pages == true) { vm.changePageAssist(it) },
@@ -415,7 +418,6 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                 Toggle(tr("Light interface"), vm.lightInterface) { vm.changeLightInterface(it) },
                 Toggle(tr("Disable Liquid Glass"), vm.disableLiquidGlass) { vm.changeDisableLiquidGlass(it) },
                 Toggle(tr("Right-hand interface"), vm.rightHanded) { vm.changeRightHanded(it) },
-                Toggle(tr("Bottom interface"), vm.bottomInterface) { vm.changeBottomInterface(it) },
                 Act(tr("Brush scaling"), value = if (vm.brushOnScreen) tr("Screen") else tr("Canvas"), opensScaling = true) {
                     scalingMenu = true
                 },
@@ -439,7 +441,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
             ),
             listOf(Toggle(tr("Size & Opacity sidebar"), vm.showSideBar) { vm.showSideBar = it }),
             // an app carrying the phone interface too: the switch to it, the artwork open taken along
-            vm.switchToPhone?.let { listOf(Act(tr("Interface"), value = InterfaceSwitch.CHOICES[InterfaceSwitch.FULL_ROW], opensInterface = true) { interfaceMenu = true }) },
+            listOf(Act(tr("Interface"), value = InterfaceSwitch.CHOICES[if (vm.bottomInterface) InterfaceSwitch.IBISCRAFT_ROW else InterfaceSwitch.FULL_ROW], opensInterface = true) { interfaceMenu = true }),
         )
         else -> listOf(
             listOf(
@@ -634,15 +636,23 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Mo
                                     onDismiss = { scalingMenu = false },
                                 )
                             }
-                            // Interface's menu at its row, the first of its group
+                            // Interface's menu at its row, the first of its group (Pocket / Full / IbisCraft)
                             if (rows.any { it is Act && it.opensInterface }) MenuPresence(interfaceMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
                                 ChoiceMenu(
                                     look,
-                                    InterfaceSwitch.CHOICES, InterfaceSwitch.FULL_ROW, offsetY = (-8).dp,
+                                    InterfaceSwitch.CHOICES,
+                                    if (vm.bottomInterface) InterfaceSwitch.IBISCRAFT_ROW else InterfaceSwitch.FULL_ROW,
+                                    offsetY = (-8).dp,
                                     onPick = {
                                         interfaceMenu = false
-                                        val to = vm.switchToPhone
-                                        if (to != null && InterfaceSwitch.switchPicked(it)) vm.leaveForSwitch(to)
+                                        when (it) {
+                                            InterfaceSwitch.POCKET_ROW -> {
+                                                val to = vm.switchToPhone
+                                                if (to != null) vm.leaveForSwitch(to)
+                                            }
+                                            InterfaceSwitch.FULL_ROW -> vm.changeBottomInterface(false)
+                                            InterfaceSwitch.IBISCRAFT_ROW -> vm.changeBottomInterface(true)
+                                        }
                                     },
                                     onDismiss = { interfaceMenu = false },
                                 )
@@ -2101,6 +2111,34 @@ fun GuidesPopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifie
     }
 }
 
+/** Shared Pressure & Smoothing body used by both Canvas popover and Gallery/Home Settings. */
+@Composable
+internal fun PressureSmoothingSection(vm: CanvasViewModel) {
+    Group(
+        listOf(
+            Slide(tr("Stabilization"), percent(vm.inputStabilization), vm.inputStabilization, 64.dp) { vm.changeInput(stabilization = it) },
+            Slide(tr("Motion Filtering"), percent(vm.inputMotionFiltering), vm.inputMotionFiltering, 64.dp) { vm.changeInput(motion = it) },
+            Slide(tr("Motion Filtering Expression"), percent(vm.inputMotionExpression), vm.inputMotionExpression, 64.dp) { vm.changeInput(expression = it) },
+        ),
+    )
+    Spacer(Modifier.height(14.dp))
+    val tipChange: ((Boolean) -> Unit)? = if (vm.inputMotionFiltering > 0f) ({ on -> vm.changeInput(tipAttached = on) }) else null
+    Group(listOf(Toggle(tr("Tip Attachment"), vm.inputTipAttached, onChange = tipChange)))
+    Spacer(Modifier.height(18.dp))
+    Text(
+        tr("App Pressure Sensitivity"),
+        color = Pc.SlideLabel,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 10.dp).height(19.dp),
+    )
+    Box(Modifier.padding(horizontal = 4.dp).fillMaxWidth().aspectRatio(1f).clip(SmoothRoundedCornerShape(12.dp)).background(CurveFill)) {
+        PressureCurve(vm.inputCurve, Modifier.fillMaxSize(), grid = CurveGrid, edge = CurveEdge, line = CurveLine) { vm.changeInput(curve = it) }
+    }
+    Spacer(Modifier.height(18.dp))
+    Group(listOf(Act(tr("Reset all")) { vm.resetInput() }))
+}
+
 /** Standalone Pressure & Smoothing popover for Bottom Interface top-right pill. */
 @Composable
 fun PressurePopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modifier = Modifier) {
@@ -2119,29 +2157,7 @@ fun PressurePopoverPanel(vm: CanvasViewModel, arrowX: Dp = 0.dp, modifier: Modif
                 maxLines = 1,
                 modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
             )
-            Group(
-                listOf(
-                    Slide(tr("Stabilization"), percent(vm.inputStabilization), vm.inputStabilization, 64.dp) { vm.changeInput(stabilization = it) },
-                    Slide(tr("Motion Filtering"), percent(vm.inputMotionFiltering), vm.inputMotionFiltering, 64.dp) { vm.changeInput(motion = it) },
-                    Slide(tr("Motion Filtering Expression"), percent(vm.inputMotionExpression), vm.inputMotionExpression, 64.dp) { vm.changeInput(expression = it) },
-                ),
-            )
-            Spacer(Modifier.height(14.dp))
-            val tipChange: ((Boolean) -> Unit)? = if (vm.inputMotionFiltering > 0f) ({ on -> vm.changeInput(tipAttached = on) }) else null
-            Group(listOf(Toggle(tr("Tip Attachment"), vm.inputTipAttached, onChange = tipChange)))
-            Spacer(Modifier.height(18.dp))
-            Text(
-                tr("App Pressure Sensitivity"),
-                color = Pc.SlideLabel,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 10.dp).height(19.dp),
-            )
-            Box(Modifier.padding(horizontal = 4.dp).fillMaxWidth().aspectRatio(1f).clip(SmoothRoundedCornerShape(12.dp)).background(CurveFill)) {
-                PressureCurve(vm.inputCurve, Modifier.fillMaxSize(), grid = CurveGrid, edge = CurveEdge, line = CurveLine) { vm.changeInput(curve = it) }
-            }
-            Spacer(Modifier.height(18.dp))
-            Group(listOf(Act(tr("Reset all")) { vm.resetInput() }))
+            PressureSmoothingSection(vm)
         }
     }
 }

@@ -9,6 +9,7 @@ use procraft_engine::document::LayerId;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static MAX_BYTES: AtomicU64 = AtomicU64::new(2 * 1024 * 1024 * 1024); // default 2 GB
+static CACHED_USAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_TOUCH: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -33,7 +34,14 @@ pub fn configure_disk_cache(dir: String, max_bytes: u64, enabled: bool) {
 #[uniffi::export]
 pub fn disk_cache_usage_bytes() -> u64 {
     let Some(root) = root_dir() else { return 0 };
-    folder_size(&root)
+    let used = folder_size(&root);
+    CACHED_USAGE_BYTES.store(used, Ordering::Relaxed);
+    used
+}
+
+#[uniffi::export]
+pub fn disk_cache_usage_cached() -> u64 {
+    CACHED_USAGE_BYTES.load(Ordering::Relaxed)
 }
 
 #[uniffi::export]
@@ -58,6 +66,7 @@ pub fn clear_disk_cache() {
     if let Ok(mut ram) = RAM_COMPOSITES.lock() {
         ram.clear();
     }
+    CACHED_USAGE_BYTES.store(0, Ordering::Relaxed);
 }
 
 fn root_dir() -> Option<PathBuf> {
@@ -654,4 +663,132 @@ pub(crate) fn read_composite(artwork_dir: &Path, width: u32, height: u32) -> Opt
     }
     touch_entry_throttled(artwork_dir);
     Some(snap)
+}
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RustProjectStorage {
+    pub dir: String,
+    pub artwork_bytes: u64,
+    pub timelapse_bytes: u64,
+    pub cache_bytes: u64,
+    pub cache_paths: Vec<String>,
+}
+
+fn dir_files_and_bytes(dir: &Path) -> (u64, Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else { return (0, Vec::new()) };
+    let mut sum: u64 = 0;
+    let mut files = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if let Ok(m) = e.metadata() {
+            if m.is_file() {
+                sum = sum.saturating_add(m.len());
+                files.push(p.to_string_lossy().into_owned());
+            } else if m.is_dir() {
+                let (sub_b, sub_f) = dir_files_and_bytes(&p);
+                sum = sum.saturating_add(sub_b);
+                files.extend(sub_f);
+            }
+        }
+    }
+    (sum, files)
+}
+
+/// Pure-Rust parallel-friendly native storage scanner: single pass over disk_cache_dir + fast native
+/// directory traversal for every artwork (replaces heavy JVM File.listFiles recursion).
+#[uniffi::export]
+pub fn scan_projects_storage(artwork_dirs: Vec<String>, disk_cache_dir: String) -> Vec<RustProjectStorage> {
+    let cache_root = Path::new(&disk_cache_dir);
+    let mut cache_by_subdir: HashMap<String, (u64, Vec<String>)> = HashMap::new();
+    let mut loose_cache_files: Vec<(String, String, u64)> = Vec::new();
+    let mut total_cache_bytes: u64 = 0;
+
+    if let Ok(entries) = fs::read_dir(cache_root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Ok(m) = e.metadata() {
+                if m.is_dir() {
+                    let (b, fs_list) = dir_files_and_bytes(&p);
+                    total_cache_bytes = total_cache_bytes.saturating_add(b);
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        cache_by_subdir.insert(name.to_owned(), (b, fs_list));
+                    }
+                } else if m.is_file() {
+                    let len = m.len();
+                    total_cache_bytes = total_cache_bytes.saturating_add(len);
+                    let fname = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    loose_cache_files.push((fname, p.to_string_lossy().into_owned(), len));
+                }
+            }
+        }
+    }
+    CACHED_USAGE_BYTES.store(total_cache_bytes, Ordering::Relaxed);
+
+    let mut out = Vec::with_capacity(artwork_dirs.len());
+    for dir_str in artwork_dirs {
+        let dir_path = Path::new(&dir_str);
+        let tl_bytes = folder_size(&dir_path.join("timelapse"));
+        let total_dir = folder_size(dir_path);
+        let art_bytes = total_dir.saturating_sub(tl_bytes);
+
+        let mut c_bytes: u64 = 0;
+        let mut c_paths: Vec<String> = Vec::new();
+
+        let key = artwork_key(dir_path);
+        if let Some((b, list)) = cache_by_subdir.get(&key) {
+            c_bytes = c_bytes.saturating_add(*b);
+            c_paths.extend(list.iter().cloned());
+        }
+
+        let boards_dir = dir_path.join("boards");
+        if let Ok(boards) = fs::read_dir(&boards_dir) {
+            for be in boards.flatten() {
+                let bp = be.path();
+                if bp.is_dir() {
+                    let bkey = artwork_key(&bp);
+                    if let Some((b, list)) = cache_by_subdir.get(&bkey) {
+                        c_bytes = c_bytes.saturating_add(*b);
+                        c_paths.extend(list.iter().cloned());
+                    }
+                }
+            }
+        }
+
+        if !loose_cache_files.is_empty()
+            && let Some(folder_name) = dir_path.file_name().and_then(|n| n.to_str())
+        {
+            let needle = folder_name.to_ascii_lowercase();
+            for (fname, full_p, len) in &loose_cache_files {
+                if fname.contains(&needle) {
+                    c_bytes = c_bytes.saturating_add(*len);
+                    c_paths.push(full_p.clone());
+                }
+            }
+        }
+
+        out.push(RustProjectStorage {
+            dir: dir_str,
+            artwork_bytes: art_bytes,
+            timelapse_bytes: tl_bytes,
+            cache_bytes: c_bytes,
+            cache_paths: c_paths,
+        });
+    }
+    out
+}
+
+#[uniffi::export]
+pub fn delete_paths_native(paths: Vec<String>) -> u64 {
+    let mut freed: u64 = 0;
+    for p in paths {
+        let path = Path::new(&p);
+        if let Ok(m) = fs::metadata(path) {
+            let len = m.len();
+            if fs::remove_file(path).is_ok() {
+                freed = freed.saturating_add(len);
+            }
+        }
+    }
+    let prev = CACHED_USAGE_BYTES.load(Ordering::Relaxed);
+    CACHED_USAGE_BYTES.store(prev.saturating_sub(freed), Ordering::Relaxed);
+    freed
 }

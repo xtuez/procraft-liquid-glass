@@ -34,6 +34,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.runtime.SideEffect
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import io.github.artcraftandroid.procraft.canvas.QUICK_HOLD_MS
@@ -43,6 +45,10 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.tanh
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,9 +64,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
@@ -73,12 +82,30 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.text.style.TextOverflow
 
-// glass: the buttons a dark tint over the canvas with a faint rim, the middle one a light tint
-private val ButtonFill = Color(0x9C282828)
-private val ButtonEdge = Color(0x40FFFFFF)
-private val ButtonInk = Color(0xFFF7F7F7)
-private val TitleFill = Color(0x94CFCFCF)
-private val TitleInk = Color(0xFF0F0F0F)
+// Adaptive monochrome Liquid Glass pills (matches canvas UI in both Light & Dark mode)
+private val QuickGlassFill get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xE8F0F0F0) else Color(0xE8242424)
+} else {
+    if (Pc.light) Color(0x3CF4F4F4) else Color(0x46161616)
+}
+private val QuickCenterGlassFill get() = if (Pc.disableLiquidGlass) {
+    if (Pc.light) Color(0xF0E4E4E4) else Color(0xF0303030)
+} else {
+    if (Pc.light) Color(0x52FFFFFF) else Color(0x56242424)
+}
+private val QuickGlassInk get() = if (Pc.light) Color(0xFF141414) else Color(0xFFF5F5F5)
+private val QuickGlassRim get() = if (Pc.light) {
+    Brush.linearGradient(listOf(Color(0xD8FFFFFF), Color(0x28000000), Color(0x8AFFFFFF)))
+} else {
+    Brush.linearGradient(listOf(Color(0x56FFFFFF), Color(0x16FFFFFF), Color(0x34FFFFFF)))
+}
+private val QuickGlassSheen get() = Brush.linearGradient(
+    listOf(
+        Color.White.copy(alpha = if (Pc.light) 0.28f else 0.11f),
+        Color.Transparent,
+        Color.White.copy(alpha = if (Pc.light) 0.10f else 0.04f),
+    ),
+)
 private val RingButtonWidth = 171.dp
 private val RingButtonHeight = 48.dp
 
@@ -89,6 +116,32 @@ private val RingReachY = 69.dp
 
 /** The middle, as the button held down. */
 private const val MIDDLE = -1
+
+/** Omnidirectional liquid-glass stretch aligned along any drag direction (including diagonals). */
+private fun Modifier.quickMenuStretch(
+    angleDeg: Float,
+    stretchAlong: Float,
+    squashPerp: Float,
+): Modifier = drawWithContent {
+    if (kotlin.math.abs(stretchAlong - 1f) < 0.001f && kotlin.math.abs(squashPerp - 1f) < 0.001f) {
+        drawContent()
+        return@drawWithContent
+    }
+    val cx = size.width * 0.5f
+    val cy = size.height * 0.5f
+    val canvas = drawContext.canvas.nativeCanvas
+    val saveCount = canvas.save()
+    try {
+        canvas.translate(cx, cy)
+        canvas.rotate(angleDeg)
+        canvas.scale(stretchAlong, squashPerp)
+        canvas.rotate(-angleDeg)
+        canvas.translate(-cx, -cy)
+        drawContent()
+    } finally {
+        canvas.restoreToCount(saveCount)
+    }
+}
 
 /** How a press on the ring ended: lifted on it soon (a tap), still down once the hold's time was up, or gone off it first. */
 private enum class Press { TAPPED, HELD, GONE }
@@ -169,9 +222,56 @@ fun BoxScope.QuickMenu(vm: CanvasViewModel) {
         // the button or middle held down (it shows pressed, as the one the touch aims at does)
         var pressed by remember { mutableStateOf<Int?>(null) }
         val middlePressed = pressed == MIDDLE
+        val glassAlphaNow = shown.coerceIn(0f, 1f)
+        val glassOn = !Pc.disableLiquidGlass
+        val pillCorner = RingButtonHeight / 2
+
+        // Omnidirectional stretchy jelly physics while holding & dragging (left/right/up/down/diagonal)
+        val aimAt = if (aiming) vm.quickMenuAimAt else null
+        val isPulling = aimAt != null
+        val rawPullX = if (aimAt != null) aimAt.x - middle.x else 0f
+        val rawPullY = if (aimAt != null) aimAt.y - middle.y else 0f
+        val pullX = remember { Animatable(0f) }
+        val pullY = remember { Animatable(0f) }
+        androidx.compose.runtime.LaunchedEffect(isPulling, rawPullX, rawPullY) {
+            if (isPulling) {
+                pullX.snapTo(rawPullX)
+                pullY.snapTo(rawPullY)
+            } else {
+                launch { pullX.animateTo(0f, spring(dampingRatio = 0.48f, stiffness = 420f)) }
+                launch { pullY.animateTo(0f, spring(dampingRatio = 0.48f, stiffness = 420f)) }
+            }
+        }
+        val dPx = density.density
+        val curPullX = pullX.value
+        val curPullY = pullY.value
+        val pullDist = hypot(curPullX, curPullY)
+        val pullMag = tanh(pullDist / (155f * dPx))
+        val pullUx = if (pullDist > 0.5f) curPullX / pullDist else 0f
+        val pullUy = if (pullDist > 0.5f) curPullY / pullDist else 0f
+        val pullAngleDeg = Math.toDegrees(atan2(pullUy.toDouble(), pullUx.toDouble())).toFloat()
+
+        val ax = kotlin.math.abs(pullUx)
+        val ay = kotlin.math.abs(pullUy)
+        val midShiftX = pullUx * pullMag * 9.0f * dPx
+        val midShiftY = pullUy * pullMag * 9.0f * dPx
+        val midSx = (1f + pullMag * (0.075f * ax - 0.032f * ay)).coerceIn(0.95f, 1.09f)
+        val midSy = (1f + pullMag * (0.085f * ay - 0.032f * ax)).coerceIn(0.95f, 1.10f)
+
         Box(
             Modifier.offset(x = c.first - RingButtonWidth / 2, y = c.second - RingButtonHeight / 2).size(RingButtonWidth, RingButtonHeight)
-                .graphicsLayer { alpha = shown.coerceIn(0f, 1f) }.clip(CircleShape).background(if (middlePressed) Pc.Accent else TitleFill)
+                .then(rememberFrost(pillCorner, BarGlass(shown = glassAlphaNow, moved = Offset(midShiftX, midShiftY), scaleX = midSx, scaleY = midSy)))
+                .graphicsLayer {
+                    translationX = midShiftX
+                    translationY = midShiftY
+                    scaleX = midSx
+                    scaleY = midSy
+                    alpha = glassAlphaNow
+                }
+                .clip(CircleShape)
+                .background(if (middlePressed) Pc.Accent.copy(alpha = if (glassOn) 0.86f else 1f) else QuickCenterGlassFill)
+                .then(if (glassOn && !middlePressed) Modifier.background(QuickGlassSheen) else Modifier)
+                .border(0.9.dp, if (middlePressed) SolidColor(Pc.Accent) else QuickGlassRim, CircleShape)
                 // tapped, it lists the menus (or closes the list); held, the list opens while it is held
                 .pointerInput(Unit) {
                     awaitEachGesture {
@@ -195,8 +295,11 @@ fun BoxScope.QuickMenu(vm: CanvasViewModel) {
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                vm.quickMenus.getOrNull(vm.quickMenuShown)?.name.orEmpty(), color = if (middlePressed) Color.White else TitleInk, fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold, maxLines = 1,
+                vm.quickMenus.getOrNull(vm.quickMenuShown)?.name.orEmpty(),
+                color = if (middlePressed) Color.White else QuickGlassInk,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
             )
         }
         val slots = vm.quickMenuSlots
@@ -205,9 +308,30 @@ fun BoxScope.QuickMenu(vm: CanvasViewModel) {
             val x = c.first + dx.dp * shown - RingButtonWidth / 2
             val y = c.second + dy.dp * shown - RingButtonHeight / 2
             val lit = pressed == i || (aiming && vm.quickMenuAimed == i)
+            val sLen = hypot(dx.toFloat(), dy.toFloat()).coerceAtLeast(1f)
+            val align = ((dx.toFloat() / sLen) * pullUx + (dy.toFloat() / sLen) * pullUy) * 0.5f + 0.5f
+            val slotShiftAmp = if (lit) 12.5f * dPx else (4.5f + 3.5f * align) * dPx
+            val slotShiftX = pullUx * pullMag * slotShiftAmp
+            val slotShiftY = pullUy * pullMag * slotShiftAmp
+            val baseBoost = if (lit) 0.035f else 0f
+            val stretchAmt = if (lit) 0.090f else (0.048f + 0.024f * align)
+            val squashAmt = if (lit) 0.036f else 0.024f
+            val slotSx = (1f + baseBoost + pullMag * (stretchAmt * ax - squashAmt * ay)).coerceIn(0.95f, 1.13f)
+            val slotSy = (1f + baseBoost + pullMag * (stretchAmt * ay - squashAmt * ax)).coerceIn(0.95f, 1.13f)
             Box(
-                Modifier.offset(x = x, y = y).size(RingButtonWidth, RingButtonHeight).graphicsLayer { alpha = shown.coerceIn(0f, 1f) }.clip(CircleShape)
-                    .background(if (lit) Pc.Accent else ButtonFill).border(1.dp, if (lit) Pc.Accent else ButtonEdge, CircleShape)
+                Modifier.offset(x = x, y = y).size(RingButtonWidth, RingButtonHeight)
+                    .then(rememberFrost(pillCorner, BarGlass(shown = glassAlphaNow, moved = Offset(slotShiftX, slotShiftY), scaleX = slotSx, scaleY = slotSy)))
+                    .graphicsLayer {
+                        translationX = slotShiftX
+                        translationY = slotShiftY
+                        scaleX = slotSx
+                        scaleY = slotSy
+                        alpha = glassAlphaNow
+                    }
+                    .clip(CircleShape)
+                    .background(if (lit) Pc.Accent.copy(alpha = if (glassOn) 0.86f else 1f) else QuickGlassFill)
+                    .then(if (glassOn && !lit) Modifier.background(QuickGlassSheen) else Modifier)
+                    .border(0.9.dp, if (lit) SolidColor(Pc.Accent) else QuickGlassRim, CircleShape)
                     // tapped, it runs; held, its Set Action opens while it is held
                     .pointerInput(i) {
                         awaitEachGesture {
@@ -234,7 +358,14 @@ fun BoxScope.QuickMenu(vm: CanvasViewModel) {
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(vm.quickSlotLabel(i), color = ButtonInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, textAlign = TextAlign.Center)
+                Text(
+                    vm.quickSlotLabel(i),
+                    color = if (lit) Color.White else QuickGlassInk,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
         // the actions a held button can be set to, hung from it

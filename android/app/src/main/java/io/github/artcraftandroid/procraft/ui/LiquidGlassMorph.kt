@@ -728,7 +728,7 @@ fun Modifier.liquidGlassMorph(
                 selfDrawsBackdrop -> {
                     val beadAlpha = (1f - smoothstep(0.35f, 0.82f, contentA)) * gAlpha
                     if (beadAlpha > 0.004f) {
-                        val beadTint = if (isLight) Color(0x6AF8F9FC) else Color(0x5214161E)
+                        val beadTint = if (isLight) Color(0x6AF6F6F6) else Color(0x52181818)
                         val specularEdge = if (isLight) Color(0x88FFFFFF) else Color(0x30FFFFFF)
                         drawPath(path, beadTint.copy(alpha = beadTint.alpha * beadAlpha))
                         drawPath(path, color = specularEdge.copy(alpha = specularEdge.alpha * beadAlpha), style = Stroke(width = 0.85.dp.toPx()))

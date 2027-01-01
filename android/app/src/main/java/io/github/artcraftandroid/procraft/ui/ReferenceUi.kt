@@ -197,7 +197,7 @@ half4 main(float2 fragCoord) {
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
     // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
-    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float3 tintRgb = mix(float3(0.085, 0.085, 0.085), float3(0.96, 0.96, 0.96), uIsLight);
     float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
@@ -205,7 +205,7 @@ half4 main(float2 fragCoord) {
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
         float glare = smoothstep(0.62, 0.95, postLuma);
-        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
+        rgb = mix(rgb, float3(0.085, 0.085, 0.085), glare * 0.22);
     } else {
         float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
         rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
@@ -294,7 +294,7 @@ private fun glassOf(picture: ImageBitmap): ImageBitmap {
 private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.ReferenceWindow) {
     val density = LocalDensity.current
     val config = LocalConfiguration.current
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(w::importPicture) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(12)) { uris -> if (uris.isNotEmpty()) w.importPictures(uris) }
     val picture = w.shown
     val tall = TopBarHeight + picture.height + BottomBarHeight
     SideEffect {
@@ -529,6 +529,70 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                     ) {
                         Icon(PcIcons.Cross, contentDescription = tr("Close"), tint = CloseInk, modifier = Modifier.size(16.dp))
                     }
+                }
+            }
+
+            // Responsive small Liquid Glass left/right arrows when multiple reference images are loaded
+            if (w.mode == CanvasViewModel.ReferenceMode.IMAGE && w.imageCount > 1) {
+                val minSideDp = minOf(picture.width.value, tall.value)
+                val arrowBtnSize = (minSideDp * 0.135f).coerceIn(26f, 36f).dp
+                val arrowIconSize = (arrowBtnSize.value * 0.52f).dp
+                val arrowEdgePad = (minSideDp * 0.032f).coerceIn(6f, 12f).dp
+
+                if (w.canPrevImage) {
+                    GlassControl(
+                        pillCorner = arrowBtnSize / 2,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = arrowEdgePad)
+                            .size(arrowBtnSize)
+                            .ownTouches()
+                            .clickable { w.prevImage() },
+                        solidBorder = true,
+                    ) {
+                        Icon(
+                            PcIcons.ChevronLeft,
+                            contentDescription = tr("Previous"),
+                            tint = CloseInk,
+                            modifier = Modifier.size(arrowIconSize),
+                        )
+                    }
+                }
+                if (w.canNextImage) {
+                    GlassControl(
+                        pillCorner = arrowBtnSize / 2,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = arrowEdgePad)
+                            .size(arrowBtnSize)
+                            .ownTouches()
+                            .clickable { w.nextImage() },
+                        solidBorder = true,
+                    ) {
+                        Icon(
+                            PcIcons.ChevronRight,
+                            contentDescription = tr("Next"),
+                            tint = CloseInk,
+                            modifier = Modifier.size(arrowIconSize),
+                        )
+                    }
+                }
+                GlassControl(
+                    pillCorner = 10.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 52.dp)
+                        .height(21.dp)
+                        .ownTouches(),
+                ) {
+                    Text(
+                        text = "${w.currentImageIndex + 1} / ${w.imageCount}",
+                        color = TitleInk,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
                 }
             }
 

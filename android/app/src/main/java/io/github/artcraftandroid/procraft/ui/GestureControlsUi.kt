@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.activity.compose.BackHandler
 import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -128,52 +129,22 @@ fun GestureControls(vm: CanvasViewModel) {
 
     val isLight = Pc.light
     val glassOn = !Pc.disableLiquidGlass
+    val galleryGlass = LocalGalleryGlassBackdrop.current
+    val useGalleryGlass = glassOn && galleryGlass != null
     val cardBg = when {
-        !glassOn -> if (isLight) Color(0xE8FFFFFF) else Color(0xCC2A2B30)
+        !glassOn -> if (isLight) Color(0xE8FFFFFF) else Color(0xCC262626)
+        useGalleryGlass -> if (isLight) Color(0x6CFFFFFF) else Color(0x3E1C1C1C)
         isLight -> Color(0x88FFFFFF)
-        else -> Color(0x4A262830)
+        else -> Color(0x4A222222)
     }
     val cardEdge = if (isLight) Color(0xA6FFFFFF) else Color(0x2CFFFFFF)
     val sepColor = if (isLight) Color(0x18000000) else Color(0x22FFFFFF)
-    val glassInk = if (isLight) Color(0xFF141518) else Color(0xFFF2F3F5)
-    val subInk = if (isLight) Color(0xFF565A64) else Color(0xFFB0B4BE)
+    val glassInk = if (isLight) Color(0xFF161616) else Color(0xFFF2F2F2)
+    val subInk = if (isLight) Color(0xFF5E5E5E) else Color(0xFFB4B4B4)
     val dialogShape = SmoothRoundedCornerShape(26.dp)
     val paneShape = SmoothRoundedCornerShape(18.dp)
 
-    val atOrigin = remember {
-        object : PopupPositionProvider {
-            override fun calculatePosition(
-                anchorBounds: IntRect,
-                windowSize: IntSize,
-                layoutDirection: LayoutDirection,
-                popupContentSize: IntSize,
-            ) = IntOffset.Zero
-        }
-    }
-
-    PcPopup(
-        atOrigin,
-        onDismissRequest = {
-            if (resetting) resetting = false else vm.gestureControlsOpen = false
-        },
-        properties = PopupProperties(focusable = true, clippingEnabled = false),
-    ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(if (isLight) Color(0x38000000) else Color(0x56000000))
-                .pointerInput(Unit) { detectTapGestures { vm.gestureControlsOpen = false } },
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth(0.86f)
-                    .fillMaxHeight(0.86f)
-                    .clip(dialogShape)
-                    .liquidGlassMenu(corner = 26.dp, overPanel = true)
-                    .pointerInput(Unit) { detectTapGestures { } }
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-            ) {
+    val dialogBody: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
                 // Header row matching Browse Fonts
                 Row(
                     Modifier.fillMaxWidth(),
@@ -368,6 +339,45 @@ fun GestureControls(vm: CanvasViewModel) {
                 }
             }
 
+    val dialogOverlay: @Composable () -> Unit = {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(if (isLight) Color(0x2A000000) else Color(0x4C000000))
+                .pointerInput(Unit) { detectTapGestures { vm.gestureControlsOpen = false } },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (useGalleryGlass) {
+                GalleryLiquidGlassSurface(
+                    corner = 26.dp,
+                    galleryLayer = galleryGlass!!.layer,
+                    galleryOrigin = { galleryGlass.originProvider() },
+                    scrollTick = { galleryGlass.scrollTickProvider() },
+                    modifier = Modifier
+                        .fillMaxWidth(0.86f)
+                        .fillMaxHeight(0.86f)
+                        .pointerInput(Unit) { detectTapGestures { } },
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        content = dialogBody,
+                    )
+                }
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxWidth(0.86f)
+                        .fillMaxHeight(0.86f)
+                        .clip(dialogShape)
+                        .liquidGlassMenu(corner = 26.dp, overPanel = true)
+                        .pointerInput(Unit) { detectTapGestures { } }
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    content = dialogBody,
+                )
+            }
+
             Alert(
                 if (resetting) Unit else null,
                 title = { tr("Reset gesture controls?") },
@@ -379,6 +389,33 @@ fun GestureControls(vm: CanvasViewModel) {
                     resetting = false
                 },
             )
+        }
+    }
+
+    if (useGalleryGlass) {
+        BackHandler {
+            if (resetting) resetting = false else vm.gestureControlsOpen = false
+        }
+        dialogOverlay()
+    } else {
+        val atOrigin = remember {
+            object : PopupPositionProvider {
+                override fun calculatePosition(
+                    anchorBounds: IntRect,
+                    windowSize: IntSize,
+                    layoutDirection: LayoutDirection,
+                    popupContentSize: IntSize,
+                ) = IntOffset.Zero
+            }
+        }
+        PcPopup(
+            atOrigin,
+            onDismissRequest = {
+                if (resetting) resetting = false else vm.gestureControlsOpen = false
+            },
+            properties = PopupProperties(focusable = true, clippingEnabled = false),
+        ) {
+            dialogOverlay()
         }
     }
 }
@@ -425,7 +462,7 @@ private fun DelayRow(
     val glass = rememberIos26Glass(pressed && enabled)
     val trackColor = if (Pc.light) Color(0x28000000) else Color(0x38FFFFFF)
     val trackOffColor = if (Pc.light) Color(0x1A000000) else Color(0x1FFFFFFF)
-    val knobOffColor = if (Pc.light) Color(0xFFBCC0C8) else Color(0xFF4A4E58)
+    val knobOffColor = if (Pc.light) Color(0xFFC2C2C2) else Color(0xFF4E4E4E)
 
     Row(
         Modifier.fillMaxWidth().height(46.dp).padding(start = 20.dp, end = 20.dp),

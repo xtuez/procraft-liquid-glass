@@ -220,7 +220,7 @@ fn fs_frost(in: FrostVertOut) -> @location(0) vec4<f32> {
     glass_rgb = clamp(vec3<f32>(tone_remap(lum, face_lo, face_hi)) + chroma, vec3<f32>(0.0), vec3<f32>(1.0));
 
     // Subtle frosted tint (lighter on thin clear glass, slightly richer on frosted panels)
-    let tint_rgb = select(vec3<f32>(0.08, 0.085, 0.105), vec3<f32>(0.955, 0.962, 0.976), is_light);
+    let tint_rgb = select(vec3<f32>(0.085, 0.085, 0.085), vec3<f32>(0.96, 0.96, 0.96), is_light);
     let tint_amt = select(0.30, 0.36, is_light) * (1.0 - 0.28 * clearness);
     glass_rgb = mix(glass_rgb, tint_rgb, tint_amt);
 

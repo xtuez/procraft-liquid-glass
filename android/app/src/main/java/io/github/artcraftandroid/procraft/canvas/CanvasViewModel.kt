@@ -450,6 +450,18 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     var diskCacheUsedBytes by mutableStateOf(0L)
         private set
 
+    /** Instant non-blocking cache ceiling using the last known Rust usage counter (safe on UI thread). */
+    fun diskCacheLimitBytesCached(): Long {
+        val used = runCatching { io.github.artcraftandroid.procraft.core.diskCacheUsageCached().toLong() }
+            .getOrDefault(diskCacheUsedBytes)
+            .coerceAtLeast(diskCacheUsedBytes)
+        val free = runCatching {
+            val s = android.os.StatFs(getApplication<Application>().cacheDir.path)
+            s.availableBytes
+        }.getOrDefault(4L * 1024L * 1024L * 1024L)
+        return ((free + used) / 2L).coerceAtLeast(128L * 1024L * 1024L)
+    }
+
     fun diskCacheLimitBytes(): Long {
         val used = runCatching { io.github.artcraftandroid.procraft.core.diskCacheUsageBytes().toLong() }.getOrDefault(0L)
         diskCacheUsedBytes = used
@@ -462,6 +474,17 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     fun refreshDiskCacheStats() {
         diskCacheUsedBytes = runCatching { io.github.artcraftandroid.procraft.core.diskCacheUsageBytes().toLong() }.getOrDefault(0L)
+    }
+
+    /** Refreshes disk cache stats and configuration off the main thread so opening Storage has 0 UI hitch. */
+    fun syncDiskCacheAsync() {
+        viewModelScope.launch {
+            val used = withContext(Dispatchers.IO) {
+                syncDiskCache(refreshStats = true)
+                io.github.artcraftandroid.procraft.core.diskCacheUsageCached().toLong()
+            }
+            diskCacheUsedBytes = used
+        }
     }
 
     fun syncDiskCache(refreshStats: Boolean = true) {
@@ -713,6 +736,15 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         brushCursorOn = on
         if (!on) cursorAt = null
         interfacePrefs.edit {putBoolean(BRUSH_CURSOR, on)}
+    }
+
+    /** Adaptive flip anchor: keeps the zoomed canvas region centered on screen when flipping. */
+    var adaptiveFlipAnchor by mutableStateOf(interfacePrefs.getBoolean("adaptive_flip_anchor", true))
+        private set
+
+    fun changeAdaptiveFlipAnchor(on: Boolean) {
+        adaptiveFlipAnchor = on
+        interfacePrefs.edit { putBoolean("adaptive_flip_anchor", on) }
     }
 
     /** Where the brush cursor is (window pixels), and its radius there; none while not shown. */
@@ -7118,6 +7150,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         if (quickMenuAt == null) quickMenuShown = quickMenuActive
         quickMenuAt = if (quickMenuAt == null) at else null
         quickMenuAimed = null
+        quickMenuAimAt = null
     }
 
     /**
@@ -7130,9 +7163,14 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
     var quickMenuAimed by mutableStateOf<Int?>(null)
         private set
 
+    /** Live window position of the finger holding/aiming on the QuickMenu (drives stretchy drag). */
+    var quickMenuAimAt by mutableStateOf<Offset?>(null)
+        private set
+
     /** The touch that opened the QuickMenu, still down, is at window point [at]. */
     fun aimQuickMenu(at: Offset) {
         val opened = quickMenuAt
+        quickMenuAimAt = if (opened == null) null else at
         quickMenuAimed = if (opened == null) null else quickRing?.aim(at, opened)
     }
 
@@ -7144,6 +7182,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         aimQuickMenu(at)
         val slot = quickMenuAimed.takeIf { run }
         quickMenuAimed = null
+        quickMenuAimAt = null
         val opened = quickMenuAt ?: return
         if (slot == null) return
         quickMenuAt = null
@@ -7169,8 +7208,26 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
 
     fun flipCanvas(horizontal: Boolean) {
         endQuickShape()
-        session?.flipCanvas(horizontal)
-        refresh()
+        val s = session ?: return
+        val hasLiveCentre = screenCentre.x > 1f && screenCentre.y > 1f && (screenCentre.x != 800f || screenCentre.y != 1280f)
+        val winW = when {
+            hasLiveCentre -> screenCentre.x * 2f
+            windowPx.width > 1 -> windowPx.width.toFloat()
+            else -> (screenCentre.x * 2f).coerceAtLeast(1f)
+        }
+        val winH = when {
+            hasLiveCentre -> screenCentre.y * 2f
+            windowPx.height > 1 -> windowPx.height.toFloat()
+            else -> (screenCentre.y * 2f).coerceAtLeast(1f)
+        }
+        s.flipCanvasAdaptive(horizontal, adaptiveFlipAnchor, winW, winH)
+        if (adaptiveFlipAnchor) {
+            refreshView()
+        }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(24L)
+            refresh()
+        }
     }
 
     /**
@@ -7890,6 +7947,19 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         /** [canvas] is the canvas at its own size (not made smaller): its pixels are the canvas's. */
         var canvasWhole by mutableStateOf(false)
             private set
+        private inner class RefImageSlot(
+            var file: File?,
+            val bitmap: ImageBitmap,
+            var view: io.github.artcraftandroid.procraft.core.ReferenceView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f),
+        )
+
+        private val imageSlots = androidx.compose.runtime.mutableStateListOf<RefImageSlot>()
+        var currentImageIndex by androidx.compose.runtime.mutableIntStateOf(0)
+            private set
+        val imageCount: Int get() = imageSlots.size
+        val canPrevImage: Boolean get() = imageSlots.size > 1 && currentImageIndex > 0
+        val canNextImage: Boolean get() = imageSlots.size > 1 && currentImageIndex < imageSlots.lastIndex
+
         /** The picture imported into it, held while the window shows: a hidden window holds none. */
         var image by mutableStateOf<ImageBitmap?>(null)
             private set
@@ -7898,6 +7968,37 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         var readingPicture by mutableStateOf(false)
             private set
         private var pictureJob: Job? = null
+
+        private fun extrasDir(): File? = artworkDir?.let { File(it, "reference_extras_$index") }
+
+        private fun syncActiveSlot() {
+            if (imageSlots.isEmpty()) {
+                currentImageIndex = 0
+                image = null
+                imageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
+            } else {
+                currentImageIndex = currentImageIndex.coerceIn(0, imageSlots.lastIndex)
+                val slot = imageSlots[currentImageIndex]
+                image = slot.bitmap
+                imageView = slot.view
+            }
+        }
+
+        fun prevImage() {
+            if (!canPrevImage) return
+            imageSlots.getOrNull(currentImageIndex)?.view = imageView
+            currentImageIndex--
+            syncActiveSlot()
+            keep()
+        }
+
+        fun nextImage() {
+            if (!canNextImage) return
+            imageSlots.getOrNull(currentImageIndex)?.view = imageView
+            currentImageIndex++
+            syncActiveSlot()
+            keep()
+        }
 
         /** How the window shows the canvas and a picture imported, each zoomed and moved by two fingers on its own. */
         var canvasView by mutableStateOf(io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f))
@@ -7971,17 +8072,41 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             refresh()
         }
 
-        /** The picture imported into it read from the artwork [s], while the window shows and has none yet. */
+        /** The pictures imported into it read from the artwork [s], while the window shows and has none yet. */
         private fun readPicture(s: CanvasSession) {
-            if (!on || image != null || pictureJob?.isActive == true) return
+            if (!on || imageSlots.isNotEmpty() || pictureJob?.isActive == true) return
             readingPicture = true
+            val initialPrimaryView = imageView
+            val extraFolder = extrasDir()
             pictureJob = viewModelScope.launch {
-                val picture = withContext(Dispatchers.IO) {
+                val loaded = withContext(Dispatchers.IO) {
+                    val out = ArrayList<Pair<File?, Bitmap>>()
                     runCatching {
-                        s.referencePictureAt(index.toUInt())?.let { png -> windowPicture { o -> BitmapFactory.decodeByteArray(png, 0, png.size, o) } }
-                    }.getOrNull()
+                        s.referencePictureAt(index.toUInt())?.let { png ->
+                            windowPicture { o -> BitmapFactory.decodeByteArray(png, 0, png.size, o) }
+                        }
+                    }.getOrNull()?.let { out.add(null to it) }
+                    if (extraFolder != null && extraFolder.isDirectory) {
+                        val files = extraFolder.listFiles()
+                            ?.filter { it.isFile && it.extension.equals("png", ignoreCase = true) }
+                            ?.sortedBy { it.name }
+                            .orEmpty()
+                        for (f in files) {
+                            runCatching { windowPicture { o -> BitmapFactory.decodeFile(f.path, o) } }
+                                .getOrNull()
+                                ?.let { out.add(f to it) }
+                        }
+                    }
+                    out
                 }
-                if (picture != null && session === s && on) image = picture.asImageBitmap()
+                if (session === s && on && loaded.isNotEmpty()) {
+                    imageSlots.clear()
+                    loaded.forEachIndexed { idx, (file, bmp) ->
+                        val v = if (idx == 0) initialPrimaryView else io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
+                        imageSlots.add(RefImageSlot(file, bmp.asImageBitmap(), v))
+                    }
+                    syncActiveSlot()
+                }
                 readingPicture = false
             }
         }
@@ -7996,6 +8121,7 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         fun gone() {
             if (on) return
             stopReading()
+            imageSlots.clear()
             image = null
         }
 
@@ -8008,6 +8134,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             mode = ReferenceMode.CANVAS
             canvas = null
             canvasWhole = false
+            imageSlots.clear()
+            currentImageIndex = 0
             image = null
             canvasView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
             imageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
@@ -8121,28 +8249,66 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
             sharpen()
         }
 
-        fun importPicture(uri: android.net.Uri) {
-            val s = session
+        fun importPicture(uri: android.net.Uri) = importPictures(listOf(uri))
+
+        fun importPictures(uris: List<android.net.Uri>) {
+            if (uris.isEmpty()) return
+            val s = session ?: return
             viewModelScope.launch {
-                val image = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val resolver = getApplication<Application>().contentResolver
-                        // no bigger than the core keeps it
-                        windowPicture { o -> resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }
-                    }.getOrNull()
+                val decodedList = withContext(Dispatchers.IO) {
+                    val resolver = getApplication<Application>().contentResolver
+                    uris.map { uri ->
+                        val bmp = runCatching {
+                            windowPicture { o -> resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }
+                        }.getOrNull()
+                        uri to bmp
+                    }
                 }
-                if (image == null) {
-                    logRefused("Insert a picture (picker)", uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("pictures"), "a picture that can't be decoded")
-                    message = tr("This picture can't be opened.")
-                } else if (s != null && session === s) {
-                    stopReading()
-                    this@ReferenceWindow.image = image.asImageBitmap()
-                    imageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
+                if (session !== s) return@launch
+                var anyAdded = false
+                if (imageSlots.isNotEmpty()) {
+                    imageSlots.getOrNull(currentImageIndex)?.view = imageView
+                }
+                val toSave = ArrayList<Pair<Boolean, Pair<File?, Bitmap>>>()
+                val extraFolder = extrasDir()
+                val stamp = System.currentTimeMillis()
+                decodedList.forEachIndexed { idx, (uri, bmp) ->
+                    if (bmp == null) {
+                        logRefused("Insert a picture (picker)", uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("pictures"), "a picture that can't be decoded")
+                        message = tr("This picture can't be opened.")
+                    } else {
+                        stopReading()
+                        val isPrimary = imageSlots.isEmpty()
+                        val targetFile = if (isPrimary) {
+                            null
+                        } else {
+                            extraFolder?.let { File(it, "ref_${stamp}_%02d.png".format(java.util.Locale.US, idx)) }
+                        }
+                        imageSlots.add(RefImageSlot(targetFile, bmp.asImageBitmap()))
+                        toSave.add(isPrimary to (targetFile to bmp))
+                        anyAdded = true
+                    }
+                }
+                if (anyAdded) {
+                    currentImageIndex = imageSlots.lastIndex
+                    syncActiveSlot()
                     keep()
-                    // kept with the artwork as a PNG, whatever kind of file it came from
                     withContext(Dispatchers.IO) {
-                        val png = java.io.ByteArrayOutputStream()
-                        if (image.compress(Bitmap.CompressFormat.PNG, 100, png)) s.setReferencePictureAt(index.toUInt(), png.toByteArray())
+                        for ((isPrimary, pair) in toSave) {
+                            val (file, bmp) = pair
+                            val png = java.io.ByteArrayOutputStream()
+                            if (bmp.compress(Bitmap.CompressFormat.PNG, 100, png)) {
+                                val bytes = png.toByteArray()
+                                if (isPrimary) {
+                                    s.setReferencePictureAt(index.toUInt(), bytes)
+                                } else if (file != null) {
+                                    runCatching {
+                                        file.parentFile?.mkdirs()
+                                        file.writeBytes(bytes)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -8156,17 +8322,52 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
         /** Two taps on the window's picture: it fits the window again, the bars out of the way. */
         fun fit() {
             val fitted = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
-            if (mode == ReferenceMode.IMAGE) imageView = fitted else canvasView = fitted
+            if (mode == ReferenceMode.IMAGE) {
+                imageView = fitted
+                imageSlots.getOrNull(currentImageIndex)?.view = fitted
+            } else {
+                canvasView = fitted
+            }
             barsHidden = true
             keep()
         }
 
         fun clear() {
             stopReading()
-            image = null
-            imageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
-            session?.clearReferencePictureAt(index.toUInt())
+            val s = session
+            if (imageSlots.size <= 1) {
+                val extraFolder = extrasDir()
+                imageSlots.clear()
+                currentImageIndex = 0
+                image = null
+                imageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f, 0f)
+                s?.clearReferencePictureAt(index.toUInt())
+                keep()
+                if (extraFolder != null) {
+                    viewModelScope.launch(Dispatchers.IO) { runCatching { extraFolder.deleteRecursively() } }
+                }
+                return
+            }
+            val removed = imageSlots.removeAt(currentImageIndex.coerceIn(0, imageSlots.lastIndex))
+            val removedFile = removed.file
+            val promotedSlot = if (removedFile == null) imageSlots.firstOrNull() else null
+            val promotedOldFile = promotedSlot?.file
+            if (promotedSlot != null) promotedSlot.file = null
+            syncActiveSlot()
             keep()
+            viewModelScope.launch(Dispatchers.IO) {
+                if (removedFile != null) {
+                    runCatching { removedFile.delete() }
+                } else if (promotedSlot != null && s != null) {
+                    val bytes = promotedOldFile?.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
+                        ?: run {
+                            val png = java.io.ByteArrayOutputStream()
+                            if (promotedSlot.bitmap.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, png)) png.toByteArray() else null
+                        }
+                    if (bytes != null) s.setReferencePictureAt(index.toUInt(), bytes)
+                    if (promotedOldFile != null) runCatching { promotedOldFile.delete() }
+                }
+            }
         }
 
         /**
@@ -8174,8 +8375,8 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
          * in the picture's area), [spread] times as far apart: the picture zooms and moves with them.
          */
         fun pinch(sizes: io.github.artcraftandroid.procraft.core.ReferenceSizes, from: Offset, to: Offset, spread: Float, turn: Float = 0f) {
-            val image = mode == ReferenceMode.IMAGE
-            val view = if (image) imageView else canvasView
+            val isImg = mode == ReferenceMode.IMAGE
+            val view = if (isImg) imageView else canvasView
             // the model turns under the finger, and doesn't move in the window
             if (mode == ReferenceMode.MODEL) {
                 session?.referenceModelTurn(to.x - from.x, to.y - from.y, sizes.windowWidth)
@@ -8183,7 +8384,12 @@ var shapeToolInnerRatio by mutableFloatStateOf(0.45f)
                 return
             }
             val next = io.github.artcraftandroid.procraft.core.referenceViewPinched(view, sizes, from.x, from.y, to.x, to.y, spread, turn)
-            if (image) imageView = next else canvasView = next
+            if (isImg) {
+                imageView = next
+                imageSlots.getOrNull(currentImageIndex)?.view = next
+            } else {
+                canvasView = next
+            }
             keep()
             sharpen()
         }

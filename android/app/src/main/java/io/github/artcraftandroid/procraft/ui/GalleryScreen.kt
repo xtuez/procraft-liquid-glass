@@ -177,6 +177,10 @@ private val NewCanvasWidth = 347.dp
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GalleryScreen(vm: CanvasViewModel) {
+    if (vm.bottomInterface) {
+        IbisCraftShell(vm)
+        return
+    }
     var newCanvas by remember { mutableStateOf(false) }
     // where each stack's cell is (window pixels), for its artworks to fly out of as it opens
     val stackCellAt = vm.stackCellAt
@@ -533,7 +537,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         GalleryCoordSpace.contentScale = s
                     }
                     .then(
-                        if (isTabletLayout) {
+                        if (isTabletLayout && (sidebarOpen || sidebarAnim.animating)) {
                             Modifier.layout { measurable, constraints ->
                                 val fullW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                                 val sideW = PRO6_SIDEBAR_WIDTH.toPx()
@@ -583,7 +587,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     onOpenGestureControls = { vm.gestureControlsOpen = true },
                     onOpenDefaultSignature = { defaultSignatureOpen = true },
                     onRefreshStorage = {
-                        vm.syncDiskCache()
+                        vm.syncDiskCacheAsync()
                         storageRefreshTick++
                     },
                 )
@@ -593,6 +597,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     topPadding = gridTopPad,
                     screenWidth = gridLayoutWidth,
                     onPickPhoto = { uri -> vm.newFromPicture(uri) },
+                    onPickPhotos = { uris -> if (uris.size == 1) vm.newFromPicture(uris[0]) else vm.importFiles(uris) },
                     onOpenSystemPicker = {
                         photo.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
@@ -1277,7 +1282,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     sidebarSection = target
                     if (!isTabletLayout) setSidebarOpen(false)
                     if (target == GallerySection.AppStorage) {
-                        vm.syncDiskCache()
+                        vm.syncDiskCacheAsync()
                         storageRefreshTick++
                         selecting = false
                         selected.clear()
@@ -2400,7 +2405,7 @@ half4 main(float2 fragCoord) {
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
     // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
-    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float3 tintRgb = mix(float3(0.085, 0.085, 0.085), float3(0.96, 0.96, 0.96), uIsLight);
     float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
@@ -2408,7 +2413,7 @@ half4 main(float2 fragCoord) {
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
         float glare = smoothstep(0.62, 0.95, postLuma);
-        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
+        rgb = mix(rgb, float3(0.085, 0.085, 0.085), glare * 0.22);
     } else {
         float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
         rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
@@ -2525,7 +2530,7 @@ internal fun GalleryLiquidGlassPill(
                 Box(
                     Modifier
                         .matchParentSize()
-                        .background(if (isLight) Color(0xCCFFFFFF) else Color(0x88242428)),
+                        .background(if (isLight) Color(0xCCFFFFFF) else Color(0x88222222)),
                 )
             }
         }
@@ -2608,7 +2613,7 @@ internal fun GalleryLiquidGlassSurface(
             Box(
                 Modifier
                     .matchParentSize()
-                    .background(if (isLight) Color(0xD2FFFFFF) else Color(0xA8202026)),
+                    .background(if (isLight) Color(0xD2FFFFFF) else Color(0xA81E1E1E)),
             )
         }
         content()
@@ -3506,7 +3511,7 @@ half4 main(float2 fragCoord) {
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
     // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
-    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float3 tintRgb = mix(float3(0.085, 0.085, 0.085), float3(0.96, 0.96, 0.96), uIsLight);
     float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
@@ -3514,7 +3519,7 @@ half4 main(float2 fragCoord) {
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
         float glare = smoothstep(0.62, 0.95, postLuma);
-        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
+        rgb = mix(rgb, float3(0.085, 0.085, 0.085), glare * 0.22);
     } else {
         float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
         rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
@@ -3676,7 +3681,7 @@ private fun readPreviewMeta(a: Artwork): PreviewMeta {
 }
 
 @Composable
-private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playing: Boolean, onClose: () -> Unit) {
+internal fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playing: Boolean, onClose: () -> Unit) {
     var index by remember(list, start) { mutableIntStateOf(start) }
     var controls by remember { mutableStateOf(true) }
     val a = list.getOrNull(index) ?: return onClose()
@@ -4198,6 +4203,7 @@ internal object PreviewCache {
     private const val CACHE_SIDE = 2048
     private val mem = android.util.LruCache<String, ImageBitmap>(10)
     private val locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val offscreenBuildLock = Any()
 
     fun configure(dir: java.io.File, isEnabled: Boolean) {
         rootDir = dir
@@ -4212,7 +4218,7 @@ internal object PreviewCache {
         var h = 0xcbf29ce484222325UL
         for (b in dir.path.toByteArray(Charsets.UTF_8)) {
             h = h xor b.toUByte().toULong()
-            h *= 0x100000001b3UL
+            h *= 0x1000000001b3UL
         }
         return "%016x".format(java.util.Locale.US, h.toLong())
     }
@@ -4296,9 +4302,11 @@ internal object PreviewCache {
                     return decoded
                 }
             }
-            val png = runCatching {
-                io.github.artcraftandroid.procraft.core.artworkPreviewPng(path, CACHE_SIDE.toUInt())
-            }.getOrNull() ?: return null
+            val png = synchronized(offscreenBuildLock) {
+                runCatching {
+                    io.github.artcraftandroid.procraft.core.artworkPreviewPng(path, CACHE_SIDE.toUInt())
+                }.getOrNull()
+            } ?: return null
             val bmp = runCatching { BitmapFactory.decodeByteArray(png, 0, png.size)?.asImageBitmap() }.getOrNull()
             if (bmp != null) {
                 mem.put(key, bmp)
@@ -4700,15 +4708,15 @@ private fun NewCanvasPanel(
     val (sw, sh) = root.width.coerceAtLeast(1) to root.height.coerceAtLeast(1)
     var opened by remember { mutableStateOf<Int?>(null) }
     val glassOn = !Pc.disableLiquidGlass && galleryLayer != null
-    val titleInk = if (glassOn) Pc.GalleryText else Pc.LightText
-    val iconCutout = if (glassOn) (if (Pc.light) Color.White else Color(0xFF1C1C1E)) else Pc.LightPanel
+    val titleInk = if (Pc.light) Color(0xFF1C1C1C) else Color.White
+    val iconCutout = if (glassOn) (if (Pc.light) Color.White else Color(0xFF1C1C1C)) else Pc.LightPanel
     val strongRowFill = if (glassOn) {
-        if (Pc.light) Color(0x62FFFFFF) else Color(0x38FFFFFF)
+        if (Pc.light) Color(0x62FFFFFF) else Color(0x1EFFFFFF)
     } else {
         Pc.LightRowStrong
     }
     val groupFill = if (glassOn) {
-        if (Pc.light) Color(0x4EFFFFFF) else Color(0x28FFFFFF)
+        if (Pc.light) Color(0x4EFFFFFF) else Color(0x14FFFFFF)
     } else {
         Pc.LightRow
     }
@@ -4801,7 +4809,7 @@ private fun NewCanvasPanel(
  * app's log ([onShareLog]): the gallery's way to it with no canvas open, and nothing added to see.
  */
 @Composable
-private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () -> Unit) {
+internal fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val context = androidx.compose.ui.platform.LocalContext.current
     val version = remember {
@@ -5028,7 +5036,7 @@ private fun DiskCacheDialog(
 }
 
 
-private object GalleryCoordSpace {
+internal object GalleryCoordSpace {
     var rootRef: java.lang.ref.WeakReference<androidx.compose.ui.layout.LayoutCoordinates>? = null
     var hostOrigin: Offset = Offset.Zero
     var contentScale: Float = 1f
@@ -5054,7 +5062,8 @@ private object GalleryCoordSpace {
     fun unclippedRect(coords: androidx.compose.ui.layout.LayoutCoordinates): androidx.compose.ui.geometry.Rect {
         val root = rootRef?.get()
         val pos = if (root != null && root.isAttached && coords.isAttached) {
-            hostOrigin + root.localPositionOf(coords, Offset.Zero)
+            runCatching { hostOrigin + root.localPositionOf(coords, Offset.Zero) }
+                .getOrElse { coords.positionInWindow() }
         } else {
             coords.positionInWindow()
         }
@@ -5267,7 +5276,7 @@ half4 main(float2 fragCoord) {
     float lum = dot(bgRgb, float3(0.2126, 0.7152, 0.0722));
     bgRgb = clamp(mix(float3(lum), bgRgb, mix(1.18, 1.14, uIsLight)), float3(0.0), float3(1.0));
 
-    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float3 tintRgb = mix(float3(0.085, 0.085, 0.085), float3(0.96, 0.96, 0.96), uIsLight);
     float tintAmt = mix(0.34, 0.44, uIsLight);
     float3 glassRgb = mix(bgRgb, tintRgb, tintAmt);
     glassRgb = clamp(glassRgb + float3(highlight), float3(0.0), float3(1.0));

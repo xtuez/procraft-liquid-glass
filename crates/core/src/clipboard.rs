@@ -355,12 +355,22 @@ impl CanvasSession {
     /// one undo step. The drawing guide is mirrored with them, so it stays where it was on the
     /// picture.
     pub fn flip_canvas(&self, horizontal: bool) {
+        self.flip_canvas_adaptive(horizontal, false, 0.0, 0.0);
+    }
+
+    /// Mirrors every layer of the canvas and, when `adaptive_anchor` is enabled, atomically pans
+    /// the camera inside the same lock before drawing so the zoomed region flips in place with
+    /// zero single-frame flicker.
+    pub fn flip_canvas_adaptive(&self, horizontal: bool, adaptive_anchor: bool, win_w: f32, win_h: f32) {
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
-        st.flush();
+        let has_plugins = st.doc.layers().iter().any(|l| l.plugin.is_some());
+        if has_plugins {
+            st.flush();
+        }
         let ids: Vec<LayerId> = st.doc.layer_ids().collect();
         if st.canvas.is_none() {
             return;
@@ -411,13 +421,129 @@ impl CanvasSession {
         } else {
             canvas.flip_layers(ids, horizontal);
         }
-        st.flush();
-        if let Some(made) = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step) {
-            st.note_moved_data(made, moved);
+        if !moved.is_empty() {
+            st.flush();
+            if let Some(made) = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step) {
+                st.note_moved_data(made, moved);
+            }
         }
+        let mut pivot_canvas = procraft_engine::geom::Vec2::new(w * 0.5, h * 0.5);
+        if adaptive_anchor && win_w.is_finite() && win_h.is_finite() && win_w > 1.0 && win_h > 1.0 {
+            if let Some(view) = st.view.as_mut() {
+                if let Some(anchor_pt) = apply_adaptive_flip_anchor(view, w, h, win_w, win_h, horizontal) {
+                    pivot_canvas = anchor_pt;
+                    st.view_motion = None;
+                }
+            }
+        }
+        st.flip_anim = (!st.reduce_motion).then(|| crate::FlipAnim {
+            start: None,
+            pivot_canvas,
+            horizontal,
+        });
         st.revision += 1;
         self.shared.frame(st);
     }
+}
+
+fn apply_adaptive_flip_anchor(
+    view: &mut procraft_engine::view::View,
+    cw: f32,
+    ch: f32,
+    win_w: f32,
+    win_h: f32,
+    horizontal: bool,
+) -> Option<procraft_engine::geom::Vec2> {
+    use procraft_engine::geom::Vec2;
+
+    if cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
+    let m = view.to_screen();
+    let det = m.a * m.d - m.b * m.c;
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return None;
+    }
+    let to_canvas = |sx: f32, sy: f32| -> Vec2 {
+        let rx = sx - m.e;
+        let ry = sy - m.f;
+        Vec2::new((m.d * rx - m.c * ry) / det, (-m.b * rx + m.a * ry) / det)
+    };
+    let clip_half_plane = |poly: &[Vec2], inside: &dyn Fn(Vec2) -> bool, intersect: &dyn Fn(Vec2, Vec2) -> Vec2| -> Vec<Vec2> {
+        if poly.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(poly.len() + 1);
+        let mut prev = *poly.last().unwrap();
+        let mut prev_in = inside(prev);
+        for &curr in poly {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    out.push(intersect(prev, curr));
+                }
+                out.push(curr);
+            } else if prev_in {
+                out.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        out
+    };
+    let lerp_x = |p1: Vec2, p2: Vec2, x_edge: f32| -> Vec2 {
+        let denom = p2.x - p1.x;
+        let t = if denom.abs() < 1e-6 { 0.0 } else { ((x_edge - p1.x) / denom).clamp(0.0, 1.0) };
+        Vec2::new(x_edge, p1.y + (p2.y - p1.y) * t)
+    };
+    let lerp_y = |p1: Vec2, p2: Vec2, y_edge: f32| -> Vec2 {
+        let denom = p2.y - p1.y;
+        let t = if denom.abs() < 1e-6 { 0.0 } else { ((y_edge - p1.y) / denom).clamp(0.0, 1.0) };
+        Vec2::new(p1.x + (p2.x - p1.x) * t, y_edge)
+    };
+
+    let mut poly = vec![
+        to_canvas(0.0, 0.0),
+        to_canvas(win_w, 0.0),
+        to_canvas(win_w, win_h),
+        to_canvas(0.0, win_h),
+    ];
+    poly = clip_half_plane(&poly, &|p| p.x >= 0.0, &|a, b| lerp_x(a, b, 0.0));
+    poly = clip_half_plane(&poly, &|p| p.x <= cw, &|a, b| lerp_x(a, b, cw));
+    poly = clip_half_plane(&poly, &|p| p.y >= 0.0, &|a, b| lerp_y(a, b, 0.0));
+    poly = clip_half_plane(&poly, &|p| p.y <= ch, &|a, b| lerp_y(a, b, ch));
+    if poly.len() < 3 {
+        return None;
+    }
+
+    let mut area2 = 0.0f32;
+    let mut cx_acc = 0.0f32;
+    let mut cy_acc = 0.0f32;
+    for i in 0..poly.len() {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % poly.len()];
+        let cross = p0.x * p1.y - p1.x * p0.y;
+        area2 += cross;
+        cx_acc += (p0.x + p1.x) * cross;
+        cy_acc += (p0.y + p1.y) * cross;
+    }
+    let (cx, cy) = if area2.abs() > 1e-3 {
+        (cx_acc / (3.0 * area2), cy_acc / (3.0 * area2))
+    } else {
+        let n = poly.len() as f32;
+        (poly.iter().map(|p| p.x).sum::<f32>() / n, poly.iter().map(|p| p.y).sum::<f32>() / n)
+    };
+
+    let target_x = if horizontal { cw - cx } else { cx };
+    let target_y = if horizontal { cy } else { ch - cy };
+    let dcx = cx - target_x;
+    let dcy = cy - target_y;
+    let dx = m.a * dcx + m.c * dcy;
+    let dy = m.b * dcx + m.d * dcy;
+    if dx.is_finite() && dy.is_finite() && dx.hypot(dy) >= 0.5 {
+        view.gesture(Vec2::new(win_w * 0.5, win_h * 0.5), Vec2::new(dx, dy), 1.0, 0.0);
+    }
+    Some(Vec2::new(target_x, target_y))
 }
 
 impl CanvasSession {

@@ -239,6 +239,88 @@ pub(crate) struct Pour {
     /// Being finished by a plugin: nothing more changes it.
     finishing: Option<Arc<Finishing>>,
     erase: bool,
+    /// Active symmetry guide for this layer (copies seeds symmetrically when assisted).
+    guide: procraft_engine::guide::Guide,
+    /// Floods measured from the symmetric mirror/rotational copies of the seed.
+    extra_floods: Vec<Flood>,
+}
+
+fn has_symmetry_guide(guide: &procraft_engine::guide::Guide) -> bool {
+    !guide.copies(Vec2::ZERO).is_empty()
+}
+
+fn symmetry_seeds(guide: &procraft_engine::guide::Guide, seed: (u32, u32), (w, h): (u32, u32)) -> Vec<(u32, u32)> {
+    let mut out = vec![seed];
+    let p = Vec2::new(seed.0 as f32 + 0.5, seed.1 as f32 + 0.5);
+    for (at, _, _) in guide.copies(p) {
+        if at.x.is_finite() && at.y.is_finite() && at.x >= 0.0 && at.y >= 0.0 {
+            let cx = at.x.floor() as i64;
+            let cy = at.y.floor() as i64;
+            if cx >= 0 && cy >= 0 && (cx as u32) < w && (cy as u32) < h {
+                let pt = (cx as u32, cy as u32);
+                if !out.contains(&pt) {
+                    out.push(pt);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_single_flood_mask(
+    flood: &Flood,
+    before: &[u8],
+    elsewhere: Option<&[u8]>,
+    erase: bool,
+    threshold: f32,
+    expand_px: f32,
+    gap_px: u32,
+) -> (Mask, Option<[u32; 4]>) {
+    let effective_threshold = if erase && threshold < 0.99 {
+        (threshold.clamp(0.0, 1.0) * 0.28).clamp(0.0, 0.30)
+    } else {
+        threshold
+    };
+    let (mut m, mut within) = flood.mask_bounded_gap(effective_threshold, gap_px);
+    if flood.colour[3] == 0 {
+        let pixels = elsewhere.unwrap_or(before);
+        match within {
+            Some(bounds) => {
+                fill::under_edges_within(&mut m, pixels, bounds);
+                within = Some(grown(bounds, fill::EDGE_MOST as u32, m.width, m.height));
+            }
+            None => fill::under_edges(&mut m, pixels),
+        }
+    } else if erase && let Some(pixels) = elsewhere {
+        if let Some(bounds) = within.or_else(|| m.bounds()) {
+            fill::under_contrast_edges_within(&mut m, pixels, flood.colour, bounds);
+            within = Some(grown(bounds, 4, m.width, m.height));
+        }
+    }
+    if expand_px > 0.0 {
+        fill::expand_mask(&mut m.data, m.width as usize, m.height as usize, expand_px);
+        if let Some(bounds) = within {
+            within = Some(grown(bounds, expand_px.ceil() as u32, m.width, m.height));
+        }
+    }
+    (m, within)
+}
+
+fn apply_selection_to_mask(m: &mut Mask, within: Option<[u32; 4]>, area: [u32; 4], selection: Option<&Mask>) {
+    if let Some(sel) = selection {
+        let [x, y, w, h] = within.unwrap_or([0, 0, m.width, m.height]).map(|v| v as usize);
+        let (ax, ay) = (area[0] as usize, area[1] as usize);
+        let (stride, across) = (m.width as usize, sel.width as usize);
+        for row in y..y + h {
+            let (at, from) = (row * stride + x, (ay + row) * across + ax + x);
+            let (Some(taken), Some(s)) = (m.data.get_mut(at..at + w), sel.data.get(from..from + w)) else {
+                continue;
+            };
+            for (t, &s) in taken.iter_mut().zip(s) {
+                *t = ((u16::from(*t) * u16::from(s) + 127) / 255) as u8;
+            }
+        }
+    }
 }
 
 impl Pour {
@@ -253,63 +335,71 @@ impl Pour {
         // the mask, and a rectangle it takes nothing outside of where that is known (a small fill
         // on a large canvas is worked on there alone)
         let mut mask = None;
+        let mut separate_extras: Vec<(Mask, [u8; 4])> = Vec::new();
         if let Some(flood) = self.flood.as_ref() {
             let (mut m, mut within) = match &self.closed {
                 Some(closed) => (closed.clone(), None),
                 None => {
-                    // Bucket Eraser maps ColorDrop's shared threshold to a line-safe range so thin
-                    // 1px textured/anti-aliased hair outlines always act as solid walls even at
-                    // default 0.50 threshold, while still scaling smoothly with the user's slider.
-                    let effective_threshold = if self.erase && threshold < 0.99 {
-                        (threshold.clamp(0.0, 1.0) * 0.28).clamp(0.0, 0.30)
-                    } else {
-                        threshold
-                    };
-                    let (m, within) = flood.mask_bounded_gap(effective_threshold, gap_px);
+                    let (m, within) = build_single_flood_mask(
+                        flood,
+                        &self.before,
+                        self.elsewhere.as_deref(),
+                        self.erase,
+                        threshold,
+                        expand_px,
+                        gap_px,
+                    );
                     if within.or_else(|| m.bounds()).is_some_and(|r| self.outgrows(r)) {
                         return Err(Outgrown);
                     }
                     (m, within)
                 }
             };
-            // poured into what is see-through, it goes on under the line it stopped at;
-            // when bucket-erasing via opaque Canvas composite, hug uphill into dark outline edges.
-            if flood.colour[3] == 0 {
-                let pixels = self.elsewhere.as_deref().unwrap_or(&self.before);
-                match within {
-                    Some(bounds) => {
-                        fill::under_edges_within(&mut m, pixels, bounds);
-                        within = Some(grown(bounds, fill::EDGE_MOST as u32, m.width, m.height));
+            let need_separate_colour = !self.erase
+                && self.elsewhere.is_none()
+                && self.extra_floods.iter().any(|ef| ef.colour != flood.colour);
+            if need_separate_colour {
+                let mut primary_copy = m.clone();
+                apply_selection_to_mask(&mut primary_copy, within, self.area, self.selection.as_ref());
+                separate_extras.push((primary_copy, flood.colour));
+            }
+            if self.closed.is_none() && !self.extra_floods.is_empty() {
+                let mw = m.width as usize;
+                for ef in &self.extra_floods {
+                    let (mut em, ew) = build_single_flood_mask(
+                        ef,
+                        &self.before,
+                        self.elsewhere.as_deref(),
+                        self.erase,
+                        threshold,
+                        expand_px,
+                        gap_px,
+                    );
+                    if ew.or_else(|| em.bounds()).is_some_and(|r| self.outgrows(r)) {
+                        return Err(Outgrown);
                     }
-                    None => fill::under_edges(&mut m, pixels),
-                }
-            } else if self.erase && let Some(pixels) = self.elsewhere.as_deref() {
-                if let Some(bounds) = within.or_else(|| m.bounds()) {
-                    fill::under_contrast_edges_within(&mut m, pixels, flood.colour, bounds);
-                    within = Some(grown(bounds, 4, m.width, m.height));
-                }
-            }
-            if expand_px > 0.0 {
-                fill::expand_mask(&mut m.data, m.width as usize, m.height as usize, expand_px);
-                if let Some(bounds) = within {
-                    within = Some(grown(bounds, expand_px.ceil() as u32, m.width, m.height));
-                }
-            }
-            // within the selection (the whole canvas's)
-            if let Some(sel) = &self.selection {
-                let [x, y, w, h] = within.unwrap_or([0, 0, m.width, m.height]).map(|v| v as usize);
-                let (ax, ay) = (self.area[0] as usize, self.area[1] as usize);
-                let (stride, across) = (m.width as usize, sel.width as usize);
-                for row in y..y + h {
-                    let (at, from) = (row * stride + x, (ay + row) * across + ax + x);
-                    let (Some(taken), Some(s)) = (m.data.get_mut(at..at + w), sel.data.get(from..from + w)) else {
-                        continue;
+                    let [ex, ey, ew_w, ew_h] = ew.unwrap_or([0, 0, em.width, em.height]).map(|v| v as usize);
+                    for row in ey..ey + ew_h {
+                        let start = row * mw + ex;
+                        if let (Some(dst), Some(src)) = (m.data.get_mut(start..start + ew_w), em.data.get(start..start + ew_w)) {
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                if s > *d {
+                                    *d = s;
+                                }
+                            }
+                        }
+                    }
+                    within = match (within, ew) {
+                        (Some(a), Some(b)) => Some(join(a, b)),
+                        _ => None,
                     };
-                    for (t, &s) in taken.iter_mut().zip(s) {
-                        *t = ((u16::from(*t) * u16::from(s) + 127) / 255) as u8;
+                    if need_separate_colour {
+                        apply_selection_to_mask(&mut em, ew, self.area, self.selection.as_ref());
+                        separate_extras.push((em, ef.colour));
                     }
                 }
             }
+            apply_selection_to_mask(&mut m, within, self.area, self.selection.as_ref());
             mask = Some((m, within));
         }
         let (mask, within) = match mask {
@@ -357,14 +447,22 @@ impl Pour {
         };
         let mut pixels = cut(&self.before, 4);
         if let (Some(mask), Some(flood)) = (&mask, &self.flood) {
-            let data = cut(&mask.data, 1);
-            let part = Mask { width: region[2], height: region[3], data };
-            if self.erase {
-                fill::erase(&mut pixels, &part, self.alpha_lock);
-            } else if self.elsewhere.is_some() {
-                fill::pour_over(&mut pixels, &part, self.colour, self.alpha_lock);
+            if !separate_extras.is_empty() {
+                for (sm, scolour) in &separate_extras {
+                    let data = cut(&sm.data, 1);
+                    let part = Mask { width: region[2], height: region[3], data };
+                    fill::pour(&mut pixels, &part, *scolour, self.colour, self.alpha_lock);
+                }
             } else {
-                fill::pour(&mut pixels, &part, flood.colour, self.colour, self.alpha_lock);
+                let data = cut(&mask.data, 1);
+                let part = Mask { width: region[2], height: region[3], data };
+                if self.erase {
+                    fill::erase(&mut pixels, &part, self.alpha_lock);
+                } else if self.elsewhere.is_some() {
+                    fill::pour_over(&mut pixels, &part, self.colour, self.alpha_lock);
+                } else {
+                    fill::pour(&mut pixels, &part, flood.colour, self.colour, self.alpha_lock);
+                }
             }
         }
         self.shown_mask = mask;
@@ -405,12 +503,28 @@ impl Pour {
             (Some(x), Some(y)) => Flood::new(aw, ah, sample, (x, y)),
             _ => None,
         };
+        self.extra_floods.clear();
+        if self.flood.is_some() && has_symmetry_guide(&self.guide) {
+            for extra_seed in symmetry_seeds(&self.guide, seed, self.canvas).into_iter().skip(1) {
+                if let (Some(x), Some(y)) = (extra_seed.0.checked_sub(ax), extra_seed.1.checked_sub(ay))
+                    && x < aw
+                    && y < ah
+                    && let Some(ef) = Flood::new(aw, ah, sample, (x, y))
+                {
+                    self.extra_floods.push(ef);
+                }
+            }
+        }
     }
 
     /// The point moved to canvas point `seed` (in the part read): true if the pour stays as it
     /// is, the new point being of the same colour inside what it poured (the area joined to it
     /// then the same), so only the seed moves; otherwise measured again from it, and false.
     fn moved(&mut self, seed: (u32, u32)) -> bool {
+        if has_symmetry_guide(&self.guide) {
+            self.measure(seed);
+            return false;
+        }
         let [ax, ay, aw, _] = self.area;
         let (x, y) = (seed.0.saturating_sub(ax), seed.1.saturating_sub(ay));
         let sample = self.elsewhere.as_deref().unwrap_or(&self.before);
@@ -1297,10 +1411,12 @@ impl CanvasSession {
         let ref_is_group = reference.is_some_and(|r| {
             st.doc.layer(r).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Group)
         });
+        let guide = st.doc.stroke_guide().into_owned();
+        let sym = has_symmetry_guide(&guide);
         // first only the part of the canvas about the point (a fill that comes near its edge reads
-        // the rest)
+        // the rest); symmetry fills span across the canvas so read whole at once
         let full = [0, 0, w, h];
-        let area = if all_layers || ref_is_group || whole_at_once() { full } else { pour_area(seed, (w, h)) };
+        let area = if all_layers || ref_is_group || sym || whole_at_once() { full } else { pour_area(seed, (w, h)) };
         let read = |st: &mut State, id: LayerId| {
             if area == full { st.layer_pixels(id) } else { st.layer_part(id, area_rect(area)) }
         };
@@ -1344,9 +1460,11 @@ impl CanvasSession {
             closed: None,
             finishing: None,
             erase,
+            guide,
+            extra_floods: Vec::new(),
         };
         match flood {
-            Some(flood) if !all_layers => pour.flood = flood,
+            Some(flood) if !all_layers && !sym => pour.flood = flood,
             _ => pour.measure(seed),
         }
         if pour.flood.is_none() {
@@ -1391,7 +1509,8 @@ impl CanvasSession {
             if reference.is_some_and(|r| st.doc.layer(r).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Group)) {
                 return None;
             }
-            let area = if whole_at_once() { [0, 0, w, h] } else { pour_area(seed, (w, h)) };
+            let sym = has_symmetry_guide(&st.doc.stroke_guide());
+            let area = if sym || whole_at_once() { [0, 0, w, h] } else { pour_area(seed, (w, h)) };
             let before = st.start_layer_part(current, area_rect(area))?;
             let other = match reference {
                 Some(r) => Some(st.start_layer_part(r, area_rect(area))?),

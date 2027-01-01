@@ -2176,6 +2176,17 @@ struct DisplayUniform {
     /// A target pixel's step in the canvas's 0..1, across (the first two) and down (the last
     /// two), where the edge is smoothed: zoomed far out, where the average's taps go; else all 0.
     pixel: [f32; 4],
+    /// Transient 3D flip animation parameters (all zero when inactive).
+    flip_pivot: [f32; 2],
+    flip_packed: [u32; 2],
+}
+
+thread_local! {
+    static DISPLAY_FLIP_ANIM: std::cell::Cell<Option<([f32; 4], [f32; 4])>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_display_flip() -> Option<([f32; 4], [f32; 4])> {
+    DISPLAY_FLIP_ANIM.with(|c| c.get())
 }
 
 impl DisplayUniform {
@@ -2203,6 +2214,8 @@ impl DisplayUniform {
                 edge: [0.0; 4],
                 look: [[0.0; 4]; 3],
                 pixel: [0.0; 4],
+                flip_pivot: [0.0; 2],
+                flip_packed: [0; 2],
             },
             None => DisplayUniform {
                 m0,
@@ -2213,6 +2226,8 @@ impl DisplayUniform {
                 edge: [0.0; 4],
                 look: [[0.0; 4]; 3],
                 pixel: [0.0; 4],
+                flip_pivot: [0.0; 2],
+                flip_packed: [0; 2],
             },
         }
     }
@@ -2221,6 +2236,24 @@ impl DisplayUniform {
     /// `fs_veil`).
     fn spanning(mut self, span: f32) -> DisplayUniform {
         self.edge[3] = span;
+        self
+    }
+
+    fn with_flip(mut self, flip: Option<([f32; 4], [f32; 4])>) -> DisplayUniform {
+        if let Some((f0, f1)) = flip {
+            let (px, py, ux, uy) = (f0[0], f0[1], f0[2], f0[3]);
+            let (cos_t, sin_t, aspect, persp) = (f1[0], f1[1], f1[2], f1[3]);
+            if persp > 0.0001 {
+                let phi = uy.atan2(ux).rem_euclid(std::f32::consts::TAU);
+                let theta = sin_t.atan2(cos_t).rem_euclid(std::f32::consts::TAU);
+                let phi_u = ((phi / std::f32::consts::TAU * 65535.0).round() as u32) & 0xFFFF;
+                let theta_u = ((theta / std::f32::consts::TAU * 65535.0).round() as u32) & 0xFFFF;
+                let aspect_u = (((aspect / 8.0).clamp(0.0, 1.0) * 65535.0).round() as u32) & 0xFFFF;
+                let persp_u = ((persp.clamp(0.0, 1.0) * 65535.0).round() as u32).clamp(1, 65535);
+                self.flip_pivot = [px, py];
+                self.flip_packed = [phi_u | (theta_u << 16), aspect_u | (persp_u << 16)];
+            }
+        }
         self
     }
 
@@ -8409,6 +8442,11 @@ impl Canvas {
         self.ops.push(Op::Write { layers: vec![(layer, rect, part)], before: None });
     }
 
+    /// Sets the transient 3D flip animation uniform for the current thread's next display render.
+    pub fn set_display_flip(flip: Option<([f32; 4], [f32; 4])>) {
+        DISPLAY_FLIP_ANIM.with(|c| c.set(flip));
+    }
+
     /// Mirrors `layers`, left to right (`horizontal`) or top to bottom, as one undo step; on the
     /// GPU, nothing read back.
     pub fn flip_layers(&mut self, layers: Vec<LayerId>, horizontal: bool) {
@@ -8421,7 +8459,7 @@ impl Canvas {
     pub fn flip_layers_and_document(&mut self, layers: Vec<LayerId>, horizontal: bool, before: Document) {
         self.end_stroke();
         self.ops.push(Op::Flip { layers, horizontal, before: Some(Box::new(before)) });
-        self.invalidate();
+        self.mark_dirty();
     }
 
     /// Replaces several layers' pixels at once, as one undo step; pictures of the wrong size are
@@ -8992,7 +9030,7 @@ impl Canvas {
                 | Op::Over { layer: id, .. }
                 | Op::Hold(id) => written.push(*id),
                 Op::Write { layers, .. } => written.extend(layers.iter().map(|(id, ..)| *id)),
-                Op::Flip { layers, .. } => written.extend(self.with_planes(layers)),
+                Op::Flip { .. } => {},
                 Op::Duplicate { pairs, .. } => {
                     read.extend(pairs.iter().map(|(from, _)| *from));
                     written.extend(pairs.iter().map(|(_, to)| *to));
@@ -11265,6 +11303,9 @@ impl Canvas {
                     // undone by flipping again: nothing kept (but the document as it was, if it
                     // changed too); the planes of their stores flipped with them
                     let layers = self.with_planes(&layers);
+                    let same_comp_doc = before.as_deref().is_none_or(|b| {
+                        items_key(doc, &doc.members(None), true) == items_key(b, &b.members(None), true)
+                    });
                     let step = Step {
                         made: 0,
                         name: None,
@@ -11275,8 +11316,7 @@ impl Canvas {
                         stores: Vec::new(),
                     };
                     self.push_step(step);
-                    self.encode_flip(gpu, &mut encoder, &layers, horizontal);
-                    self.dirty = self.full();
+                    self.flip_layers_and_caches(gpu, doc, &mut encoder, &layers, horizontal, same_comp_doc);
                     history_changed = true;
                 }
                 Op::Write { layers, before } => {
@@ -13565,13 +13605,18 @@ impl Canvas {
             self.dirty = self.dirty.union(rect);
         }
         let replaced = step.doc.map(|before| Box::new(std::mem::replace(doc, *before)));
+        let same_comp_doc = replaced.as_deref().is_none_or(|b| {
+            items_key(doc, &doc.members(None), true) == items_key(b, &b.members(None), true)
+        });
         if let Some(replaced) = &replaced {
             // no layer it numbered numbered again: its pixels may still be held for redo
             doc.keep_ids_from(replaced);
             // the layer shown alone as it was (showing one alone is a step of its own), if it
             // is still there
             doc.solo = doc.solo.filter(|s| doc.layer(*s).is_some());
-            self.dirty = self.full();
+            if step_flip.is_none() || !same_comp_doc {
+                self.dirty = self.full();
+            }
         }
         let selection = step.selection.map(|before| {
             let now = self.selection.take().map(|s| {
@@ -13588,9 +13633,7 @@ impl Canvas {
         // put back last first, so pixels that several snapshots cover end as the first left them
         pixels.reverse();
         if let Some((layers, horizontal)) = &step_flip {
-            self.restore_all(gpu, layers.iter().copied(), true);
-            self.encode_flip(gpu, encoder, layers, *horizontal);
-            self.dirty = self.full();
+            self.flip_layers_and_caches(gpu, doc, encoder, layers, *horizontal, same_comp_doc);
         }
         Step { made, name, doc: replaced, pixels, selection, flip: step_flip, stores }
     }
@@ -13616,6 +13659,151 @@ impl Canvas {
         pass.set_pipeline(&self.pipelines.invert);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    /// Mirrors a single full-canvas texture in place on the GPU through the scratch texture.
+    fn encode_flip_texture(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        tex: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        horizontal: bool,
+    ) {
+        let device = &gpu.device;
+        let pipeline = if horizontal { &self.pipelines.flip_across } else { &self.pipelines.flip_down };
+        let (scratch, scratch_view) = self.scratch.get(gpu);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip texture"),
+            layout: &self.pipelines.bounds_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scratch_view) }],
+        });
+        gpu.copy_texture_to_texture(
+            encoder,
+            copy_at(tex, 0, 0),
+            copy_at(scratch, 0, 0),
+            extent(self.width, self.height),
+        );
+        let mut pass = render_pass(encoder, "flip texture", view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Flips resident GPU layers, lazily mirrors parked compressed layers + thumbnails (0 VRAM
+    /// spike), and mirrors either `self.composite` or the `below`/`above` caches in place.
+    fn flip_layers_and_caches(
+        &mut self,
+        gpu: &Gpu,
+        doc: &Document,
+        encoder: &mut wgpu::CommandEncoder,
+        layers: &[LayerId],
+        horizontal: bool,
+        same_comp_doc: bool,
+    ) {
+        self.encode_flip(gpu, encoder, layers, horizontal);
+        let (cw, ch) = (self.width, self.height);
+        for &id in layers {
+            if let Some(p) = self.parked.get_mut(&id) {
+                p.mirror(cw, ch, horizontal);
+            }
+            if let Some(pic) = self.pictures.get_mut(&id) {
+                pic.mirror(cw, ch, horizontal);
+            }
+            self.touched(id);
+        }
+
+        let editing = self.active.is_some()
+            || self.smudge.is_some()
+            || self.transforming.is_some()
+            || self.liquify.is_some()
+            || self.held.is_some()
+            || self.fill_preview.is_some()
+            || self.play_frame.is_some();
+        if self.caches.is_none()
+            && self.remake.is_none()
+            && self.dirty.is_empty()
+            && !editing
+            && same_comp_doc
+            && doc.animation.is_none()
+            && self.dim_others <= 0.0
+        {
+            let flipped: HashSet<LayerId> = layers.iter().copied().collect();
+            if doc.pixel_layer_ids().all(|id| flipped.contains(&id)) {
+                let comp_view = self.composite.create_view(&wgpu::TextureViewDescriptor::default());
+                self.encode_flip_texture(gpu, encoder, &self.composite, &comp_view, horizontal);
+                self.snapshot_clean = false;
+                return;
+            }
+        }
+
+        self.flip_caches_in_place(gpu, doc, encoder, layers, horizontal);
+        self.dirty = self.full();
+    }
+
+    /// Mirrors the cached below/above composite textures in place when all layers in a cached side
+    /// are flipped (leaving untouched sides alone, and dropping caches only on a partial side flip).
+    fn flip_caches_in_place(
+        &mut self,
+        gpu: &Gpu,
+        doc: &Document,
+        encoder: &mut wgpu::CommandEncoder,
+        flipped_layers: &[LayerId],
+        horizontal: bool,
+    ) {
+        let Some(caches) = self.caches.as_ref() else { return };
+        let flipped: HashSet<LayerId> = flipped_layers.iter().copied().collect();
+        let check_side = |items: &[LayerId]| -> (bool, bool) {
+            let mut any = false;
+            let mut all = true;
+            let mut count = 0usize;
+            for &item in items {
+                for id in item_layers(doc, item) {
+                    if doc.layer(id).is_some_and(|l| l.kind == LayerKind::Group) {
+                        continue;
+                    }
+                    count += 1;
+                    if flipped.contains(&id) {
+                        any = true;
+                    } else {
+                        all = false;
+                    }
+                }
+            }
+            (any, count > 0 && all)
+        };
+        let (any_below, all_below) = check_side(&caches.below_items);
+        let (any_above, all_above) = check_side(&caches.above_items);
+        if (any_below && !all_below) || (any_above && !all_above) {
+            self.let_go_caches(true);
+            return;
+        }
+        if !all_below && !all_above {
+            return;
+        }
+        let device = &gpu.device;
+        let pipeline = if horizontal { &self.pipelines.flip_across } else { &self.pipelines.flip_down };
+        let (scratch, scratch_view) = self.scratch.get(gpu);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip cache"),
+            layout: &self.pipelines.bounds_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scratch_view) }],
+        });
+        for (do_flip, cp) in [(all_below, &caches.below), (all_above, &caches.above)] {
+            if !do_flip {
+                continue;
+            }
+            gpu.copy_texture_to_texture(
+                encoder,
+                copy_at(&cp.texture, 0, 0),
+                copy_at(scratch, 0, 0),
+                extent(self.width, self.height),
+            );
+            let mut pass = render_pass(encoder, "flip cache", &cp.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     /// Draws `layers` mirrored (across when `horizontal`, else down) into themselves.
@@ -16037,7 +16225,7 @@ impl Canvas {
     fn keeps_caches(&self, op: &Op, live: &HashSet<LayerId>) -> bool {
         let only_live = |step: Option<&Step>| {
             step.is_some_and(|s| {
-                s.flip.is_none()
+                (s.flip.is_none() || (s.pixels.is_empty() && s.stores.is_empty()))
                     && (s.doc.is_none() || s.stores.is_empty())
                     && s.pixels.iter().all(|p| live.contains(&p.layer))
             })
@@ -16106,6 +16294,7 @@ impl Canvas {
             | Op::LiquifyResume
             | Op::LiquifyForget
             | Op::TransformEnd { .. } => transformed_live(),
+            Op::Flip { .. } => true,
             Op::Release { before: None, .. } => self.held.as_ref().is_none_or(|h| live.contains(&h.layer)),
             Op::Write { layers, before: None } => layers.iter().all(|(id, ..)| live.contains(id)),
             _ => false,
@@ -16792,6 +16981,7 @@ impl Canvas {
         let line = target.grid.and_then(|g| g.border).and_then(|b| {
             DisplayUniform::new([m.a, m.b, m.c, m.d], [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0], None, false)
                 .border(&m, (w, h), b.color, b.width)
+                .map(|u| u.with_flip(current_display_flip()))
         });
         if let Some(line) = line {
             let pipeline = border_pipelines.entry(target.format).or_insert_with(|| {
@@ -19857,7 +20047,8 @@ fn shown_uniform(size: (u32, u32), target: &Target<'_>) -> (Affine, DisplayUnifo
     let uniform =
         DisplayUniform::new([m.a, m.b, m.c, m.d], [m.e, m.f, srgb, 0.0], target.convert, target.lut.is_some())
             .looking(target.look)
-            .smoothed(&m, (w, h));
+            .smoothed(&m, (w, h))
+            .with_flip(current_display_flip());
     (m, uniform)
 }
 
@@ -20676,7 +20867,7 @@ impl ReadyToPark {
             return None;
         }
         Some(ReadyToPark {
-            parked: Parked { rect, lz4 },
+            parked: Parked { rect, lz4, flip_h: false, flip_v: false },
             pictures: Pictures { whole, drawn, bounds: rect },
         })
     }
@@ -20686,10 +20877,42 @@ impl ReadyToPark {
 /// layer drawn on in one place costs little to keep and to bring back. The rows are shared, so a
 /// read of the layer takes them as they are and decodes them once whatever guards the canvas is
 /// let go (see [`Readback::Packed`]).
+fn flip_rgba_in_place(rgba: &mut [u8], width: u32, height: u32, horizontal: bool) {
+    let (rw, rh) = (width as usize, height as usize);
+    let row_bytes = rw * 4;
+    if row_bytes == 0 || rh == 0 || rgba.len() < row_bytes * rh {
+        return;
+    }
+    if !horizontal {
+        if rh > 1 {
+            let (top, bot) = rgba[..row_bytes * rh].split_at_mut((rh / 2) * row_bytes);
+            let bot = &mut bot[(rh % 2) * row_bytes..];
+            for y in 0..(rh / 2) {
+                let a = &mut top[y * row_bytes..(y + 1) * row_bytes];
+                let by = (rh / 2 - 1 - y) * row_bytes;
+                let b = &mut bot[by..by + row_bytes];
+                a.swap_with_slice(b);
+            }
+        }
+    } else if rw > 1 {
+        for row in rgba[..row_bytes * rh].chunks_exact_mut(row_bytes) {
+            for x in 0..(rw / 2) {
+                let i = x * 4;
+                let j = (rw - 1 - x) * 4;
+                for c in 0..4 {
+                    row.swap(i + c, j + c);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Parked {
     rect: Option<IRect>,
     lz4: Arc<[u8]>,
+    flip_h: bool,
+    flip_v: bool,
 }
 
 impl Parked {
@@ -20705,13 +20928,39 @@ impl Parked {
                 rows.extend_from_slice(rgba.get(start..start + row).unwrap_or_default());
             }
         }
-        Parked { rect, lz4: Arc::from(procraft_engine::applz4::encode(&rows)) }
+        Parked { rect, lz4: Arc::from(procraft_engine::applz4::encode(&rows)), flip_h: false, flip_v: false }
+    }
+
+    /// Lazily records a horizontal or vertical flip in O(1) without decompressing the LZ4 payload.
+    fn mirror(&mut self, width: u32, height: u32, horizontal: bool) {
+        if horizontal {
+            self.flip_h = !self.flip_h;
+        } else {
+            self.flip_v = !self.flip_v;
+        }
+        if let Some(r) = self.rect {
+            let (w, h) = (width as i32, height as i32);
+            self.rect = Some(if horizontal {
+                IRect { x0: w - r.x1, y0: r.y0, x1: w - r.x0, y1: r.y1 }
+            } else {
+                IRect { x0: r.x0, y0: h - r.y1, x1: r.x1, y1: h - r.y0 }
+            });
+        }
     }
 
     /// The painted rectangle's rows, one after another; none if damaged.
     fn rows(&self) -> Option<Vec<u8>> {
         let size = self.rect.map_or(0, |r| r.width() as usize * r.height() as usize * 4);
-        procraft_engine::applz4::decode(&self.lz4, size).filter(|p| p.len() == size)
+        let mut out = procraft_engine::applz4::decode(&self.lz4, size).filter(|p| p.len() == size)?;
+        if let Some(r) = self.rect {
+            if self.flip_v {
+                flip_rgba_in_place(&mut out, r.width(), r.height(), false);
+            }
+            if self.flip_h {
+                flip_rgba_in_place(&mut out, r.width(), r.height(), true);
+            }
+        }
+        Some(out)
     }
 
     /// The whole layer (`width` x `height`, clear outside the rectangle); none if damaged.
@@ -20754,6 +21003,21 @@ impl Pictures {
         let bounds =
             painted.map(|[x0, y0, x1, y1]| IRect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 });
         Pictures { whole, drawn, bounds }
+    }
+
+    fn mirror(&mut self, width: u32, height: u32, horizontal: bool) {
+        flip_rgba_in_place(&mut self.whole.rgba, self.whole.width, self.whole.height, horizontal);
+        if let Some(drawn) = &mut self.drawn {
+            flip_rgba_in_place(&mut drawn.rgba, drawn.width, drawn.height, horizontal);
+        }
+        if let Some(r) = self.bounds {
+            let (w, h) = (width as i32, height as i32);
+            self.bounds = Some(if horizontal {
+                IRect { x0: w - r.x1, y0: r.y0, x1: w - r.x0, y1: r.y1 }
+            } else {
+                IRect { x0: r.x0, y0: h - r.y1, x1: r.x1, y1: h - r.y0 }
+            });
+        }
     }
 }
 

@@ -183,17 +183,17 @@ object Pc {
 
     // the gallery; light, near white with dark grey inks and a frosted white capsule
     val GalleryBackground: Color get() = pick(0xFF000000, 0xFFF0F0F0)
-    val GalleryTitle: Color get() = pick(0xFFF0F0F0, 0xFF3C3C3C)
-    val GalleryText: Color get() = pick(0xFFAAAAAA, 0xFF595959)
-    val GallerySize: Color get() = pick(0xFF666666, 0xFF6A6A6A)
+    val GalleryTitle: Color get() = pick(0xFFFFFFFF, 0xFF1C1C1C)
+    val GalleryText: Color get() = pick(0xFFFFFFFF, 0xFF2B2B2B)
+    val GallerySize: Color get() = pick(0xFFB8B8B8, 0xFF666666)
     val Capsule: Color get() = if (disableLiquidGlass) pick(0xFF1C1C1C, 0xFFF7F7F7) else pick(0xFF1C1C1C, 0xF0F7F7F7)
     val CapsuleEdge: Color get() = if (disableLiquidGlass) pick(0xFF323232, 0xFFD5D5D5) else pick(0xFF393939, 0x0F000000)
-    val LightPanel = Color(0xFFD5D5D5)
-    val LightText = Color(0xFF393939)
-    val LightRowStrong = Color(0xFFE1E1E1)
-    val LightRow = Color(0xFFDEDEDE)
-    val LightSeparator = Color(0xFFD2D2D2)
-    val LightChip = Color(0xFFD6D6D6)
+    val LightPanel: Color get() = pick(0xFF1E1E1E, 0xFFD5D5D5)
+    val LightText: Color get() = pick(0xFFFFFFFF, 0xFF2B2B2B)
+    val LightRowStrong: Color get() = pick(0xFF2C2C2C, 0xFFE1E1E1)
+    val LightRow: Color get() = pick(0xFF252525, 0xFFDEDEDE)
+    val LightSeparator: Color get() = pick(0xFF383838, 0xFFD2D2D2)
+    val LightChip: Color get() = pick(0xFF383838, 0xFFD6D6D6)
 
     // Side Bar (solid saat disableLiquidGlass aktif, tanpa glass rim)
     val SideBar: Color get() = if (disableLiquidGlass) pick(0xFF1C1C1C, 0xFFE8E8E8) else Color.Transparent

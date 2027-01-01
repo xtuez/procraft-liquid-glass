@@ -809,6 +809,13 @@ pub(crate) fn nearest_quarter_turns(angle: f32) -> Option<u8> {
     angle.is_finite().then(|| ((angle / std::f32::consts::FRAC_PI_2).round_ties_even() as i32).rem_euclid(4) as u8)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlipAnim {
+    pub(crate) start: Option<std::time::Instant>,
+    pub(crate) pivot_canvas: Vec2,
+    pub(crate) horizontal: bool,
+}
+
 pub(crate) struct State {
     pub(crate) parts_preview_cache: Option<(procraft_engine::document::LayerId, Vec<u8>, procraft_engine::geom::IRect)>,
     pub(crate) doc: Document,
@@ -816,6 +823,8 @@ pub(crate) struct State {
     pub(crate) view: Option<View>,
     /// The view settling from one place to another (fitting the canvas), stepped each frame.
     pub(crate) view_motion: Option<ViewMotion>,
+    /// Transient 3D perspective flip animation (follows canvas rotation & adaptive anchor).
+    pub(crate) flip_anim: Option<FlipAnim>,
     /// A mouse dragged with a key held, moving the view (keys.rs).
     pub(crate) key_drag: Option<keys::KeyDragging>,
     pub(crate) window_size: (u32, u32),
@@ -3642,6 +3651,7 @@ impl CanvasSession {
             parts_preview_cache: None,
             view: None,
             view_motion: None,
+            flip_anim: None,
             key_drag: None,
             window_size: (1, 1),
             reconfigure: false,

@@ -140,6 +140,8 @@ data class BarGlass(
     val window: Boolean = false,
     val pastBottom: Dp = 0.dp,
     val pastTop: Dp = 0.dp,
+    val scaleX: Float = 1f,
+    val scaleY: Float = 1f,
 )
 
 /** [rememberFrost] for a bar, as [glass] says. */
@@ -174,8 +176,18 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
         val ry0 = py + (y0 + dy - py) * sy + curLook.shift.y
         val rx1 = px + (x1 + dx - px) * sx + curLook.shift.x
         val ry1 = py + (y1 + dy - py) * sy + curLook.shift.y
-        val maxR = (minOf(rx1 - rx0, ry1 - ry0) * 0.5f).coerceAtLeast(0f)
-        return floatArrayOf(rx0, ry0, rx1, ry1, (cPx * minOf(sx, sy)).coerceIn(0f, maxR), alpha)
+        val gsx = curGlass.scaleX
+        val gsy = curGlass.scaleY
+        val cx = (rx0 + rx1) * 0.5f
+        val cy = (ry0 + ry1) * 0.5f
+        val hw = (rx1 - rx0) * 0.5f * gsx
+        val hh = (ry1 - ry0) * 0.5f * gsy
+        val fx0 = cx - hw
+        val fy0 = cy - hh
+        val fx1 = cx + hw
+        val fy1 = cy + hh
+        val maxR = (minOf(fx1 - fx0, fy1 - fy0) * 0.5f).coerceAtLeast(0f)
+        return floatArrayOf(fx0, fy0, fx1, fy1, (cPx * minOf(sx * gsx, sy * gsy)).coerceIn(0f, maxR), alpha)
     }
 
     fun pushFrostNow() {
@@ -758,7 +770,7 @@ half4 main(float2 fragCoord) {
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
     // Frosted slate-dark tint (dark) / richer frosted milky-white tint (light)
-    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float3 tintRgb = mix(float3(0.085, 0.085, 0.085), float3(0.96, 0.96, 0.96), uIsLight);
     float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
@@ -766,7 +778,7 @@ half4 main(float2 fragCoord) {
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
         float glare = smoothstep(0.62, 0.95, postLuma);
-        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
+        rgb = mix(rgb, float3(0.085, 0.085, 0.085), glare * 0.22);
     } else {
         float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
         rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);
@@ -897,11 +909,11 @@ internal fun androidx.compose.ui.Modifier.liquidGlassMenu(
     }
 
     val tint = when {
-        composeBackdrop != null -> if (isLight) Color(0x52F4F5F9) else Color(0x5A1A1C24)
-        hasCanvasBackdrop && overPanel -> if (isLight) Color(0x8AF0F1F6) else Color(0x8A1B1D24)
-        hasCanvasBackdrop -> if (isLight) Color(0x1CFFFFFF) else Color(0x22161820)
-        overPanel -> if (isLight) Color(0xDCF2F3F7) else Color(0xDC1E2028)
-        else -> if (isLight) Color(0xCCF5F6FA) else Color(0xCC1C1E26)
+        composeBackdrop != null -> if (isLight) Color(0x52F5F5F5) else Color(0x5A1C1C1C)
+        hasCanvasBackdrop && overPanel -> if (isLight) Color(0x8AF2F2F2) else Color(0x8A1C1C1C)
+        hasCanvasBackdrop -> if (isLight) Color(0x1CFFFFFF) else Color(0x22181818)
+        overPanel -> if (isLight) Color(0xDCF2F2F2) else Color(0xDC1E1E1E)
+        else -> if (isLight) Color(0xCCF5F5F5) else Color(0xCC1E1E1E)
     }
     val sheen = androidx.compose.ui.graphics.Brush.linearGradient(
         listOf(

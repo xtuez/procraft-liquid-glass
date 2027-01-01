@@ -105,10 +105,10 @@ fun <T : Any> Alert(
     val glassOn = !Pc.disableLiquidGlass
     val useGalleryGlass = glassOn && galleryGlass != null
     val scrimAlpha = if (glassOn) (if (Pc.light) 0.22f else 0.42f) else ALERT_DIM
-    val titleInk = if (glassOn) (if (Pc.light) Color(0xFF111216) else Color.White) else AlertInk
-    val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC1E2026) else Color(0xD8E8EAF0)) else AlertInk
+    val titleInk = if (glassOn) (if (Pc.light) Color(0xFF141414) else Color.White) else AlertInk
+    val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC222222) else Color(0xD8EAEAEA)) else AlertInk
     val cancelFill = if (glassOn) (if (Pc.light) Color(0x1E000000) else Color(0x26FFFFFF)) else AlertCancelFill
-    val cancelInk = if (glassOn) (if (Pc.light) Color(0xFF141418) else Color.White) else AlertCancelInk
+    val cancelInk = if (glassOn) (if (Pc.light) Color(0xFF141414) else Color.White) else AlertCancelInk
     val cancelBorder = Color.Transparent
     val destroyFill = if (glassOn) (if (Pc.light) Color(0xEBFF2D2B) else Color(0xE2FF3B30)) else AlertDestroyFill
     val accentFill = if (glassOn) Pc.Accent.copy(alpha = 0.88f) else Pc.Accent
@@ -157,7 +157,7 @@ fun <T : Any> Alert(
                         .fillMaxWidth()
                         .then(
                             if (useGalleryGlass) {
-                                Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x34101218))
+                                Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x24141414))
                             } else {
                                 Modifier
                             },
@@ -206,12 +206,13 @@ fun <T : Any> Alert(
             }
 
             if (useGalleryGlass) {
+                val rimCol = if (Pc.light) Color(0x99FFFFFF) else Color(0x30FFFFFF)
                 GalleryLiquidGlassSurface(
                     corner = 28.dp,
                     galleryLayer = galleryGlass!!.layer,
                     galleryOrigin = { galleryGlass.originProvider() },
                     scrollTick = { galleryGlass.scrollTickProvider() + (shown * 1000f).toInt() },
-                    modifier = animMod,
+                    modifier = animMod.border(0.85.dp, rimCol, SmoothRoundedCornerShape(28.dp)),
                 ) {
                     cardInner()
                 }
@@ -311,10 +312,10 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
     val glassOn = !Pc.disableLiquidGlass
     val useGalleryGlass = glassOn && galleryGlass != null
     val scrimAlpha = if (glassOn) (if (Pc.light) 0.22f else 0.42f) else ALERT_DIM
-    val titleInk = if (glassOn) (if (Pc.light) Color(0xFF111216) else Color.White) else AlertInk
-    val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC1E2026) else Color(0xD8E8EAF0)) else AlertInk
+    val titleInk = if (glassOn) (if (Pc.light) Color(0xFF141414) else Color.White) else AlertInk
+    val bodyInk = if (glassOn) (if (Pc.light) Color(0xCC222222) else Color(0xD8EAEAEA)) else AlertInk
     val cancelFill = if (glassOn) (if (Pc.light) Color(0x1E000000) else Color(0x26FFFFFF)) else AlertCancelFill
-    val cancelInk = if (glassOn) (if (Pc.light) Color(0xFF141418) else Color.White) else AlertCancelInk
+    val cancelInk = if (glassOn) (if (Pc.light) Color(0xFF141414) else Color.White) else AlertCancelInk
     val cancelBorder = Color.Transparent
 
     val cardOverlay: @Composable () -> Unit = {
@@ -335,7 +336,7 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
                         .fillMaxWidth()
                         .then(
                             if (useGalleryGlass) {
-                                Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x34101218))
+                                Modifier.background(if (Pc.light) Color(0x28FFFFFF) else Color(0x24141414))
                             } else {
                                 Modifier
                             },

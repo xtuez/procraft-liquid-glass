@@ -16,7 +16,9 @@ import android.provider.Settings
 import android.util.LruCache
 import android.util.Size as AndroidSize
 import android.view.ViewTreeObserver
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -47,6 +49,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -93,6 +96,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -103,10 +107,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -415,52 +421,52 @@ internal fun scanProjectStorage(
     entries: List<GalleryEntry>,
     diskCacheDir: File,
 ): List<ProjectStorageItem> {
-    val cachePool = diskCacheDir.listFiles()?.filter { it.isFile } ?: emptyList()
-    val items = mutableListOf<ProjectStorageItem>()
-
-    fun inspect(art: Artwork, stackName: String?) {
-        val tlDir = File(art.dir, "timelapse")
-        val tlBytes = dirBytes(tlDir)
-        val totalDir = dirBytes(art.dir)
-        val artBytes = (totalDir - tlBytes).coerceAtLeast(0L)
-        val key = art.dir.name
-        val subDir = File(diskCacheDir, diskCacheArtworkKey(art.dir))
-        val subFiles = if (subDir.isDirectory) subDir.listFiles()?.filter { it.isFile } ?: emptyList() else emptyList()
-        val boardsDir = File(art.dir, "boards")
-        val boardFiles = if (boardsDir.isDirectory) {
-            boardsDir.listFiles()
-                ?.filter { it.isDirectory }
-                ?.flatMap { bd ->
-                    val bCache = File(diskCacheDir, diskCacheArtworkKey(bd))
-                    if (bCache.isDirectory) bCache.listFiles()?.filter { it.isFile } ?: emptyList() else emptyList()
-                } ?: emptyList()
-        } else {
-            emptyList()
-        }
-        val matchedCache = subFiles + boardFiles + cachePool.filter { it.name.contains(key, ignoreCase = true) }
-        val cBytes = matchedCache.sumOf { it.length() }
-        items.add(
-            ProjectStorageItem(
-                artwork = art,
-                stackName = stackName,
-                artworkBytes = artBytes,
-                timelapseBytes = tlBytes,
-                cacheBytes = cBytes,
-                cacheFiles = matchedCache,
-            ),
-        )
-    }
-
+    val flat = mutableListOf<Pair<Artwork, String?>>()
     val seen = HashSet<String>()
     for (e in entries) {
         when (e) {
-            is Artwork -> if (seen.add(e.dir.path)) inspect(e, null)
+            is Artwork -> if (seen.add(e.dir.path)) flat.add(e to null)
             is Stack -> e.artworks.forEach { art ->
-                if (seen.add(art.dir.path)) inspect(art, e.name)
+                if (seen.add(art.dir.path)) flat.add(art to e.name)
             }
         }
     }
-    return items.sortedByDescending { it.totalBytes }
+    if (flat.isEmpty()) return emptyList()
+
+    val scanned = runCatching {
+        io.github.artcraftandroid.procraft.core.scanProjectsStorage(
+            flat.map { it.first.dir.path },
+            diskCacheDir.path,
+        )
+    }.getOrNull()
+
+    if (scanned != null && scanned.size == flat.size) {
+        return flat.indices.map { i ->
+            val (art, stackName) = flat[i]
+            val r = scanned[i]
+            ProjectStorageItem(
+                artwork = art,
+                stackName = stackName,
+                artworkBytes = r.artworkBytes.toLong(),
+                timelapseBytes = r.timelapseBytes.toLong(),
+                cacheBytes = r.cacheBytes.toLong(),
+                cacheFiles = r.cachePaths.map(::File),
+            )
+        }.sortedByDescending { it.totalBytes }
+    }
+
+    return flat.map { (art, stackName) ->
+        val tlBytes = dirBytes(File(art.dir, "timelapse"))
+        val totalDir = dirBytes(art.dir)
+        ProjectStorageItem(
+            artwork = art,
+            stackName = stackName,
+            artworkBytes = (totalDir - tlBytes).coerceAtLeast(0L),
+            timelapseBytes = tlBytes,
+            cacheBytes = 0L,
+            cacheFiles = emptyList(),
+        )
+    }.sortedByDescending { it.totalBytes }
 }
 
 internal data class StackTreeNode(
@@ -1163,13 +1169,27 @@ private fun loadDevicePhotoThumb(context: Context, item: DeviceMediaPhoto): Imag
     return img
 }
 
+private fun loadDevicePhotoPreview(context: Context, uri: Uri): ImageBitmap? = runCatching {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    val maxSide = maxOf(opts.outWidth, opts.outHeight).coerceAtLeast(1)
+    var sample = 1
+    while (maxSide / (sample * 2) >= 1600) sample *= 2
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }?.asImageBitmap()
+}.getOrNull()
+
 @Composable
 private fun DeviceMediaTile(
     item: DeviceMediaPhoto,
+    selecting: Boolean = false,
+    selectedOrder: Int = 0,
     onThumbReady: () -> Unit = {},
-    onClick: () -> Unit,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val thumb by produceState<ImageBitmap?>(MediaThumbCache.get(item.id), item.id) {
         if (value == null) {
             val loaded = withContext(Dispatchers.IO) { loadDevicePhotoThumb(context, item) }
@@ -1177,14 +1197,25 @@ private fun DeviceMediaTile(
             if (loaded != null) onThumbReady()
         }
     }
+    val chosen = selectedOrder > 0
     val tileBg = if (Pc.light) Color(0x14000000) else Color(0x1AFFFFFF)
+    val shape = SmoothRoundedCornerShape(10.dp)
     Box(
         Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .clip(SmoothRoundedCornerShape(10.dp))
+            .clip(shape)
             .background(tileBg)
-            .clickable(onClick = onClick),
+            .then(if (chosen) Modifier.border(2.5.dp, Pc.Accent, shape) else Modifier)
+            .pointerInput(item.id, selecting, selectedOrder) {
+                detectTapGestures(
+                    onTap = { onTap() },
+                    onLongPress = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        onLongPress()
+                    },
+                )
+            },
     ) {
         val img = thumb
         if (img != null) {
@@ -1194,6 +1225,31 @@ private fun DeviceMediaTile(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+        if (chosen) {
+            Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
+        }
+        if (selecting) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (chosen) Pc.Accent else Color(0x66000000))
+                    .border(1.5.dp, Color.White, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (chosen) {
+                    Text(
+                        text = selectedOrder.toString(),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
         if (item.width > 0 && item.height > 0) {
             Box(
@@ -1216,8 +1272,11 @@ internal fun GalleryMediaBrowserView(
     topPadding: Dp,
     screenWidth: Dp,
     onPickPhoto: (Uri) -> Unit,
+    onPickPhotos: ((List<Uri>) -> Unit)? = null,
     onOpenSystemPicker: () -> Unit,
     onGridReady: ((LazyGridState) -> Unit)? = null,
+    previewTopPadding: Dp = topPadding,
+    onPreviewChanged: ((Boolean) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -1250,7 +1309,7 @@ internal fun GalleryMediaBrowserView(
     }
 
     val isLight = Pc.light
-    val cardBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1C1D21)
+    val cardBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1C1C1C)
     val cardBorder = if (isLight) Color(0x14000000) else Color(0x1AFFFFFF)
 
     if (access == MediaAccessLevel.NONE) {
@@ -1379,18 +1438,80 @@ internal fun GalleryMediaBrowserView(
     val mediaBg = Pc.GalleryBackground
     val gridContentTop = topPadding + (if (access == MediaAccessLevel.PARTIAL) 104.dp else 56.dp)
 
+    // Preview on tap + Hold for multi-select import (works across BOTH Full and IbisCraft modes)
+    var selecting by remember { mutableStateOf(false) }
+    val selectedIds = remember { mutableStateListOf<Long>() }
+    var previewIndex by remember { mutableStateOf<Int?>(null) }
+
+    fun toggleSelectPhoto(id: Long) {
+        if (id in selectedIds) {
+            selectedIds.remove(id)
+            if (selectedIds.isEmpty()) selecting = false
+        } else {
+            selectedIds.add(id)
+            selecting = true
+        }
+    }
+
+    fun commitMultiImport() {
+        val idSet = selectedIds.toList()
+        val byId = allPhotos.associateBy { it.id }
+        val uris = idSet.mapNotNull { byId[it]?.uri }
+        selectedIds.clear()
+        selecting = false
+        previewIndex = null
+        if (uris.isEmpty()) return
+        if (onPickPhotos != null) {
+            onPickPhotos(uris)
+        } else if (uris.size == 1) {
+            onPickPhoto(uris[0])
+        } else {
+            uris.forEach(onPickPhoto)
+        }
+    }
+
+    val isPreviewing = previewIndex != null
+    LaunchedEffect(isPreviewing) {
+        onPreviewChanged?.invoke(isPreviewing)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onPreviewChanged?.invoke(false) }
+    }
+
+    BackHandler(enabled = previewIndex != null || selecting) {
+        when {
+            previewIndex != null -> previewIndex = null
+            selecting -> {
+                selectedIds.clear()
+                selecting = false
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         // Fullscreen photo grid recorded into mediaLayer so photos scroll seamlessly behind the floating category pills
         Box(
             Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    if (previewIndex != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val bPx = 18f * this.density
+                        renderEffect = RenderEffect.createBlurEffect(bPx, bPx, android.graphics.Shader.TileMode.CLAMP).asComposeRenderEffect()
+                    } else {
+                        renderEffect = null
+                    }
+                }
                 .onGloballyPositioned { mediaCoordsRef[0] = it; mediaOrigin = it.positionInWindow() }
                 .drawWithContent {
-                    mediaLayer.record {
-                        drawRect(mediaBg)
-                        this@drawWithContent.drawContent()
+                    if (!Pc.disableLiquidGlass) {
+                        mediaLayer.record {
+                            drawRect(mediaBg)
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(mediaLayer)
+                    } else {
+                        drawContent()
                     }
-                    drawLayer(mediaLayer)
                 },
         ) {
             if (shownPhotos.isEmpty()) {
@@ -1406,27 +1527,61 @@ internal fun GalleryMediaBrowserView(
                     state = mediaGrid,
                     columns = GridCells.Fixed(cols),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = gridContentTop, start = 18.dp, end = 18.dp, bottom = 28.dp),
+                    contentPadding = PaddingValues(
+                        top = gridContentTop,
+                        start = 18.dp,
+                        end = 18.dp,
+                        bottom = if (selecting) 96.dp else 28.dp,
+                    ),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(shownPhotos, key = { it.id }) { item ->
+                    gridItemsIndexed(shownPhotos, key = { _, it -> it.id }) { idx, item ->
+                        val order = selectedIds.indexOf(item.id).let { if (it >= 0) it + 1 else 0 }
                         DeviceMediaTile(
                             item = item,
+                            selecting = selecting,
+                            selectedOrder = order,
                             onThumbReady = { thumbLoadedTick++ },
-                            onClick = { onPickPhoto(item.uri) },
+                            onTap = {
+                                if (selecting) {
+                                    toggleSelectPhoto(item.id)
+                                } else {
+                                    previewIndex = idx
+                                }
+                            },
+                            onLongPress = {
+                                if (!selecting) {
+                                    selecting = true
+                                    if (item.id !in selectedIds) selectedIds.add(item.id)
+                                } else {
+                                    toggleSelectPhoto(item.id)
+                                }
+                            },
                         )
                     }
                 }
             }
         }
 
-        // Floating Liquid Glass Category Bar & optional Partial-Access Banner
+        // Floating Liquid Glass Category Bar & optional Partial-Access Banner (blurs behind Photo Preview)
         Column(
             Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .padding(top = topPadding),
+                .padding(top = topPadding)
+                .graphicsLayer {
+                    if (previewIndex != null) {
+                        alpha = 0.42f
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val bPx = 18f * this.density
+                            renderEffect = RenderEffect.createBlurEffect(bPx, bPx, android.graphics.Shader.TileMode.CLAMP).asComposeRenderEffect()
+                        }
+                    } else {
+                        alpha = 1f
+                        renderEffect = null
+                    }
+                },
         ) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -1557,6 +1712,258 @@ internal fun GalleryMediaBrowserView(
                 }
             }
         }
+
+        // Floating Liquid Glass Multi-Select Import Bar
+        if (selecting && selectedIds.isNotEmpty() && previewIndex == null) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 18.dp, vertical = 18.dp)
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth(),
+            ) {
+                GalleryLiquidGlassSurface(
+                    corner = 24.dp,
+                    galleryLayer = mediaLayer,
+                    galleryOrigin = liveMediaOrigin,
+                    scrollTick = mediaScrollTick,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(if (isLight) Color(0x14000000) else Color(0x1FFFFFFF))
+                                    .clickable {
+                                        selectedIds.clear()
+                                        selecting = false
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(tr("Cancel"), color = Pc.GalleryTitle, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                            }
+                            Text(
+                                text = "${selectedIds.size} ${tr("Selected")}",
+                                color = Pc.GalleryTitle,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(Pc.Accent)
+                                .clickable { commitMultiImport() }
+                                .padding(horizontal = 18.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = "${tr("Import")} (${selectedIds.size})",
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fullscreen Photo Preview Overlay (tap photo to preview, swipe left/right, explicit Import button)
+        val pIdx = previewIndex?.takeIf { it in shownPhotos.indices }
+        if (pIdx != null) {
+            val photo = shownPhotos[pIdx]
+            val cachedThumb = remember(photo.id) { MediaThumbCache.get(photo.id) }
+            val sharpPhoto by produceState<ImageBitmap?>(cachedThumb, photo.id) {
+                value = cachedThumb
+                val loaded = withContext(Dispatchers.IO) { loadDevicePhotoPreview(context, photo.uri) }
+                if (loaded != null) value = loaded
+            }
+            var dragX by remember(photo.id) { mutableFloatStateOf(0f) }
+            val isChosen = photo.id in selectedIds
+            val densityNow = LocalDensity.current
+
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(if (isLight) Color(0xCCECECEC) else Color(0xC8000000))
+                    .pointerInput(pIdx, shownPhotos.size) {
+                        detectTapGestures { previewIndex = null }
+                    }
+                    .pointerInput(pIdx, shownPhotos.size) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                val thresh = with(densityNow) { 64.dp.toPx() }
+                                if (dragX < -thresh && pIdx < shownPhotos.lastIndex) {
+                                    previewIndex = pIdx + 1
+                                } else if (dragX > thresh && pIdx > 0) {
+                                    previewIndex = pIdx - 1
+                                }
+                                dragX = 0f
+                            },
+                            onDragCancel = { dragX = 0f },
+                            onHorizontalDrag = { change, amount ->
+                                change.consume()
+                                val resist = if ((dragX + amount > 0f && pIdx == 0) || (dragX + amount < 0f && pIdx == shownPhotos.lastIndex)) 0.25f else 1f
+                                dragX += amount * resist
+                            },
+                        )
+                    },
+            ) {
+                // Main Preview Image
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(top = previewTopPadding + 62.dp, bottom = 92.dp, start = 20.dp, end = 20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val img = sharpPhoto
+                    if (img != null) {
+                        Image(
+                            bitmap = img,
+                            contentDescription = photo.name,
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.Medium,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    translationX = dragX
+                                }
+                                .clip(SmoothRoundedCornerShape(16.dp))
+                                .pointerInput(Unit) { detectTapGestures { } },
+                        )
+                    }
+                }
+
+                // Top Preview Bar
+                Row(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(top = previewTopPadding + 10.dp, start = 16.dp, end = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GalleryLiquidGlassPill(
+                        galleryLayer = mediaLayer,
+                        galleryOrigin = liveMediaOrigin,
+                        scrollTick = mediaScrollTick,
+                        modifier = Modifier.height(40.dp),
+                        onClick = { previewIndex = null },
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.GalleryTitle, modifier = Modifier.size(16.dp))
+                            Text(tr("Back"), color = Pc.GalleryTitle, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+
+                    GalleryLiquidGlassPill(
+                        galleryLayer = mediaLayer,
+                        galleryOrigin = liveMediaOrigin,
+                        scrollTick = mediaScrollTick,
+                        modifier = Modifier.height(38.dp).widthIn(max = 260.dp),
+                    ) {
+                        Text(
+                            text = photo.name.ifBlank { "${pIdx + 1} / ${shownPhotos.size}" },
+                            color = Pc.GalleryTitle,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                        )
+                    }
+
+                    GalleryLiquidGlassPill(
+                        galleryLayer = mediaLayer,
+                        galleryOrigin = liveMediaOrigin,
+                        scrollTick = mediaScrollTick,
+                        modifier = Modifier.height(40.dp),
+                        onClick = {
+                            toggleSelectPhoto(photo.id)
+                            previewIndex = null
+                        },
+                    ) {
+                        Text(
+                            text = if (isChosen) tr("Selected") else tr("Select"),
+                            color = if (isChosen) Pc.Accent else Pc.GalleryTitle,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                        )
+                    }
+                }
+
+                // Bottom Preview Action Bar (Resolution + Import button)
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 18.dp, vertical = 18.dp)
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .pointerInput(Unit) { detectTapGestures { } },
+                ) {
+                    GalleryLiquidGlassSurface(
+                        corner = 22.dp,
+                        galleryLayer = mediaLayer,
+                        galleryOrigin = liveMediaOrigin,
+                        scrollTick = mediaScrollTick,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = photo.bucket,
+                                    color = Pc.GalleryTitle,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val dim = if (photo.width > 0 && photo.height > 0) "${photo.width} × ${photo.height} px  ·  " else ""
+                                Text(
+                                    text = "$dim${pIdx + 1} / ${shownPhotos.size}",
+                                    color = Pc.GallerySize,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .clip(SmoothRoundedCornerShape(14.dp))
+                                    .background(Pc.Accent)
+                                    .clickable {
+                                        previewIndex = null
+                                        onPickPhoto(photo.uri)
+                                    }
+                                    .padding(horizontal = 22.dp, vertical = 10.dp),
+                            ) {
+                                Text(tr("Import"), color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1579,7 +1986,7 @@ internal fun GallerySortMenu(
         ) {
             Text(
                 "Sort By",
-                color = Pc.GallerySize,
+                color = if (Pc.light) Color(0xFF5E5E5E) else Color(0xFFD0D0D0),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -1604,7 +2011,7 @@ internal fun GallerySortMenu(
                 ) {
                     Text(
                         mode.label,
-                        color = if (chosen || hovered) Pc.Accent else Pc.GalleryText,
+                        color = if (chosen || hovered) Pc.Accent else if (Pc.light) Color(0xFF1C1C1C) else Color.White,
                         fontSize = 15.sp,
                         fontWeight = if (chosen || hovered) FontWeight.SemiBold else FontWeight.Normal,
                     )
@@ -1682,7 +2089,7 @@ internal fun SwipeTagDotsBar(
             dotsRow()
         }
     } else {
-        val bg = if (Pc.light) Color(0xEBFFFFFF) else Color(0xCC1C1C20)
+        val bg = if (Pc.light) Color(0xEBFFFFFF) else Color(0xCC1C1C1C)
         val rim = if (Pc.light) Color(0x28000000) else Color(0x36FFFFFF)
         Box(
             Modifier
@@ -1699,20 +2106,36 @@ internal fun SwipeTagDotsBar(
 // App Storage Page (Disk Cache + Per-Project Usage Bars like App Details)
 // =========================================================================
 
+private object StorageThumbCache {
+    private val cache = object : LruCache<String, ImageBitmap>(180) {}
+    fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+    fun put(key: String, bmp: ImageBitmap) = synchronized(cache) { cache.put(key, bmp) }
+}
+
 @Composable
 private fun Pro6StorageThumb(file: File, modifier: Modifier = Modifier) {
-    val bmp by produceState<ImageBitmap?>(null, file.path, file.lastModified()) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                if (!file.exists()) return@runCatching null
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.path, bounds)
-                val maxSide = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-                val opts = BitmapFactory.Options().apply {
-                    inSampleSize = (maxSide / 160).coerceAtLeast(1)
-                }
-                BitmapFactory.decodeFile(file.path, opts)?.asImageBitmap()
-            }.getOrNull()
+    val cacheKey = file.path
+    val initial = remember(cacheKey) {
+        StorageThumbCache.get(cacheKey) ?: peekShownThumbnail(cacheKey)
+    }
+    val bmp by produceState<ImageBitmap?>(initial, cacheKey) {
+        if (value == null) {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!file.exists()) return@runCatching null
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(file.path, bounds)
+                    val maxSide = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = (maxSide / 160).coerceAtLeast(1)
+                    }
+                    BitmapFactory.decodeFile(file.path, opts)?.asImageBitmap()
+                }.getOrNull()
+            }
+            if (loaded != null) {
+                StorageThumbCache.put(cacheKey, loaded)
+                value = loaded
+            }
         }
     }
     Box(
@@ -1741,12 +2164,12 @@ internal fun GalleryAppStorageView(
     onRefreshStorage: () -> Unit,
 ) {
     val isLight = Pc.light
-    val cardBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1C1D21)
+    val cardBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1C1C1C)
     val cardBorder = if (isLight) Color(0x14000000) else Color(0x18FFFFFF)
     val barTrack = if (isLight) Color(0x14000000) else Color(0x1CFFFFFF)
     val divider = if (isLight) Color(0x12000000) else Color(0x14FFFFFF)
 
-    val limitBytes = remember(vm.diskCacheUsedBytes) { vm.diskCacheLimitBytes() }
+    val limitBytes = remember(vm.diskCacheUsedBytes) { vm.diskCacheLimitBytesCached() }
     var enabled by remember(vm.diskCacheEnabled) { mutableStateOf(vm.diskCacheEnabled) }
     var sliderMb by remember(vm.diskCacheMaxBytes, limitBytes) {
         mutableStateOf((vm.diskCacheMaxBytes.toFloat() / (1024f * 1024f)).coerceIn(0f, (limitBytes.toFloat() / (1024f * 1024f))))
@@ -1779,11 +2202,15 @@ internal fun GalleryAppStorageView(
                 .fillMaxSize()
                 .onGloballyPositioned { storageCoordsRef[0] = it; storageOrigin = it.positionInWindow() }
                 .drawWithContent {
-                    storageLayer.record {
-                        drawRect(storageBg)
-                        this@drawWithContent.drawContent()
+                    if (!Pc.disableLiquidGlass && inspecting != null) {
+                        storageLayer.record {
+                            drawRect(storageBg)
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(storageLayer)
+                    } else {
+                        drawContent()
                     }
-                    drawLayer(storageLayer)
                 },
         ) {
         LazyColumn(
@@ -2121,8 +2548,9 @@ internal fun GalleryAppStorageView(
                     onOpenArtwork(detail.artwork)
                 },
                 onClearProjectCache = {
-                    detail.cacheFiles.forEach { runCatching { it.delete() } }
-                    vm.syncDiskCache()
+                    val paths = detail.cacheFiles.map { it.path }
+                    runCatching { io.github.artcraftandroid.procraft.core.deletePathsNative(paths) }
+                    vm.syncDiskCacheAsync()
                     onRefreshStorage()
                     inspecting = null
                 },

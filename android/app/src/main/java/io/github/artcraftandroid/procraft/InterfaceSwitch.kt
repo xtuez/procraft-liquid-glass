@@ -16,13 +16,15 @@ object InterfaceSwitch {
     const val OPEN_ARTWORK = "io.github.artcraftandroid.procraft.OPEN_ARTWORK"
 
     /** Prefs' row: the interfaces it names, as the switch is called. */
-    val CHOICES by localized { listOf("Pocket", tr("Full")) }
+    val CHOICES by localized { listOf("Pocket", tr("Full"), "IbisCraft") }
 
-    /** The row's choice in the full interface: Full. */
+    /** Row indices in [CHOICES]. */
+    const val POCKET_ROW = 0
     const val FULL_ROW = 1
+    const val IBISCRAFT_ROW = 2
 
-    /** Whether picking [index] on the full interface's row leaves for the phone's (picking Full does nothing). */
-    fun switchPicked(index: Int): Boolean = index in CHOICES.indices && index != FULL_ROW
+    /** Whether picking [index] leaves for the phone interface (Pocket). */
+    fun switchPicked(index: Int): Boolean = index == POCKET_ROW
 
     /** The interface this download starts on until one is picked. */
     fun buildDefault(context: Context): InterfaceChoice =

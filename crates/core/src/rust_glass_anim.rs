@@ -637,3 +637,423 @@ impl RustGlassAnim {
         s.snapshot()
     }
 }
+// =========================================================================
+// Pure-Rust IbisCraft Animation Engines (Portal Reveal, Stage Zoom-Morph, Scalar Spring)
+// =========================================================================
+
+#[derive(Clone, Copy, Debug, uniffi::Record)]
+pub struct RustScalarStep {
+    pub value: f32,
+    pub moving: bool,
+}
+
+#[derive(Debug)]
+struct ScalarSpringInner {
+    spring: Spring,
+    target: f32,
+    tuning: Tuning,
+    moving: bool,
+}
+
+/// Reusable pure-Rust damped harmonic spring for any UI scalar (heights, reveals, pills).
+#[derive(uniffi::Object)]
+pub struct RustScalarSpring {
+    inner: Mutex<ScalarSpringInner>,
+}
+
+#[uniffi::export]
+impl RustScalarSpring {
+    #[uniffi::constructor]
+    pub fn new(initial: f32, response: f32, damping: f32) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ScalarSpringInner {
+                spring: Spring::new(initial),
+                target: initial,
+                tuning: Tuning::new(response.clamp(0.08, 2.0), damping.clamp(0.15, 1.0)),
+                moving: false,
+            }),
+        })
+    }
+
+    pub fn set_target(&self, target: f32) -> RustScalarStep {
+        let mut s = self.inner.lock().unwrap();
+        s.target = target;
+        s.moving = (s.spring.value - target).abs() > 0.0005 || s.spring.velocity.abs() > 0.0005;
+        RustScalarStep { value: s.spring.value, moving: s.moving }
+    }
+
+    pub fn snap(&self, value: f32) -> f32 {
+        let mut s = self.inner.lock().unwrap();
+        s.target = value;
+        s.spring.set(value);
+        s.moving = false;
+        s.spring.value
+    }
+
+    pub fn step(&self, dt_sec: f32) -> RustScalarStep {
+        let mut s = self.inner.lock().unwrap();
+        let dt = dt_sec.clamp(0.001, 0.033);
+        let target = s.target;
+        let tuning = s.tuning;
+        s.moving = s.spring.step(target, tuning, dt);
+        RustScalarStep { value: s.spring.value, moving: s.moving }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.inner.lock().unwrap().spring.value
+    }
+}
+
+/// One frame of the circular expanding Liquid Glass portal (Home orb -> My Gallery / Photos).
+#[derive(Clone, Copy, Debug, uniffi::Record)]
+pub struct RustIbisPortalFrame {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub radius_px: f32,
+    pub refract_strength: f32,
+    pub rim_alpha: f32,
+    pub bg_scale: f32,
+    pub bg_dim: f32,
+    pub content_scale: f32,
+    pub progress: f32,
+    pub zoom_progress: f32,
+    pub visible: bool,
+    pub moving: bool,
+    pub settled: bool,
+}
+
+#[derive(Debug)]
+struct IbisPortalInner {
+    open: bool,
+    live: bool,
+    moving: bool,
+    cx: f32,
+    cy: f32,
+    start_r: f32,
+    max_r: f32,
+    mask_spring: Spring,
+    zoom_spring: Spring,
+}
+
+impl IbisPortalInner {
+    fn snapshot(&self) -> RustIbisPortalFrame {
+        let p = self.mask_spring.value.clamp(0.0, 1.0);
+        let zp = self.zoom_spring.value.clamp(0.0, 1.0);
+        let rad_curve = p.powf(0.86);
+        let radius_px = lerp(self.start_r, self.max_r * 1.04, rad_curve).max(1.0);
+        let mask_done = self.open && p >= 0.995;
+        let bell = (p * PI).sin().clamp(0.0, 1.0);
+        let refract_strength = if mask_done {
+            0.0
+        } else {
+            bell.powf(0.75) * (1.0 - smoothstep(0.84, 0.995, p))
+        };
+        let rim_alpha = if mask_done {
+            0.0
+        } else {
+            smoothstep(0.0, 0.08, p) * (1.0 - smoothstep(0.78, 0.985, p))
+        };
+        let settled = self.open && !self.moving && p >= 0.995 && zp >= 0.995;
+        RustIbisPortalFrame {
+            center_x: self.cx,
+            center_y: self.cy,
+            radius_px,
+            refract_strength,
+            rim_alpha,
+            bg_scale: lerp(1.0, 0.94, p),
+            bg_dim: 0.30 * p,
+            content_scale: lerp(1.24, 1.0, smoothstep(0.0, 1.0, zp)),
+            progress: p,
+            zoom_progress: zp,
+            visible: self.live,
+            moving: self.moving,
+            settled,
+        }
+    }
+}
+
+/// Pure-Rust circular Liquid Glass portal reveal controller (100% interruptible).
+#[derive(uniffi::Object)]
+pub struct RustIbisPortalAnim {
+    inner: Mutex<IbisPortalInner>,
+}
+
+#[uniffi::export]
+impl RustIbisPortalAnim {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(IbisPortalInner {
+                open: false,
+                live: false,
+                moving: false,
+                cx: 0.0,
+                cy: 0.0,
+                start_r: 52.0,
+                max_r: 1200.0,
+                mask_spring: Spring::new(0.0),
+                zoom_spring: Spring::new(0.0),
+            }),
+        })
+    }
+
+    pub fn configure(&self, cx: f32, cy: f32, start_r: f32, max_r: f32) -> RustIbisPortalFrame {
+        let mut s = self.inner.lock().unwrap();
+        s.cx = cx;
+        s.cy = cy;
+        s.start_r = start_r.max(8.0);
+        s.max_r = max_r.max(s.start_r + 16.0);
+        s.snapshot()
+    }
+
+    pub fn set_open(&self, open: bool) -> RustIbisPortalFrame {
+        let mut s = self.inner.lock().unwrap();
+        let was_live = s.live;
+        s.open = open;
+        if open {
+            s.live = true;
+            s.moving = true;
+            if !was_live {
+                s.mask_spring = Spring::new(0.0);
+                s.zoom_spring = Spring::new(0.0);
+                // Mask leads smoothly while zoom-out trails behind
+                s.mask_spring.velocity = 0.55;
+                s.zoom_spring.velocity = 0.0;
+            }
+        } else if s.live {
+            s.moving = true;
+        }
+        s.snapshot()
+    }
+
+    pub fn snap(&self, open: bool) -> RustIbisPortalFrame {
+        let mut s = self.inner.lock().unwrap();
+        s.open = open;
+        s.live = open;
+        s.moving = false;
+        let v = if open { 1.0 } else { 0.0 };
+        s.mask_spring.set(v);
+        s.zoom_spring.set(v);
+        s.snapshot()
+    }
+
+    pub fn step(&self, dt_sec: f32) -> RustIbisPortalFrame {
+        let mut s = self.inner.lock().unwrap();
+        let dt = dt_sec.clamp(0.001, 0.033);
+        if !s.live {
+            s.moving = false;
+            return s.snapshot();
+        }
+        let (goal, mask_tune, zoom_tune) = if s.open {
+            // Unhurried circular reveal (0.60s) with noticeably slower trailing zoom-out (0.84s)
+            (1.0, Tuning::new(0.60, 0.90), Tuning::new(0.84, 0.86))
+        } else {
+            (-0.03, Tuning::new(0.46, 0.94), Tuning::new(0.42, 0.94))
+        };
+        let mut moving = s.mask_spring.step(goal, mask_tune, dt);
+        moving |= s.zoom_spring.step(goal, zoom_tune, dt);
+        if !s.open && (!moving || s.mask_spring.value <= 0.003) {
+            s.live = false;
+            s.moving = false;
+            s.mask_spring.set(0.0);
+            s.zoom_spring.set(0.0);
+            return s.snapshot();
+        }
+        s.moving = moving;
+        s.snapshot()
+    }
+
+    pub fn current_frame(&self) -> RustIbisPortalFrame {
+        self.inner.lock().unwrap().snapshot()
+    }
+}
+
+/// One frame of the pure-Rust zoom-morph transition (My Gallery grid cell <-> Stage Preview).
+#[derive(Clone, Copy, Debug, uniffi::Record)]
+pub struct RustIbisStageFrame {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub corner_px: f32,
+    pub rot_x: f32,
+    pub rot_y: f32,
+    pub bg_scale: f32,
+    pub bg_dim: f32,
+    pub ui_alpha: f32,
+    pub progress: f32,
+    pub visible: bool,
+    pub moving: bool,
+    pub settled: bool,
+}
+
+#[derive(Debug)]
+struct IbisStageInner {
+    open: bool,
+    live: bool,
+    moving: bool,
+    from: Rect,
+    to: Rect,
+    from_corner_px: f32,
+    to_corner_px: f32,
+    win_w: f32,
+    win_h: f32,
+    pos_spring: Spring,
+    size_spring: Spring,
+}
+
+impl IbisStageInner {
+    fn snapshot(&self) -> RustIbisStageFrame {
+        let p_raw = self.pos_spring.value;
+        let s_raw = self.size_spring.value;
+        let p = p_raw.clamp(0.0, 1.0);
+        let s = s_raw.clamp(0.0, 1.0);
+
+        let fc = self.from.center();
+        let tc = self.to.center();
+        let cx = lerp(fc.x, tc.x, p_raw.clamp(-0.05, 1.06));
+        let cy = lerp(fc.y, tc.y, p_raw.clamp(-0.05, 1.06));
+        let w = lerp(self.from.width().max(2.0), self.to.width().max(2.0), s_raw.clamp(0.0, 1.06)).max(2.0);
+        let h = lerp(self.from.height().max(2.0), self.to.height().max(2.0), s_raw.clamp(0.0, 1.06)).max(2.0);
+
+        let win_cx = (self.win_w * 0.5).max(1.0);
+        let win_cy = (self.win_h * 0.5).max(1.0);
+        let nx = ((fc.x - win_cx) / win_cx).clamp(-1.0, 1.0);
+        let ny = ((fc.y - win_cy) / win_cy).clamp(-1.0, 1.0);
+        let tilt_bell = (p * PI).sin().clamp(0.0, 1.0) * (1.0 - smoothstep(0.76, 0.98, p));
+        let dir_sign = if self.open { 1.0 } else { -1.0 };
+        let rot_x = dir_sign * ny * 16.0 * tilt_bell;
+        let rot_y = -dir_sign * nx * 10.0 * tilt_bell;
+
+        let settled = self.open && !self.moving && p >= 0.995 && s >= 0.995;
+        RustIbisStageFrame {
+            left: cx - w * 0.5,
+            top: cy - h * 0.5,
+            right: cx + w * 0.5,
+            bottom: cy + h * 0.5,
+            corner_px: lerp(self.from_corner_px, self.to_corner_px, s).max(0.0),
+            rot_x: if settled { 0.0 } else { rot_x },
+            rot_y: if settled { 0.0 } else { rot_y },
+            bg_scale: lerp(1.0, 0.945, p),
+            bg_dim: 0.58 * p,
+            ui_alpha: smoothstep(0.32, 0.92, p),
+            progress: p,
+            visible: self.live,
+            moving: self.moving,
+            settled,
+        }
+    }
+}
+
+/// Pure-Rust zoom-morph stage preview controller (matching ProCraft's fluid 3D open/close).
+#[derive(uniffi::Object)]
+pub struct RustIbisStageAnim {
+    inner: Mutex<IbisStageInner>,
+}
+
+#[uniffi::export]
+impl RustIbisStageAnim {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(IbisStageInner {
+                open: false,
+                live: false,
+                moving: false,
+                from: Rect::from_ltrb(0.0, 0.0, 200.0, 200.0),
+                to: Rect::from_ltrb(0.0, 0.0, 600.0, 600.0),
+                from_corner_px: 28.0,
+                to_corner_px: 36.0,
+                win_w: 1080.0,
+                win_h: 1920.0,
+                pos_spring: Spring::new(0.0),
+                size_spring: Spring::new(0.0),
+            }),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure(
+        &self,
+        from_l: f32,
+        from_t: f32,
+        from_r: f32,
+        from_b: f32,
+        from_corner_px: f32,
+        to_l: f32,
+        to_t: f32,
+        to_r: f32,
+        to_b: f32,
+        to_corner_px: f32,
+        win_w: f32,
+        win_h: f32,
+    ) -> RustIbisStageFrame {
+        let mut s = self.inner.lock().unwrap();
+        s.from = Rect::from_ltrb(from_l, from_t, from_r, from_b);
+        s.to = Rect::from_ltrb(to_l, to_t, to_r, to_b);
+        s.from_corner_px = from_corner_px.max(0.0);
+        s.to_corner_px = to_corner_px.max(0.0);
+        s.win_w = win_w.max(1.0);
+        s.win_h = win_h.max(1.0);
+        s.snapshot()
+    }
+
+    pub fn set_open(&self, open: bool) -> RustIbisStageFrame {
+        let mut s = self.inner.lock().unwrap();
+        let was_live = s.live;
+        s.open = open;
+        if open {
+            s.live = true;
+            s.moving = true;
+            if !was_live {
+                s.pos_spring = Spring::new(0.0);
+                s.size_spring = Spring::new(0.0);
+                s.pos_spring.velocity = 1.25;
+                s.size_spring.velocity = 0.85;
+            }
+        } else if s.live {
+            s.moving = true;
+        }
+        s.snapshot()
+    }
+
+    pub fn snap(&self, open: bool) -> RustIbisStageFrame {
+        let mut s = self.inner.lock().unwrap();
+        s.open = open;
+        s.live = open;
+        s.moving = false;
+        let v = if open { 1.0 } else { 0.0 };
+        s.pos_spring.set(v);
+        s.size_spring.set(v);
+        s.snapshot()
+    }
+
+    pub fn step(&self, dt_sec: f32) -> RustIbisStageFrame {
+        let mut s = self.inner.lock().unwrap();
+        let dt = dt_sec.clamp(0.001, 0.033);
+        if !s.live {
+            s.moving = false;
+            return s.snapshot();
+        }
+        let (goal, pos_t, size_t) = if s.open {
+            (1.0, Tuning::new(0.36, 0.80), Tuning::new(0.41, 0.82))
+        } else {
+            (-0.035, Tuning::new(0.28, 0.94), Tuning::new(0.31, 0.95))
+        };
+        let mut moving = s.pos_spring.step(goal, pos_t, dt);
+        moving |= s.size_spring.step(goal, size_t, dt);
+        if !s.open && (!moving || (s.pos_spring.value <= 0.003 && s.size_spring.value <= 0.003)) {
+            s.live = false;
+            s.moving = false;
+            s.pos_spring.set(0.0);
+            s.size_spring.set(0.0);
+            return s.snapshot();
+        }
+        s.moving = moving;
+        s.snapshot()
+    }
+
+    pub fn current_frame(&self) -> RustIbisStageFrame {
+        self.inner.lock().unwrap().snapshot()
+    }
+}

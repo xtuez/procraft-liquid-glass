@@ -175,14 +175,14 @@ half4 main(float2 fragCoord) {
     float satBoost = mix(1.22, 1.16, uIsLight);
     rgb = clamp(mix(float3(luma), rgb, satBoost), float3(0.0), float3(1.0));
 
-    float3 tintRgb = mix(float3(0.08, 0.085, 0.105), float3(0.965, 0.972, 0.985), uIsLight);
+    float3 tintRgb = mix(float3(0.085, 0.085, 0.085), float3(0.96, 0.96, 0.96), uIsLight);
     float tintAmt = mix(0.34, 0.44, uIsLight);
     rgb = mix(rgb, tintRgb, tintAmt);
 
     float postLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (uIsLight < 0.5) {
         float glare = smoothstep(0.62, 0.95, postLuma);
-        rgb = mix(rgb, float3(0.08, 0.085, 0.105), glare * 0.22);
+        rgb = mix(rgb, float3(0.085, 0.085, 0.085), glare * 0.22);
     } else {
         float deep = 1.0 - smoothstep(0.08, 0.34, postLuma);
         rgb = mix(rgb, float3(0.96, 0.97, 0.985), deep * 0.22);

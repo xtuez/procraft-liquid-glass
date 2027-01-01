@@ -230,6 +230,51 @@ impl State {
                 }
                 None => {}
             }
+            let flip_just_started = self.flip_anim.as_ref().is_some_and(|fa| fa.start.is_none());
+            let flip_uniform = if let Some(fa) = self.flip_anim {
+                const FLIP_DUR_S: f32 = 0.24;
+                let elapsed = fa.start.map_or(0.0, |s| s.elapsed().as_secs_f32());
+                if elapsed >= FLIP_DUR_S || self.reduce_motion {
+                    self.flip_anim = None;
+                    None
+                } else {
+                    self.needs_frame = true;
+                    let t = (elapsed / FLIP_DUR_S).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powf(2.4);
+                    let theta = std::f32::consts::PI * (1.0 - eased);
+                    let (sw, sh) = (size.0.max(1) as f32, size.1.max(1) as f32);
+                    let aspect = sw / sh;
+                    let to_clip = procraft_engine::geom::Affine {
+                        a: 2.0 / sw,
+                        b: 0.0,
+                        c: 0.0,
+                        d: -2.0 / sh,
+                        e: -1.0,
+                        f: 1.0,
+                    };
+                    let pivot_clip = to_clip.apply(to_screen.apply(fa.pivot_canvas));
+                    let (vx_scr, vy_scr) = if fa.horizontal {
+                        (to_screen.a, to_screen.b)
+                    } else {
+                        (to_screen.c, to_screen.d)
+                    };
+                    let ux_raw = vx_scr;
+                    let uy_raw = -vy_scr;
+                    let ulen = ux_raw.hypot(uy_raw).max(1e-6);
+                    let (ux, uy) = (ux_raw / ulen, uy_raw / ulen);
+                    let half_span_px = if fa.horizontal {
+                        (self.doc.width() as f32 * 0.5) * to_screen.a.hypot(to_screen.b)
+                    } else {
+                        (self.doc.height() as f32 * 0.5) * to_screen.c.hypot(to_screen.d)
+                    };
+                    let half_span_norm = (half_span_px / (sh * 0.5)).max(0.5);
+                    let persp = (0.30 / half_span_norm).clamp(0.05, 0.34);
+                    Some(([pivot_clip.x, pivot_clip.y, ux, uy], [theta.cos(), theta.sin(), aspect, persp]))
+                }
+            } else {
+                None
+            };
+            procraft_gpu::Canvas::set_display_flip(flip_uniform);
             canvas.render(
                 gpu,
                 &mut self.doc,
@@ -249,6 +294,10 @@ impl State {
                     traced: true,
                 }),
             );
+            procraft_gpu::Canvas::set_display_flip(None);
+            if flip_just_started && let Some(fa) = self.flip_anim.as_mut() {
+                fa.start = Some(std::time::Instant::now());
+            }
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
             let packing = canvas.packing();
